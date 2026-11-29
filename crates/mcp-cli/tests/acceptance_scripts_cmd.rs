@@ -95,6 +95,22 @@ fn scripts_check_reports_an_invalid_header() {
 }
 
 #[test]
+fn scripts_check_exits_5_and_names_ts_entries_that_are_not_regular_files() {
+    let sb = prepared();
+    let scripts = sb.scripts_dir("fixture");
+    std::fs::create_dir(scripts.join("folder.ts")).unwrap();
+    std::fs::create_dir(scripts.join("other.ts")).unwrap();
+    let skills = sb.skills.display().to_string();
+
+    let out = sb.cli(&skill_args("check", &skills));
+
+    assert_eq!(out.code, Some(5), "stderr: {}", out.stderr);
+    for name in ["folder.ts: unreadable", "other.ts: unreadable"] {
+        assert!(out.stdout.contains(name), "missing {name}: {}", out.stdout);
+    }
+}
+
+#[test]
 fn scripts_check_exits_0_when_every_script_is_sound() {
     let sb = prepared();
     sb.saved_script(

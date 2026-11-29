@@ -130,7 +130,7 @@ fn build_skill_context_displays_non_identifier_keys_as_json_literals() {
         param("filter.name", false),
     ])];
 
-    let context = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools, None, None);
+    let context = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools, None, None, None);
     let skill_tool = &context.categories[0].tools[0];
 
     assert_eq!(skill_tool.required_params, vec!["title", "\"per-page\""]);
@@ -146,7 +146,7 @@ fn build_skill_context_example_omits_non_identifier_keys() {
         param("per-page", true),
     ])];
 
-    let context = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools, None, None);
+    let context = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools, None, None, None);
     let example = &context.example_tools[0];
 
     assert!(example.cli_command.contains("title"));
@@ -166,7 +166,7 @@ fn build_skill_context_example_omits_non_identifier_keys() {
 fn build_skill_context_cannot_close_a_code_span_with_a_key_backtick() {
     let tools = vec![tool_with_params(vec![param("a`b", true)])];
 
-    let context = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools, None, None);
+    let context = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools, None, None, None);
     let displayed = &context.categories[0].tools[0].required_params[0];
 
     assert!(!displayed.contains('`'), "{displayed}");

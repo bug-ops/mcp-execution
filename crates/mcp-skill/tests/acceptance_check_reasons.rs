@@ -1,4 +1,4 @@
-//! Acceptance test of the typed reasons of `scripts::check` (#712).
+//! Acceptance tests of the typed reasons of `scripts::check` (#712, #718).
 #![expect(
     clippy::unwrap_used,
     reason = "test, bench and example code may panic on failure"
@@ -7,7 +7,7 @@
 use mcp_execution_core::metadata::{METADATA_SCHEMA_VERSION, ServerMetadata};
 use mcp_execution_core::provenance::GenerationProvenance;
 use mcp_execution_core::{ServerConfig, ServerId};
-use mcp_execution_skill::scripts::{InvalidScriptReason, MAX_SCRIPT_BYTES, check};
+use mcp_execution_skill::scripts::{InvalidScriptReason, MAX_SCRIPT_BYTES, check, list};
 
 fn metadata() -> ServerMetadata {
     let config = ServerConfig::builder()
@@ -89,4 +89,50 @@ async fn check_names_the_scripts_directory_when_it_cannot_be_inspected() {
         report.invalid_scripts[0].reason,
         InvalidScriptReason::Unreadable
     ));
+}
+
+#[tokio::test]
+async fn check_reports_every_ts_entry_that_is_not_a_regular_file() {
+    let skill = tempfile::tempdir().unwrap();
+    let scripts = skill.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    std::fs::write(scripts.join("sound.ts"), header("sound")).unwrap();
+    std::fs::create_dir(scripts.join("dir.ts")).unwrap();
+    std::fs::create_dir(scripts.join("notes")).unwrap();
+    // A regular invalid file between irregular names pins the file-name order across both.
+    std::fs::write(scripts.join("mid.ts"), "export {};\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(scripts.join("sound.ts"), scripts.join("link.ts")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(scripts.join("pipe.ts"))
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+    }
+    let unreadable = InvalidScriptReason::Unreadable;
+    let headerless = ("mid.ts", InvalidScriptReason::InvalidHeader);
+    let expected = if cfg!(unix) {
+        vec![
+            ("dir.ts", unreadable),
+            ("link.ts", unreadable),
+            headerless,
+            ("pipe.ts", unreadable),
+        ]
+    } else {
+        vec![("dir.ts", unreadable), headerless]
+    };
+
+    let report = check(skill.path(), &metadata()).await;
+    let listed = list(skill.path()).await.unwrap();
+
+    let reported: Vec<(&str, InvalidScriptReason)> = report
+        .invalid_scripts
+        .iter()
+        .map(|invalid| (invalid.file_name.as_str(), invalid.reason))
+        .collect();
+    assert_eq!(reported, expected);
+    assert!(!report.is_clean());
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].name.as_str(), "sound");
 }

@@ -206,6 +206,21 @@ fn catalog_does_not_follow_a_symlink() {
     assert!(!out.stdout.contains("OUTSIDE-MARKER"));
 }
 
+#[cfg(unix)]
+#[test]
+fn catalog_does_not_block_on_a_fifo() {
+    let sb = Sandbox::new();
+    let dir = sb.servers.join("acme");
+    std::fs::create_dir_all(&dir).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.join("catalog.ts"))
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo failed");
+
+    assert_notice(&catalog(&sb));
+}
+
 #[test]
 fn catalog_prints_text_for_every_format_and_honours_the_servers_dir_flag() {
     let sb = Sandbox::new();

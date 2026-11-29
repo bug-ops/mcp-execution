@@ -117,7 +117,7 @@ validate_server_config(&config)?;
 
 | Module | Description |
 |--------|-------------|
-| `confinement` | Shared resolve-and-confine filesystem walk (`resolve_confined_path`), symlink-safe writes (`write_confined_file`, `open_confined_write`) |
+| `confinement` | Shared resolve-and-confine filesystem walk (`resolve_confined_path`), symlink-safe writes (`write_confined_file`, `open_confined_write`) and reads (`open_regular_file`) |
 | `provenance` | `GenerationProvenance`/`ConfigFingerprint`/`ToolDigest` — SHA-256 digests recording when and against what server state a `_meta.json` sidecar was generated |
 | `untrusted` | `sanitize_untrusted_text`/`sanitize_untrusted_inline` — neutralizes attacker-controlled text (control chars, bidi overrides, invisible Unicode) before it reaches LLM-facing prompts or error messages |
 | `metadata` | `ServerMetadata`, `METADATA_SCHEMA_VERSION`, shared generated-file naming constants |

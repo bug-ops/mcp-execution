@@ -362,7 +362,17 @@ walks every tool file, so a large directory can take a while). `params.servers_d
 only reads, and an absolute path was already accepted unconfined). A missing
 server directory or scan failure (`MissingMetadata`/`UnsupportedSchema`/
 `StaleMetadata`) is reported as `invalid_params` (caller's fault: "run
-`generate` first"), not `internal_error`. Non-fatal drift warnings from the
+`generate` first"), not `internal_error`.
+
+When `servers_dir` is given, the returned `generation_prompt` names it (the catalog path and
+`run --servers-dir '<dir>' script.ts`, [[../skill/spec]] §6, #715) by its absolute path (`std::path::absolute` of the
+resolved directory: not canonicalized, symlinks unresolved). A directory that cannot be made absolute (such as an
+empty `servers_dir`) or cannot be written there verbatim (`ServersDirText`) is `invalid_params` with a text that does
+not carry the path; this check follows the server-directory check and precedes the scan. The prompt carries this absolute path, home directory included, to the
+client: it is an instruction the reader must be able to run, not error text (#653). Without `servers_dir` the prompt is
+unchanged.
+
+Non-fatal drift warnings from the
 scan (`ScanResult::warnings`) are *extended* onto the structured
 `GenerateSkillResult::warnings` field, not just logged — `extend`, not
 overwrite, since `build_skill_context` may already have seeded that field with

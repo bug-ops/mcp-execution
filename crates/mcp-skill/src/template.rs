@@ -3,17 +3,19 @@
 //! Uses Handlebars templates to render the skill generation prompt and
 //! the final SKILL.md file. Both templates are embedded at compile time.
 
+use std::path::Path;
 use std::sync::LazyLock;
 
 use handlebars::Handlebars;
 use mcp_execution_core::ServerSlug;
+use mcp_execution_core::metadata::CATALOG_FILE_NAME;
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::context::skill_field;
 use crate::inert::{first_command_form, first_mention_form, first_placeholder};
 use crate::parser::frontmatter_block;
-use crate::types::GenerateSkillResult;
+use crate::types::{GenerateSkillResult, ServersDirText};
 
 /// Errors that can occur during template rendering.
 ///
@@ -25,6 +27,11 @@ pub enum TemplateError {
     /// Template rendering failed.
     #[error("template rendering failed: {0}")]
     RenderFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// A load-time catalog was asked for together with a custom servers directory, which the
+    /// inserted command would not read.
+    #[error("a load-time catalog cannot be combined with a custom servers directory")]
+    AtLoadWithServersDir,
 
     /// The server id or skill name holds `---`, which would end the frontmatter early.
     #[error("the server id and skill name must not contain '---'")]
@@ -71,7 +78,7 @@ pub fn ensure_no_delimiter(name: &str) -> Result<(), TemplateError> {
 /// use mcp_execution_skill::{CatalogInsertion, build_skill_context, render_skill_md};
 ///
 /// let server_id = ServerSlug::new("github").unwrap();
-/// let context = build_skill_context(&server_id, &[], None, None);
+/// let context = build_skill_context(&server_id, &[], None, None, None);
 ///
 /// let at_load = render_skill_md(&context, CatalogInsertion::AtLoad).unwrap();
 /// assert!(at_load.contains("mcp-execution-cli catalog --server=github"));
@@ -105,6 +112,42 @@ impl LoadTimeCatalog {
             line: format!("!`{command}`"),
             allowed_tool: format!("Bash({command})"),
         }
+    }
+}
+
+/// The paths and the command of the workflow that depend on the servers directory, shared by the
+/// render and the generation prompt so the two cannot diverge.
+pub struct WorkflowPaths {
+    /// The server's catalog file.
+    pub catalog_path: String,
+    /// The command that runs a script against this servers directory.
+    pub run_command: String,
+    /// The directory `generate` replaces, with a trailing separator.
+    pub servers_root: String,
+}
+
+impl WorkflowPaths {
+    /// `None` means the default directory, written with a literal `~`.
+    pub fn new(server_id: &ServerSlug, servers_dir: Option<&ServersDirText>) -> Self {
+        servers_dir.map_or_else(
+            || Self {
+                catalog_path: format!("~/.claude/servers/{server_id}/{CATALOG_FILE_NAME}"),
+                run_command: "mcp-execution-cli run script.ts".to_string(),
+                servers_root: "~/.claude/servers/".to_string(),
+            },
+            |dir| {
+                let root = Path::new(dir.as_str());
+                let catalog = root.join(server_id.as_str()).join(CATALOG_FILE_NAME);
+                Self {
+                    catalog_path: catalog.display().to_string(),
+                    run_command: format!(
+                        "mcp-execution-cli run --servers-dir '{}' script.ts",
+                        dir.as_str()
+                    ),
+                    servers_root: root.join("").display().to_string(),
+                }
+            },
+        )
     }
 }
 
@@ -311,6 +354,9 @@ impl<'a> Listing<'a> {
 ///
 /// Returns [`TemplateError::DelimiterInName`] if the server id or skill name holds `---`.
 ///
+/// Returns [`TemplateError::AtLoadWithServersDir`] for [`CatalogInsertion::AtLoad`] with a
+/// context built for a custom servers directory.
+///
 /// Returns [`TemplateError::NotInert`] if `context` holds text a host would act on, which
 /// [`crate::build_skill_context`] never produces.
 ///
@@ -321,7 +367,7 @@ impl<'a> Listing<'a> {
 /// use mcp_execution_skill::{CatalogInsertion, build_skill_context, render_skill_md};
 ///
 /// let server_id = ServerSlug::new("github").unwrap();
-/// let context = build_skill_context(&server_id, &[], None, None);
+/// let context = build_skill_context(&server_id, &[], None, None, None);
 /// let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 /// assert!(md.starts_with("---\n"));
 /// ```
@@ -333,6 +379,9 @@ pub fn render_skill_md(
     ensure_no_delimiter(&context.skill_name)?;
     let load = match catalog {
         CatalogInsertion::Static => None,
+        CatalogInsertion::AtLoad if context.servers_dir.is_some() => {
+            return Err(TemplateError::AtLoadWithServersDir);
+        }
         CatalogInsertion::AtLoad => Some(LoadTimeCatalog::new(&context.server_id)),
     };
     #[expect(
@@ -365,6 +414,10 @@ pub fn render_skill_md(
     )]
     let listing = serde_json::to_value(Listing::new(context)).expect("Listing is infallible");
     value["listing"] = listing;
+    let paths = WorkflowPaths::new(&context.server_id, context.servers_dir.as_ref());
+    value["catalog_path"] = paths.catalog_path.into();
+    value["run_command"] = paths.run_command.into();
+    value["servers_root"] = paths.servers_root.into();
 
     // The frontmatter `name:` above is YAML-safe via `to_yaml_block`, but the body's
     // `# {{{skill_name}}}` heading is a separate splice point with a separate safety
@@ -445,6 +498,7 @@ mod tests {
             default_output_path_hint: "~/.claude/skills/test/SKILL.md".to_string(),
             warnings: vec![],
             use_case_hints: vec![],
+            servers_dir: None,
         }
     }
 
@@ -453,7 +507,7 @@ mod tests {
     #[test]
     fn test_built_generation_prompt_names_the_commands_of_the_render() {
         let context =
-            crate::build_skill_context(&ServerSlug::new("test").unwrap(), &[], None, None);
+            crate::build_skill_context(&ServerSlug::new("test").unwrap(), &[], None, None, None);
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         for command in [
@@ -527,6 +581,7 @@ mod tests {
             &[],
             Some(&[hostile_hint]),
             None,
+            None,
         );
 
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
@@ -566,6 +621,7 @@ mod tests {
             &ServerSlug::new("test").unwrap(),
             &[],
             Some(&[String::new(), "   ".to_string()]),
+            None,
             None,
         );
 
@@ -744,6 +800,7 @@ mod tests {
             std::slice::from_ref(&hostile),
             None,
             None,
+            None,
         );
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
@@ -794,6 +851,7 @@ mod tests {
         let context = build_skill_context(
             &ServerSlug::new("test").unwrap(),
             std::slice::from_ref(&hostile),
+            None,
             None,
             None,
         );
@@ -970,7 +1028,7 @@ mod tests {
     #[test]
     fn a_name_or_id_with_a_triple_hyphen_is_refused_before_rendering() {
         let slug = ServerSlug::new("a---b").unwrap();
-        let by_id = crate::build_skill_context(&slug, &[], None, None);
+        let by_id = crate::build_skill_context(&slug, &[], None, None, None);
         let mut by_name = create_test_context();
         by_name.skill_name = "x\n---\nbody".to_string();
 
@@ -1016,6 +1074,7 @@ mod tests {
             &[tool],
             Some(&[text.to_string()]),
             None,
+            None,
         );
 
         let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
@@ -1036,8 +1095,13 @@ mod tests {
             vec![],
             vec![],
         );
-        let context =
-            crate::build_skill_context(&ServerSlug::new("test").unwrap(), &[tool], None, None);
+        let context = crate::build_skill_context(
+            &ServerSlug::new("test").unwrap(),
+            &[tool],
+            None,
+            None,
+            None,
+        );
 
         let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 

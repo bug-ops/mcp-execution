@@ -57,8 +57,8 @@ pub use parser::{MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES,
 pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md};
 pub use types::{GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH,
     MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH,
-    MAX_USE_CASE_HINTS, SaveSkillParams, SaveSkillResult, SkillCategory,
-    SkillDirectoryMismatch, SkillMetadata, SkillName, SkillNameError,
+    MAX_USE_CASE_HINTS, SaveSkillParams, SaveSkillResult, ServersDirText, ServersDirTextError,
+    SkillCategory, SkillDirectoryMismatch, SkillMetadata, SkillName, SkillNameError,
     SkillTool, ToolExample};
 
 pub use mcp_execution_core::MAX_SERVER_ID_LENGTH; // = 64, re-exported (issue #401)
@@ -99,7 +99,14 @@ pub const MAX_FRONTMATTER_SIZE: usize = 8 * 1024; // 8 KiB, extracted YAML block
 pub async fn scan_tools_directory(dir: &Path) -> Result<ScanResult, ScanError>;
 pub struct ScanResult { pub tools: Vec<ParsedToolFile>, pub warnings: Vec<String> }
 
-pub fn build_skill_context(server_id: &ServerSlug, tools: &[ParsedToolFile], use_case_hints: Option<&[String]>, custom_name: Option<&SkillName>) -> GenerateSkillResult;
+pub fn build_skill_context(server_id: &ServerSlug, tools: &[ParsedToolFile], use_case_hints: Option<&[String]>, custom_name: Option<&SkillName>, servers_dir: Option<&ServersDirText>) -> GenerateSkillResult;
+
+pub struct ServersDirText(String); // a custom servers directory a skill can name verbatim (#715), section 6
+impl ServersDirText {
+    pub fn new(dir: &Path) -> Result<Self, ServersDirTextError>; // no filesystem access
+    pub fn as_str(&self) -> &str; // exactly the given path
+}
+pub enum ServersDirTextError { NotAbsolute, NotPlainText } // #[non_exhaustive]
 
 pub fn render_skill_md(context: &GenerateSkillResult, catalog: CatalogInsertion) -> Result<String, TemplateError>;
 pub enum CatalogInsertion { Static, AtLoad } // #[non_exhaustive], section 6
@@ -181,6 +188,17 @@ without a category are grouped under `"uncategorized"`, sorted last.
 The frontmatter `description` (`infer_server_description`) is built from the processed
 categories in sorted order, so it is deterministic.
 
+**Description bound (#716, the length clause of FR-043.7).** The inferred description is at most
+`MAX_SKILL_DESCRIPTION_LENGTH` (1024) characters for every input. When all categories fit, the text is
+`MCP server for <a>, <b> operations (N tools)`. Otherwise as many whole categories as fit are listed and the rest are
+counted: `MCP server for <a>, <b> and K more categories of operations (N tools)`; with none listed,
+`MCP server for K categories of operations (N tools)`. In both counted forms a K of 1 reads `category`
+(`and 1 more category of operations`, `1 category of operations`). A category is never cut, since a cut could split an
+inert escape. A `server_description` that a caller assigns to `GenerateSkillResult` itself is not bounded by the render.
+
+**Servers directory (#715).** The fifth parameter, `servers_dir: Option<&ServersDirText>`, names a custom servers
+directory in the prompt and in the render (section 6). `None` leaves both byte-identical to the default text.
+
 `select_example_tools` prioritizes tools whose name starts with `create`,
 `list`, `get`, `search`, `update` (in that order), one per not-yet-seen
 category, then fills remaining slots.
@@ -207,7 +225,7 @@ the sidecar stores) or nested deeper than 8 (`MAX_EXAMPLE_DEPTH`) yields the pla
 
 `skill_name` itself — unlike `ParsedToolFile`'s fields, which all flow
 through `group_by_category` — is resolved as the very first step inside
-`build_skill_context`, from its own `custom_name: Option<&str>` parameter:
+`build_skill_context`, from its own `custom_name: Option<&SkillName>` parameter:
 the caller's override when `Some`, else the default
 `server_id` (the skill's directory name, #582). Either way, the resolved name is immediately
 flattened with `sanitize_untrusted_text` (idempotent against
@@ -386,6 +404,32 @@ rendering, the whole output is checked: the frontmatter must pass the delimiter 
 and come back as exactly the emitted block, and no command form, placeholder or mention trigger may
 remain, the one exception being the trusted `AtLoad` line. Otherwise the result is
 `TemplateError::NotInert { line }`.
+
+**Custom servers directory (#715).** A context built with `Some(dir)` names that directory instead of
+`~/.claude/servers`, in the render and in the generation prompt alike (one private `WorkflowPaths` builds both):
+
+- the catalog path is `<dir>/<server-id>/catalog.ts` (joined with the platform separator);
+- the script command is `mcp-execution-cli run --servers-dir '<dir>' script.ts`, so that `mcp:<id>` imports resolve
+  from the same directory;
+- the "keep scripts outside" line of the render names `<dir>` with a trailing separator (the prompt has no such line).
+
+`AtLoad` together with a custom directory is `TemplateError::AtLoadWithServersDir`, because the load-time command
+reads the default directory only.
+
+`ServersDirText::new` accepts a path only when it can be written unchanged: absolute (else `NotAbsolute`), UTF-8,
+equal to its own `skill_field` form (section 4: at most 500 characters, no control characters or line ends, no host
+command form or placeholder, no run of three hyphens), and free of backtick, `'`, `@` and the quotation marks U+2018,
+U+2019, U+201A and U+201B (else `NotPlainText`). A path that would need rewriting is refused, never altered.
+
+Known limits:
+
+- The `run --servers-dir '<dir>'` line assumes POSIX single quoting (bash, zsh; the block is fenced as `bash`).
+  U+2018 to U+201B are refused because PowerShell reads them as single quotes. fish treats `\\` and `\'` inside single
+  quotes as escapes, so a path holding `\\` is read differently there.
+- Every `@` is refused, which is stricter than the host's mention rule: a path such as a cloud-storage folder named
+  after an e-mail address cannot be used.
+- `GenerateSkillResult` keeps the directory in a private `#[serde(skip)]` field (no wire or schema change). A result
+  that was serialized and deserialized renders the default `~/.claude/servers` text.
 
 Renders `GenerateSkillResult` through the embedded `skill-md.hbs` template
 with triple-stash interpolation (no HTML-escaping needed/wanted). The YAML
@@ -657,7 +701,9 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 `InvalidPath`, `ServerIdIsSymlink`, `Escape`, `NotADirectory`, `NotAFile`,
 `CreateDir`, `Io`.
 
-`TemplateError`: `DelimiterInName`, `NotInert { line }` (§6), and `RenderFailed`, holding `#[source] Box<dyn Error + Send + Sync>`, so no `handlebars` type is public
+`ServersDirTextError`: `NotAbsolute`, `NotPlainText` (§6); neither message carries the path.
+
+`TemplateError`: `AtLoadWithServersDir` (#715), `DelimiterInName`, `NotInert { line }` (§6), and `RenderFailed`, holding `#[source] Box<dyn Error + Send + Sync>`, so no `handlebars` type is public
 (#678). The never-constructed `RegistrationFailed` is removed (#691).
 
 ## 10. Cross-Crate Contracts
@@ -706,7 +752,8 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 - **Shared text.** `templates/workflow.hbs` is the one partial that names
   `mcp-execution-cli call --from-config <id> -- <tool> '<json>'` and `mcp-execution-cli run script.ts`, plus the
   privileges statement. `skill-md.hbs` includes it, and `GENERATION_INSTRUCTIONS` in `context.rs` teaches the same
-  workflow (`__SERVER_ID__` is substituted). `skill-generation.hbs` was removed with `render_generation_prompt` in
+  workflow (`__SERVER_ID__`, `__CATALOG_PATH__` and `__RUN_COMMAND__` are substituted; the paths and command follow a
+  custom servers directory, §6). `skill-generation.hbs` was removed with `render_generation_prompt` in
   wave 2.
 - **Bounded listing.** `template.rs` builds a `Listing` view of at most `MAX_LISTED_CATEGORIES` 12 categories times
   `MAX_LISTED_TOOLS_PER_CATEGORY` 3 tools plus "and N more", so the body size does not depend on the tool count.
@@ -744,21 +791,21 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
   `NotConfined`); staged through an exclusively created, unpredictable temporary file (0600) via `write_confined_file`, then `hard_link` (Refuse; atomic, no
   overwrite) or `rename` (Replace). Returns the logical path `<skill_dir>/scripts/<name>.ts`.
 - **`list` and `check`:** read at most 50 `*.ts` regular files (sorted), the whole file only up to 64 KiB, only the
-  header parsed; the header name must equal the file stem. `list` skips invalid files, `check` reports each once; a
-  symlink or directory named `*.ts` is not listed and not reported. A previously saved script with a device name
+  header parsed; the header name must equal the file stem. `list` skips invalid files, `check` reports each once.
+  A `*.ts` entry that is not a regular file (a directory, symlink, FIFO and the like; the entry type is taken without
+  following links) is never opened: `list` and the `save` count ignore it, and `check` reports it as `unreadable`
+  (#718). `check` takes at most 50 such entries in addition to the 50 regular files and reports both in file-name
+  order; names that are not UTF-8 are skipped. A previously saved script with a device name
   (for example `nul.ts`) is therefore skipped by `list` and reported by `check`; `run --save nul` is rejected. `check`
   counts a tool of another server than the recorded one as missing. Nothing is ever executed.
 - **Invalid-script reasons (#712):** `CheckReport::invalid_scripts` is `Vec<InvalidScript { file_name, reason }>`;
   `InvalidScript` is `#[non_exhaustive]` with no public constructor. `InvalidScriptReason` has `code()` and `Display`:
   - `InvalidName` (`invalid_name`): the file stem fails the `RecipeName` rule; checked before anything is read.
   - `InvalidHeader` (`invalid_header`): the header does not parse, or its name differs from the stem.
-  - `Unreadable` (`unreadable`): a listed file that is not a regular file when read, a file over `MAX_SCRIPT_BYTES`,
+  - `Unreadable` (`unreadable`): a `*.ts` entry that is not a regular file (when listed, #718, or when read), a file over `MAX_SCRIPT_BYTES`,
     an I/O error, or a `scripts/` directory that cannot be inspected (one entry, `file_name` `scripts`).
   The `InvalidName` text and `ScriptError::InvalidName` state the same name rule, Windows device names included.
 - **Server:** `save_skill` is unchanged: it writes `SKILL.md` only and never touches `scripts/` (FR-043.14).
-- **Open:** `scripts check` has no `--servers-dir`; the sidecar readers are duplicated in `stats` and `drift`
-  (follow-ups).
-
 ## 14. Script-First Requirements
 
 > [!success] Implemented
@@ -884,7 +931,7 @@ came from an MCP server.
 
 **Resolved and open decisions.**
 
-- Resolved: the header format is [[../decisions/ADR-579-saved-script-format]] option A; the bounds are the constants of section 13; only `*.ts` regular files are read, invalid ones are skipped by `list` and reported by `check`; a script whose tools are on more than one server is refused (all tools on one server).
+- Resolved: the header format is [[../decisions/ADR-579-saved-script-format]] option A; the bounds are the constants of section 13; only `*.ts` regular files are read, invalid ones are skipped by `list` and reported by `check`, as is (by `check` only, #718) a `*.ts` entry that is not a regular file; a script whose tools are on more than one server is refused (all tools on one server).
 - [NEEDS CLARIFICATION: first save for a skill whose directory does not exist: refuse, or create a directory with no `SKILL.md`.]
 - [NEEDS CLARIFICATION: credential-looking literals in a script: warn, refuse, or document only.]
 
@@ -909,8 +956,9 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 
 | Item | Kind | Notes |
 |------|------|-------|
-| `build_skill_context`, `render_skill_md`, `extract_skill_metadata`, `scan_tools_directory` | skill pipeline | `build_skill_context` takes `Option<&SkillName>`; `render_skill_md` takes a `CatalogInsertion` (breaking, #615) |
+| `build_skill_context`, `render_skill_md`, `extract_skill_metadata`, `scan_tools_directory` | skill pipeline | `build_skill_context` takes `Option<&SkillName>` and `Option<&ServersDirText>` (breaking, #715); `render_skill_md` takes a `CatalogInsertion` (breaking, #615) |
 | `CatalogInsertion`, `to_inert_skill_text`, `ensure_no_delimiter` | inert-text and render options | §5a, §6 |
+| `ServersDirText`, `ServersDirTextError` | validated servers directory | §6 (#715) |
 | `SkillName`, `SkillNameError`, `SkillDirectoryMismatch` | validated names | Server ids are `mcp_execution_core::ServerSlug` in `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `build_skill_context`, `resolve_skill_output_path` and `skill_directory_name`; `ParsedToolFile::server_id` is a `ServerId` (its producer is `ServerMetadata::server_id`) |
 | `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `SaveSkillResult`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample` | tool parameter and result types | Also the schema of the `mcp-execution` server tools (`NFR-COM-066`) |
 | `resolve_skill_output_path`, `skill_directory_name`, `OutputPathError` | confinement | |
@@ -925,8 +973,8 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
-`#[non_exhaustive]`: the errors `OutputPathError`, `ScriptError`, `SkillNameError`, `TemplateError`, `ScanError`,
-`SkillMetadataError`; the parameter types `GenerateSkillParams` and `SaveSkillParams` (built by deserialization);
+`#[non_exhaustive]`: the errors `OutputPathError`, `ScriptError`, `ServersDirTextError`, `SkillNameError`,
+`TemplateError`, `ScanError`, `SkillMetadataError`; the parameter types `GenerateSkillParams` and `SaveSkillParams` (built by deserialization);
 the results and records `GenerateSkillResult`, `SaveSkillResult`, `SkillCategory`, `SkillTool`, `ToolExample`,
 `SkillMetadata`, `ScanResult`, `ParsedToolFile`, `ParsedParameter`; the script types `ToolRef`, `ScriptParameter`,
 `ScriptHeader`, `ScriptListing`, `MissingTool`, `CheckReport`, `InvalidScript`; the enums

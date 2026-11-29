@@ -13,8 +13,9 @@ use mcp_execution_core::Error as CoreError;
 use mcp_execution_core::ServerSlug;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_skill::{
-    CatalogInsertion, GenerateSkillResult, ParsedToolFile, ScanResult, SkillName, TemplateError,
-    build_skill_context, render_skill_md, scan_tools_directory, skill_directory_name,
+    CatalogInsertion, GenerateSkillResult, ParsedToolFile, ScanResult, ServersDirText, SkillName,
+    TemplateError, build_skill_context, render_skill_md, scan_tools_directory,
+    skill_directory_name,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -65,6 +66,7 @@ struct SkillWriteResult {
 ///   inserted command would not read
 /// - Servers directory does not exist
 /// - Server subdirectory does not exist
+/// - A custom `servers_dir` has a path the skill cannot name verbatim (see [`ServersDirText`])
 /// - Path traversal detected
 /// - TypeScript files cannot be scanned
 /// - The server id or skill name holds `---`, or the skill cannot be rendered
@@ -121,7 +123,8 @@ pub async fn run(
         .map_err(|e| CoreError::InvalidArgument(format!("Invalid server ID: {e}")))?;
     info!("Server ID validated: {}", server);
 
-    let tool_dir = resolve_tool_dir(server.as_str(), servers_dir)?;
+    let tool_dir = resolve_tool_dir(server.as_str(), servers_dir.clone())?;
+    let named_servers_dir = servers_dir.map(name_servers_dir).transpose()?;
 
     let scan_result = scan_server_tools(&tool_dir, server.as_str()).await?;
 
@@ -131,6 +134,7 @@ pub async fn run(
         hints,
         skill_name.as_deref(),
         output_path,
+        named_servers_dir.as_ref(),
     )?;
 
     // Rendered before any directory is created, so a refused server id or name writes nothing.
@@ -243,6 +247,25 @@ fn resolve_tool_dir(server: &str, servers_dir: Option<PathBuf>) -> Result<PathBu
     Ok(tool_dir)
 }
 
+/// A custom servers directory as the skill will name it: absolute, with symlinks left unresolved.
+///
+/// Not canonicalized, which on Windows would yield a `\\?\` form that no skill reader can use.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidArgument`] if the path cannot be written verbatim into a skill.
+fn name_servers_dir(servers_dir: PathBuf) -> Result<ServersDirText> {
+    let base = ServersDir::resolve(Some(servers_dir))?;
+    let absolute = std::path::absolute(base.as_path()).with_context(|| {
+        format!(
+            "failed to resolve servers directory: {}",
+            base.as_path().display()
+        )
+    })?;
+    ServersDirText::new(&absolute)
+        .map_err(|e| CoreError::InvalidArgument(format!("Invalid --servers-dir: {e}")).into())
+}
+
 /// Scans `tool_dir` for generated TypeScript tool files.
 ///
 /// # Errors
@@ -299,6 +322,7 @@ fn prepare_skill_context(
     hints: Vec<String>,
     skill_name: Option<&str>,
     output_path: Option<PathBuf>,
+    servers_dir: Option<&ServersDirText>,
 ) -> Result<(GenerateSkillResult, Option<PathBuf>)> {
     // Step 6: Build skill context. Custom skill name is validated up front (same pattern as
     // the `ServerSlug` check above) and passed into `build_skill_context` itself — not applied as
@@ -319,7 +343,13 @@ fn prepare_skill_context(
         })
         .transpose()?;
 
-    let context = build_skill_context(server, tools, hints_ref.as_deref(), skill_name.as_ref());
+    let context = build_skill_context(
+        server,
+        tools,
+        hints_ref.as_deref(),
+        skill_name.as_ref(),
+        servers_dir,
+    );
 
     if let Some(path) = &output_path {
         validate_output_path(path)?;
@@ -947,6 +977,7 @@ mod tests {
             vec![],
             Some("github-advanced"),
             Some(PathBuf::from("github-advanced/SKILL.md")),
+            None,
         )
         .unwrap();
 
@@ -975,6 +1006,7 @@ mod tests {
             vec![],
             None,
             Some(custom_output.clone()),
+            None,
         )
         .unwrap();
 
@@ -1004,6 +1036,7 @@ mod tests {
             &ServerSlug::new("github").unwrap(),
             &tools,
             hints,
+            None,
             None,
             None,
         )

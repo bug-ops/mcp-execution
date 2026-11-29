@@ -78,8 +78,8 @@ pub use path::is_reserved_device_name;
 
 // Re-export the shared path-confinement walk
 pub use confinement::{
-    ConfinementError, ConfinementTarget, open_confined_write, resolve_confined_existing,
-    resolve_confined_path, write_confined_file,
+    ConfinementError, ConfinementTarget, RegularFileError, open_confined_write, open_regular_file,
+    resolve_confined_existing, resolve_confined_path, write_confined_file,
 };
 
 // Re-export Debug-redaction helpers shared by secret-shaped fields

@@ -6,10 +6,12 @@
 //! - `SaveSkillParams`: Parameters for saving a skill
 //! - `SaveSkillResult`: Result from saving a skill
 
+use crate::context::skill_field;
 use mcp_execution_core::ServerSlug;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
 
 /// Maximum `server_id` length (denial-of-service protection).
 ///
@@ -56,6 +58,103 @@ pub const MAX_USE_CASE_HINT_LENGTH: usize = mcp_execution_core::untrusted::MAX_U
 /// this value for the declared schema.
 pub const MAX_USE_CASE_HINTS: usize = 20;
 
+/// A custom servers directory that a skill can name verbatim, in a code span and in a
+/// single-quoted shell argument.
+///
+/// Rewriting such a path to keep it inert would change which directory it names, so a path that
+/// cannot be written unchanged is refused instead.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::{ServersDirText, ServersDirTextError};
+/// use std::path::Path;
+///
+/// let dir = std::env::current_dir().unwrap().join("my servers");
+/// assert_eq!(ServersDirText::new(&dir).unwrap().as_str(), dir.to_str().unwrap());
+/// assert_eq!(
+///     ServersDirText::new(Path::new("servers")),
+///     Err(ServersDirTextError::NotAbsolute)
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServersDirText(String);
+
+impl ServersDirText {
+    /// Validates `dir` without touching the filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServersDirTextError::NotAbsolute`] for a relative path, and
+    /// [`ServersDirTextError::NotPlainText`] for one that is not UTF-8, is longer than 500
+    /// characters, holds a quote (including U+2018 to U+201B, which PowerShell reads as single
+    /// quotes), backtick or `@`, or holds anything a skill host would not read as plain text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::ServersDirText;
+    ///
+    /// let quoted = std::env::current_dir().unwrap().join("it's");
+    /// assert!(ServersDirText::new(&quoted).is_err());
+    /// ```
+    pub fn new(dir: &Path) -> Result<Self, ServersDirTextError> {
+        if !dir.is_absolute() {
+            return Err(ServersDirTextError::NotAbsolute);
+        }
+        dir.to_str()
+            .filter(|text| {
+                !text.contains([
+                    '`', '\'', '@', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}',
+                ]) && skill_field(text) == *text
+            })
+            .map(|text| Self(text.to_string()))
+            .ok_or(ServersDirTextError::NotPlainText)
+    }
+
+    /// The directory, exactly as given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::ServersDirText;
+    ///
+    /// let dir = std::env::current_dir().unwrap();
+    /// let text = ServersDirText::new(&dir).unwrap();
+    /// assert_eq!(std::path::Path::new(text.as_str()), dir);
+    /// ```
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why a path is not a [`ServersDirText`].
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::{ServersDirText, ServersDirTextError};
+///
+/// let error = ServersDirText::new(std::path::Path::new("relative")).unwrap_err();
+/// assert_eq!(error, ServersDirTextError::NotAbsolute);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ServersDirTextError {
+    /// The path is relative, so a skill could not say which directory it means.
+    #[error("the servers directory must be an absolute path")]
+    NotAbsolute,
+
+    /// The path cannot be written into a skill without changing it.
+    #[error(
+        "the servers directory cannot be named in a skill: its path must be UTF-8, at most 500 \
+         characters, and free of control characters, quotes, backticks, '@', '---' and host \
+         placeholders"
+    )]
+    NotPlainText,
+}
+
 // ============================================================================
 // generate_skill types
 // ============================================================================
@@ -81,7 +180,8 @@ pub struct GenerateSkillParams {
 
     /// Base directory for generated servers.
     ///
-    /// Default: `~/.claude/servers`
+    /// Default: `~/.claude/servers`. A given directory is named by its absolute path in the
+    /// generation prompt; one that cannot be written there verbatim is rejected.
     pub servers_dir: Option<PathBuf>,
 
     /// Custom skill name.
@@ -117,7 +217,7 @@ pub struct GenerateSkillParams {
 /// use mcp_execution_skill::build_skill_context;
 ///
 /// let server_id = ServerSlug::new("github").unwrap();
-/// let result = build_skill_context(&server_id, &[], None, None);
+/// let result = build_skill_context(&server_id, &[], None, None, None);
 ///
 /// assert_eq!(result.server_id.as_str(), "github");
 /// assert_eq!(result.tool_count, 0);
@@ -180,6 +280,10 @@ pub struct GenerateSkillResult {
     /// so a value serialized before this field existed still deserializes (issue #473).
     #[serde(default)]
     pub use_case_hints: Vec<String>,
+
+    /// The custom servers directory the skill names; not part of the wire format.
+    #[serde(skip)]
+    pub(crate) servers_dir: Option<ServersDirText>,
 }
 
 /// A category of tools for the skill.

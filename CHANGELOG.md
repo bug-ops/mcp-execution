@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-29
+
 ### Added
 
 - **`mcp-execution-codegen`**: one schema-to-TypeScript converter (`convert_schema`) with literals, unions, intersections, local `$ref`, bounds and diagnostics (#603)
@@ -39,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-cli`**: `drift` lists saved scripts that use a changed tool (`scripts_using_changed_tools`); issue #707 (#714)
 - **`mcp-execution-cli`, `mcp-execution-skill`**: opt-in `skill --catalog at-load` includes a bounded catalog when the host loads the skill, through the new `catalog` command; issue #615 (#720)
 - **`mcp-execution-cli`**: `run --restrict` works on Windows with Node.js below 25; issue #616 (#720)
+- **`mcp-execution-core`**: `open_regular_file` and `RegularFileError`, one regular-file open shared by the metadata sidecar and `catalog`; issue #719 (#727)
+- **`mcp-execution-skill`**: `ServersDirText`, a servers directory that a skill can name verbatim; issue #715 (#727)
 
 ### Breaking
 
@@ -90,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-skill`**: `render_skill_md` takes a catalog insertion mode, and `TemplateError` and `SkillMetadataError` gain variants; issue #615 (#720)
 - **`mcp-execution-skill`, `mcp-execution-server`**: saving a skill refuses load-time commands, `---` inside the frontmatter and frontmatter keys that change what the host does; issue #615 (#720)
 - **`mcp-execution-cli`**: `skill` exits 2 for a server id or skill name containing `---`; issue #615 (#720)
+- **`mcp-execution-skill`**: `build_skill_context` takes the servers directory as a fifth argument; issue #715 (#727)
+- **`mcp-execution-cli`, `mcp-execution-server`**: `skill` (exit 2) and `generate_skill` (`invalid_params`) refuse a custom servers directory that cannot be written verbatim into the skill; issue #715 (#727)
 
 ### Changed
 
@@ -115,7 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-server`**: server help, tool descriptions, instructions and crate docs use the SDK wording; issue #694 (#708)
 - **Documentation**: `run --help` and README say to name a script with top-level `for await` `.mts` on Node.js 22.18; issue #690 (#708)
 - **Workspace**: CI saves fewer build caches to stay within the Actions cache quota; issue #692 (#708)
-- **Tests**: `--log-format json` output of both binaries is covered, and on macOS the terminal and helper acceptance binaries run exclusively with a longer nextest leak timeout; issues #695, #666 (#708)
+- **Tests**: `--log-format json` output of both binaries is covered; issue #695 (#708)
+- **Workspace**: the exclusive macOS nextest override is removed; issue #717 (#727)
 
 ### Fixed
 
@@ -156,6 +163,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-cli`, `mcp-execution-server`**: the log level hint follows a `RUST_LOG` stricter than the `rmcp` cap; issue #713 (#720)
 - **`mcp-execution-cli`, `mcp-execution-skill`**: a rejected saved script name states the name rule, Windows device names included; issue #712 (#720)
 - **Workspace**: the default-feature check of all targets passes, the CI binary size step is lint-clean and the `setup` doc example shows a supported Node.js version; issues #709, #710, #711 (#720)
+- **`mcp-execution-skill`**: the generated skill description stays within 1024 characters; issue #716 (#727)
+- **`mcp-execution-skill`, `mcp-execution-cli`, `mcp-execution-server`**: skill text names a custom servers directory, and a directory that cannot be written verbatim is refused; issue #715 (#727)
+- **`mcp-execution-skill`**: `scripts check` reports a `*.ts` entry that is not a regular file; issue #718 (#727)
+- **`mcp-execution-cli`**: `catalog` checks the file it has opened, not the path before opening, and on Windows refuses every reparse point, including cloud placeholders; issue #719 (#727)
 
 ### Security
 
@@ -3510,7 +3521,8 @@ Phase 6 (Optimization) is currently OPTIONAL and DEFERRED because:
 
 ---
 
-[Unreleased]: https://github.com/bug-ops/mcp-execution/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/bug-ops/mcp-execution/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/bug-ops/mcp-execution/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/bug-ops/mcp-execution/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/bug-ops/mcp-execution/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/bug-ops/mcp-execution/compare/v0.8.0...v0.9.0

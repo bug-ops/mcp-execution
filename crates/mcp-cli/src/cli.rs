@@ -438,7 +438,9 @@ pub enum Commands {
 
         /// Base directory for generated servers
         ///
-        /// Default: ~/.claude/servers
+        /// Default: ~/.claude/servers. A given directory is written into the skill as an
+        /// absolute path, and refused if it cannot be written there verbatim (for example one
+        /// holding a quote, a backtick or `@`).
         #[arg(long)]
         servers_dir: Option<PathBuf>,
 

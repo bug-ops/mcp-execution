@@ -215,6 +215,7 @@ fn render(text: &str, mode: CatalogInsertion) -> Result<String, String> {
         &[tool(text)],
         Some(&hints),
         None,
+        None,
     );
     render_skill_md(&context, mode).map_err(|error| error.to_string())
 }

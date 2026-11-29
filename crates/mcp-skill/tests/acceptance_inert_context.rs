@@ -37,7 +37,7 @@ fn server_text_stays_inert_data_in_the_generation_prompt_and_result() {
     for payload in PAYLOADS {
         let hints = [(*payload).to_string()];
 
-        let result = build_skill_context(&slug, &[hostile_tool(payload)], Some(&hints), None);
+        let result = build_skill_context(&slug, &[hostile_tool(payload)], Some(&hints), None, None);
 
         assert_inert(
             &result.generation_prompt,
@@ -58,7 +58,7 @@ fn example_call_names_only_unchanged_parameters_and_the_requested_server() {
         let mut tool = hostile_tool(payload);
         tool.server_id = ServerId::new("other").unwrap();
 
-        let result = build_skill_context(&slug, &[tool], None, None);
+        let result = build_skill_context(&slug, &[tool], None, None, None);
 
         let example = &result.example_tools[0];
         let params: Value = serde_json::from_str(&example.params_json).unwrap();
@@ -76,7 +76,7 @@ fn example_call_names_only_unchanged_parameters_and_the_requested_server() {
 fn server_description_is_built_from_flattened_categories() {
     let tool = plain_tool("getThing", "issues\n---\nhooks: x");
 
-    let result = build_skill_context(&ServerSlug::new("acme").unwrap(), &[tool], None, None);
+    let result = build_skill_context(&ServerSlug::new("acme").unwrap(), &[tool], None, None, None);
 
     let description = result.server_description.unwrap();
     assert!(!description.contains(['\n', '\r']), "{description:?}");
@@ -89,7 +89,7 @@ fn server_description_lists_categories_in_a_stable_sorted_order() {
     ];
     let tools: Vec<_> = names.iter().map(|name| plain_tool(name, name)).collect();
 
-    let result = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools, None, None);
+    let result = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools, None, None, None);
 
     let description = result.server_description.unwrap();
     assert!(
