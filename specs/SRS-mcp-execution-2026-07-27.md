@@ -1147,10 +1147,11 @@ version, write results to stdout and diagnostics to stderr, and not promise the 
   `NFR-COM-066`), [[cli/spec#20. 1.0 Public API Contract]], [[server/spec#15. 1.0 Public API Contract]].
 - *Source*: [[BRD-mcp-execution-2026-07-27]], FR-048
 
-**FR-049** (#669, #670): The system shall gate a release on the full check set run on the tagged commit, run a
-publish dry-run before the real publish, take the release notes from the curated `CHANGELOG.md`, check that the tag,
-the manifests and the changelog agree, publish idempotently in dependency order, and complete one rehearsal release
-before 1.0.0.
+**FR-049** (#669, #670, #728): The system shall publish a release only after the full check set has passed for the
+tagged commit in the CI run of its `master` push (`CI Success`), and shall not repeat that set in the release
+workflow. That run includes a publish dry-run before the real publish. The system shall take the release notes from
+the curated `CHANGELOG.md`, check that the tagged commit is on `master` and that the tag, the manifests and the
+changelog agree, publish idempotently in dependency order, and complete one rehearsal release before 1.0.0.
 
 - *Detail*: [[NFR-mcp-execution-2026-07-27#12.6 Release pipeline]] (`NFR-MNT-040` to `NFR-MNT-049`).
 - *Source*: [[BRD-mcp-execution-2026-07-27]], FR-049

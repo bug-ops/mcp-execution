@@ -655,7 +655,7 @@ shared between this BRD and the SRS for traceability.
   - *Status*: planned (#670)
 - **FR-049**: As a maintainer, I need a release pipeline that proves a tag is releasable before anything is
   published, so that a failed release never leaves a half-published version.
-  - *Acceptance criteria*: the full check set passes before any artifact is created; a publish dry-run precedes
+  - *Acceptance criteria*: the full check set passes before anything is published; a publish dry-run precedes
     the real publish; release notes come from the curated `CHANGELOG.md`; the tag, the manifests and the changelog
     agree; a rehearsal release succeeds before 1.0.0.
   - *Priority*: Must

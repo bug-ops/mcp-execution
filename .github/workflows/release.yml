@@ -5,20 +5,38 @@ on:
     tags:
       - "v*.*.*"
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
+# Nothing public is created unless `wait-ci` and every `build` leg succeeded: the jobs
+# after them keep the default `needs` condition (no `always()` or `continue-on-error`).
 jobs:
-  verify:
-    name: Verify Tag
+  preflight:
+    name: Preflight
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Check the tagged commit is on master
+        id: commit
+        run: |
+          sha="$(git rev-parse "${GITHUB_REF}^{commit}")"
+          if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/master; then
+            echo "::error::tagged commit $sha is not reachable from master"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Check the tag against the workspace
         env:
@@ -51,21 +69,29 @@ jobs:
             exit 1
           fi
 
-  # The full CI run (every job must succeed) gates the release.
-  gate:
-    name: CI Gate
-    needs: [verify]
+  wait-ci:
+    name: Wait for CI
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
     permissions:
+      actions: read
       contents: read
-    uses: ./.github/workflows/ci.yml
-    with:
-      full: true
-    secrets:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Wait for CI Success of the tagged commit on master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: .github/scripts/wait-ci-success.sh "$SHA"
 
   build:
     name: Build Release (${{ matrix.target }})
-    needs: [verify, gate]
+    needs: [preflight]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
@@ -178,8 +204,9 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: build
+    needs: [preflight, wait-ci, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Approve within 10 days (artifact retention), or the GitHub release fails after publishing.
     environment: release
     permissions:
@@ -200,17 +227,16 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-io-auth
 
-      - name: Publish crates
-        uses: katyo/publish-crates@02cc2f1ad653fb25c7d1ff9eb590a8a50d06186b # v2
-        with:
-          registry-token: ${{ steps.crates-io-auth.outputs.token }}
-          ignore-unpublished-changes: true
-          publish-delay: 5000
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+        run: .github/scripts/publish-crates.sh
 
   release:
     name: Create Release
-    needs: [build, publish-crates]
+    needs: [wait-ci, build, publish-crates]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -221,7 +247,6 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # The gate's CI run uploads artifacts too (coverage); only binaries are release assets.
           pattern: mcp-execution-*
           path: artifacts
 

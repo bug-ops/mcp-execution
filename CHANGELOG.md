@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Release workflow**: waits for `CI Success` of the tagged `master` commit instead of re-running CI and publishes crates in dependency order; every `master` push runs all CI jobs (#729)
+
 ## [0.12.0] - 2026-11-29
 
 ### Added

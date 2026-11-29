@@ -305,7 +305,7 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 | NFR-MNT-010 | Test count | README states "657 tests with 100% pass rate" — a point-in-time claim as of the README's last edit, not independently re-verified while writing this document |
 | NFR-MNT-011 | Coverage measurement vs. enforcement | Coverage is generated and uploaded to Codecov on every CI run (`coverage` job, `cargo llvm-cov nextest`), but **`fail_ci_if_error: false`** is set on the upload step and no numeric coverage threshold gate exists in `.github/workflows/ci.yml` — coverage is tracked, not enforced. No specific percentage target should be asserted as a requirement without adding such a gate. |
 | NFR-MNT-012 | Doc-tests as executable documentation | `#![warn(missing_docs)]` workspace-wide; every `pub` item requires a doc comment with a runnable `# Examples` section, verified by `cargo test --doc --all-features --workspace` in CI |
-| NFR-MNT-013 | CI/CD pipeline | Build + lint (`fmt --check`, `clippy -D warnings`) + test (`nextest`) + doc-test + coverage + MSRV check + `cargo-deny` security/license/source audit + benchmark build, on every push/PR (`.github/workflows/ci.yml`), plus the path-filtered publish dry run, a non-blocking `semver` job and the latest-runtimes job (section 12.6). The release pipeline requirements (tests before publishing, publish dry-run, release notes from the curated changelog, `cargo semver-checks`) extend it in [[#12.6 Release pipeline]] (`NFR-MNT-040` to `NFR-MNT-049`) |
+| NFR-MNT-013 | CI/CD pipeline | Build + lint (`fmt --check`, `clippy -D warnings`) + test (`nextest`) + doc-test + coverage + MSRV check + `cargo-deny` security/license/source audit + benchmark build, on every push/PR (`.github/workflows/ci.yml`), plus the path-filtered publish dry run, a non-blocking `semver` job and the latest-runtimes job (section 12.6). The release pipeline requirements (tests before publishing, publish dry-run, release notes from the curated changelog, `cargo semver-checks`) extend it in [[#12.6 Release pipeline]] (`NFR-MNT-040` to `NFR-MNT-049`). A push to `master` runs every job without path filtering and `CI Success` rejects a skipped job there, because a release relies on that result (`NFR-MNT-041`) |
 | NFR-MNT-014 | Regression traceability | Tests are named and commented to cite the exact issue number they guard against (e.g. `test_build_and_export_rejects_empty_top_level_component`), making the test suite itself a changelog of past correctness/security incidents |
 
 ### 7.3 Analysability
@@ -329,7 +329,7 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 
 | ID | Requirement | Details |
 |----|------------|---------|
-| NFR-POR-010 | Installation methods | `cargo install mcp-execution-cli` (crates.io, recommended); pre-built release binaries (GitHub Releases, per-platform archives); build from source (`cargo install --path crates/mcp-cli`); individual library crates via `cargo add` (all seven are stable libraries from 1.0.0, `NFR-COM-030`). Every channel carries the tagged version, and nothing is published before the gate of `NFR-MNT-041` passes |
+| NFR-POR-010 | Installation methods | `cargo install mcp-execution-cli` (crates.io, recommended); pre-built release binaries (GitHub Releases, per-platform archives); build from source (`cargo install --path crates/mcp-cli`); individual library crates via `cargo add` (all seven are stable libraries from 1.0.0, `NFR-COM-030`). Every channel carries the tagged version, and nothing is published unless the condition of `NFR-MNT-041` holds |
 | NFR-POR-011 | Configuration management | A single JSON file, `~/.claude/mcp.json`, read directly from the filesystem, plus one narrow environment-variable exception: `MCP_EXECUTION_LOG_FORMAT` (issue #399) selects diagnostic log format (`text`/`json`) for `mcp-execution-cli` and the `mcp-execution` server binary — an operational logging-output switch, not a secrets-manager-style configuration path, with no secret-shaped value ever accepted or echoed. No other environment-variable-based or secrets-manager-based configuration path exists for this project's *own* configuration (as opposed to the *target* MCP servers it introspects, whose env vars it explicitly validates — see [[#4.1 Confidentiality]]) |
 | NFR-POR-012 | MSRV policy | Rust 1.98 minimum, enforced by a dedicated CI job (`msrv`); rolling policy: MSRV = stable minus two, raised in a minor release (README states it). How a raise relates to semver for the library crates is an open decision (OD-3, `NFR-COM-070` to `NFR-COM-072`) |
 
@@ -444,7 +444,7 @@ Traces to: BRD FR-047, SRS FR-047, issues #673, #675, #676, #677.
 
 | ID | Requirement | Priority | Acceptance criteria |
 |----|-------------|----------|---------------------|
-| NFR-COM-030 | THE SYSTEM SHALL publish exactly seven library crates as stable 1.x libraries: `mcp-execution-core`, `-introspector`, `-codegen`, `-files`, `-skill`, `-server`, `-cli`. THE SYSTEM SHALL release them at one shared workspace version (lockstep, as today through `workspace.package`) | must | `Cargo.toml` `workspace.package.version` is the only version source, and every crate inherits it. The release gate of `NFR-MNT-040` fails when a crate or an intra-workspace dependency version differs |
+| NFR-COM-030 | THE SYSTEM SHALL publish exactly seven library crates as stable 1.x libraries: `mcp-execution-core`, `-introspector`, `-codegen`, `-files`, `-skill`, `-server`, `-cli`. THE SYSTEM SHALL release them at one shared workspace version (lockstep, as today through `workspace.package`) | must | `Cargo.toml` `workspace.package.version` is the only version source, and every crate inherits it. The release preflight check of `NFR-MNT-040` fails when a crate or an intra-workspace dependency version differs |
 | NFR-COM-031 | THE SYSTEM SHALL define a crate's public API as the items reachable by a `pub` path from the crate root that are not `#[doc(hidden)]`, together with its documented cargo features, its documented wire and file formats (section 12.3) and, for `mcp-execution-cli` and the `mcp-execution` server binary, the contract of section 12.4. Everything else is internal and MAY change in any release | must | Each crate spec lists its public surface (section "1.0 Public API Contract"). The `cargo public-api` output or the rustdoc item list of each crate equals that listing, checked in the review of every PR that changes a `pub` item |
 | NFR-COM-032 | THE SYSTEM SHALL keep an internal module, field or helper out of the public API: `pub(crate)`, private, or `#[doc(hidden)]` only where an integration test or a sibling crate needs the item, and in the latter case the item is listed as "workspace-internal" in the crate spec and excluded from the semver promise | must | The `pub` items of `mcp-execution-cli` and `mcp-execution-server` equal the listing of the crate spec (the surface proposed in OD-5, or the decided one). No `pub` field exists in a type that is not on the listing |
 | NFR-COM-033 | THE SYSTEM SHALL NOT expose a cargo feature that exists only for tests or fixtures (today `test-fixtures` of `mcp-execution-cli` and `mcp-execution-introspector`) as a documented feature of a published crate | must | `cargo doc --all-features` for the published crates shows no fixture-only item; the feature, if kept, is absent from crate docs and READMEs and its items are `#[doc(hidden)]` and unlisted, or the fixtures move to an unpublished (`publish = false`) workspace member |
@@ -507,48 +507,120 @@ Traces to: BRD FR-047, SRS FR-047, issue #670; extends `NFR-POR-012`.
 
 Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-013`, `NFR-POR-010` and `NFR-POR-012`.
 
-> [!info] As built (#672, #679)
-> `.github/workflows/release.yml` runs on a `v*.*.*` tag as the graph `verify` -> `gate` -> `build` ->
-> `publish-crates` -> `release`.
-> - `verify`: the tag equals every workspace crate version and every non-dev intra-workspace dependency requirement;
->   `.github/scripts/changelog-section.sh` finds a non-empty `[X.Y.Z]` section, and `[Unreleased]` is empty.
-> - `gate`: calls `ci.yml` (`workflow_call`, `full: true`), passing `CODECOV_TOKEN` explicitly instead of
->   `secrets: inherit`. In a full run every job must succeed; a skipped job fails `ci-success`. Warnings are errors
->   through `build.warnings = "deny"` in `.cargo/config.toml`.
-> - `build`: six targets. `publish-crates`: trusted publishing; published versions are skipped. `release`: last, with
->   the changelog section as the body, no generated notes, and only the `mcp-execution*` build artifacts.
+> [!info] As built (#672, #679, #728)
+> `.github/workflows/release.yml` runs on a `v*.*.*` tag as this graph:
 >
-> CI jobs: `check` (fmt, `cargo sort`, clippy, docs), `security`, `build`, `test` (Node.js 22.18.0; clippy also on the
-> macOS and Windows stable legs), `coverage`, `msrv`, `benchmark`, `publish-dry-run` (changelog section, two license
-> files per package, `cargo publish --workspace --dry-run --locked`; on changes to manifests, the lockfile, license
-> files, `ci.yml`, `release.yml` or `.github/scripts/`), `semver` (`cargo-semver-checks`, step non-blocking until the
-> 1.0.0 baseline, #686) and `node-latest` (latest Node.js, Bun, Deno; fails if the runtime tests skip).
+> ```text
+> preflight -+-> wait-ci -+-> publish-crates -> release
+>            +-> build ---+
+> ```
+>
+> | Job | `needs` | Content |
+> |---|---|---|
+> | `preflight` | none | the tagged commit (`${GITHUB_REF}^{commit}`) is reachable from `origin/master` (full-history checkout); the tag equals every workspace crate version and every non-dev intra-workspace dependency requirement; `.github/scripts/changelog-section.sh` finds a non-empty `[X.Y.Z]` section, and `[Unreleased]` is empty |
+> | `wait-ci` | `preflight` | `.github/scripts/wait-ci-success.sh <sha>`; job timeout 65 minutes |
+> | `build` | `preflight` | six targets, release profile; does not wait for CI |
+> | `publish-crates` | `preflight`, `wait-ci`, `build` | `release` environment, trusted publishing, `.github/scripts/publish-crates.sh`; job timeout 30 minutes |
+> | `release` | `wait-ci`, `build`, `publish-crates` | GitHub Release with the changelog section as the body, no generated notes, and only the `mcp-execution*` build artifacts |
+>
+> The release workflow repeats no CI check. No job on the path to a publication uses `always()`, `!cancelled()` or
+> `continue-on-error`, so the environment approval is requested only after `wait-ci` and every `build` leg succeeded.
+> A commit whose CI fails still gets binaries as workflow run artifacts; nothing is released from them.
+>
+> **CI wait.** `wait-ci-success.sh` takes a 40-character commit SHA. It selects the `ci.yml` run with `event=push`,
+> `branch=master` and that head SHA (highest `run_number`; `pull_request` and `schedule` runs are never accepted),
+> then evaluates the job named `CI Success` in the latest attempt of that run. The conclusion of the run as a whole
+> does not decide.
+>
+> | Observed state | Behavior |
+> |---|---|
+> | No matching run | poll; fail after 5 minutes |
+> | `CI Success` not listed yet, or not completed | keep polling |
+> | `CI Success` concluded `success` | continue, whatever the rest of the run does |
+> | `CI Success` completed with any other conclusion | fail |
+> | Run completed and `CI Success` not listed | fail |
+> | API error or unexpected response | retry with backoff, never read as success; ends only through the overall timeout |
+> | 60 minutes of waiting | fail |
+>
+> A failure names the commit or the observed state, with the run URL when a run was found. Only the latest attempt
+> counts: a success of an earlier attempt is not accepted. Not verified: whether an attempt that re-ran only a job
+> outside the needs of `CI Success` lists `CI Success`; if it does not, the completed run fails the wait.
+>
+> `.github/scripts/wait-ci-success.test.sh` tests the wait against a stub `gh`, without network access: success,
+> continued polling, paginated jobs, every non-success conclusion, a missing job or run, run and attempt selection,
+> retried bad responses, the overall timeout and a rejected short SHA. It runs in the
+> `publish-dry-run` job (below).
+>
+> **Publishing.** The project publishes with its own script, not with `cargo publish --workspace` (decided in #728).
+> `publish-crates.sh` computes the order from `cargo metadata`: a crate follows every workspace crate
+> it has a `normal` or `build` dependency on, and every `dev` dependency that has a version requirement (a path-only
+> `dev` dependency adds no edge). A cycle, a dependency on an unpublishable member, or an order that does not hold
+> every publishable crate exactly once fails before any upload. The registry state of every crate is read from the
+> crates.io sparse index before the first upload: HTTP 404 means not published, a valid index file answers yes or no,
+> anything else is retried (5 attempts) and then fails the job. Published versions, yanked ones included, are skipped;
+> with nothing left the job succeeds. Each remaining crate is uploaded with `cargo publish --package <name> --locked` (with verification),
+> after each of its workspace dependencies is visible in the index (timeout 600 seconds per dependency). The first
+> failure stops the run. The script ends by listing the published, skipped and failed crates. `--order` and `--plan`
+> print the order or the plan without uploading. `.github/scripts/publish-crates.test.sh` checks the order of the real
+> workspace, and the order, skip and failure paths against stub `cargo` and `curl` commands.
+>
+> **CI.** Jobs: `check` (fmt, `cargo sort`, clippy, docs), `security`, `build`, `test` (Node.js 22.18.0; clippy also
+> on the macOS and Windows stable legs), `coverage`, `msrv`, `benchmark`, `publish-dry-run` ("Publish Dry Run": the
+> step "Test the release scripts" runs `wait-ci-success.test.sh` and `publish-crates.test.sh`, then the changelog
+> section, two license files per package and `cargo publish --workspace --dry-run --locked`), `semver`
+> (`cargo-semver-checks`, step non-blocking until the 1.0.0 baseline, #686) and `node-latest` (latest Node.js, Bun,
+> Deno; fails if the runtime tests skip). `CI Success` needs all of them. Warnings are errors through
+> `build.warnings = "deny"` in `.cargo/config.toml`.
+> - A push to `master` runs every job regardless of the changed paths, and `CI Success` fails there when a needed
+>   job is `skipped`.
+> - Elsewhere `CI Success` accepts `skipped`. On pull requests and other branches `publish-dry-run` runs only for
+>   changes to manifests, the lockfile, license files, `ci.yml`, `release.yml` or `.github/scripts/`. Scheduled runs
+>   skip it.
+> - Concurrency groups `master` pushes per commit SHA, so a newer push or a scheduled run does not cancel the run of
+>   an earlier `master` commit; other runs are grouped per ref and superseded ones are cancelled.
+> - `Release Build` (`master` only) is not needed by `CI Success`, so the release neither waits for it nor is blocked
+>   by its failure.
+>
+> **Accepted limits (#728).** The accepted CI run has no age limit and the release runs no advisory check of its own,
+> so an advisory or a yank published after that run is not caught at tag time. Tests are not re-run with the toolchain
+> and runner images of the release.
+>
+> **Recovery.**
+> - CI failed: re-run the failed CI jobs on `master`, then "Re-run failed jobs" on the release run. Successful builds
+>   are not repeated while their artifacts exist (10 days).
+> - The wait timed out: once `CI Success` is green, "Re-run failed jobs" on the release run.
+> - Publishing stopped part way: "Re-run failed jobs"; published versions are skipped.
+> - No `ci.yml` push run on `master` exists for the tagged commit (not the head of its push, `[skip ci]`, deleted
+>   run): the release fails and there is no fallback trigger.
 >
 > Status: `NFR-MNT-040` to `NFR-MNT-044` and `NFR-MNT-048` are implemented; `NFR-MNT-046` has its job, non-blocking.
-> The release graph has not run yet: the `NFR-MNT-049` rehearsal is its proof.
+> The graph and the publishing script of #728 have not run in GitHub Actions yet; their first real run is the next
+> release tag. `NFR-MNT-049` records the rehearsal.
 >
-> **Approval gate (#697).** `publish-crates` waits for approval in the `release` environment. Release artifacts are
-> retained for 10 days from upload (repository cap), so the approval must happen within 10 days; after that the crates
-> are published and the GitHub release job fails. No checkout in `ci.yml` or `release.yml` persists credentials, and the
-> CI `coverage` job and the release `gate` and `build` jobs request only `contents: read` (#700). Making
-> crates.io itself require the environment is open (#706).
+> **Approval and permissions (#697, #700).** `publish-crates` waits for approval in the `release` environment. Release
+> artifacts are retained for 10 days from upload (repository cap), so the approval must happen within 10 days; after
+> that the crates are published and the GitHub release job fails. No checkout in `ci.yml` or `release.yml` persists
+> credentials. The CI `coverage` job requests only `contents: read`. `release.yml` defaults to `contents: read`;
+> `wait-ci` adds `actions: read`, only `publish-crates` has `id-token: write`, only `release` has `contents: write`,
+> and no repository secret other than the workflow token is used. Making crates.io itself require the environment is
+> open (#706).
 >
 > **Cache policy (#692).** The repository cache quota is 10 GB. Beta legs save nothing, `publish-dry-run` and
-> `node-latest` restore only, the other cached CI jobs save on the default branch only, and the release workflow uses
-> no build cache.
+> `node-latest` restore only, the `check`, `build`, `test`, `coverage`, `msrv` and `benchmark` jobs save on the default
+> branch only, and the release workflow uses no build cache.
 
 | ID | Requirement | Priority | Acceptance criteria |
 |----|-------------|----------|---------------------|
-| NFR-MNT-040 | WHEN a release tag `vX.Y.Z` is pushed, THE SYSTEM SHALL verify before any build or publish step that `X.Y.Z` equals the workspace version and every intra-workspace dependency version, and that `CHANGELOG.md` has a section `[X.Y.Z]` with no entry left under `[Unreleased]` | must | A tag whose version differs from the manifest, or with no changelog section, fails the first job; a run on a throwaway tag shows both failures |
-| NFR-MNT-041 | THE SYSTEM SHALL run, as a gate that every artifact-producing job depends on (`needs:`), the full check set on the tagged commit with the exact CI invocations: `cargo +nightly fmt --check`, `cargo +stable clippy --all-targets --all-features --workspace -- -D warnings`, `cargo nextest run --all-features --workspace --no-fail-fast`, `cargo test --doc --all-features --workspace`, `cargo-deny`, the MSRV check and the docs build. Nothing public (GitHub Release, archives, crates) SHALL be created before the gate passes | must | In the workflow graph no job that uploads a release asset or calls `cargo publish` can start unless the gate job succeeded; the gate job's commands match `.github/workflows/ci.yml` |
-| NFR-MNT-042 | THE SYSTEM SHALL run `cargo publish --workspace --dry-run` as a gate before the real publish, and SHALL run it on every pull request that changes a manifest, the lockfile or the release workflow | must | The dry-run step exists in the release workflow before the publish step and in CI behind a path filter; a manifest error (missing metadata, an unpublishable path dependency) fails the PR |
-| NFR-MNT-043 | THE SYSTEM SHALL publish the seven crates in dependency order and SHALL be safe to re-run after a partial failure: a crate version already on crates.io is skipped, and a crate version different from the tag is never published | must | Re-running the workflow on a tag where the first crates are already published completes the rest; the job log lists published, skipped and failed crates |
+| NFR-MNT-040 | WHEN a release tag `vX.Y.Z` is pushed, THE SYSTEM SHALL verify before any build or publish step that the tagged commit is reachable from `master`, that `X.Y.Z` equals the workspace version and every intra-workspace dependency version, and that `CHANGELOG.md` has a section `[X.Y.Z]` with no entry left under `[Unreleased]` | must | A tag whose commit is not reachable from `master`, whose version differs from the manifest, or with no changelog section, fails the first job; a run on a throwaway tag shows these failures |
+| NFR-MNT-041 | THE SYSTEM SHALL NOT create anything public for a release tag (crates, GitHub Release, release assets) unless the `CI Success` job of the `ci.yml` push run on `master` for the tagged commit SHA has succeeded. That CI run provides the full check set (format, clippy, tests, doc tests, `cargo-deny`, MSRV, docs, publish dry run); the release workflow does not repeat it. Release binaries MAY be built and kept as workflow run artifacts before the result is known | must | The job that calls `cargo publish` and the job that creates the GitHub Release require both the CI wait and every build job; the wait accepts only a successful `CI Success` of the tagged SHA; on a `master` push `CI Success` accepts only `success` from every job it needs |
+| NFR-MNT-042 | THE SYSTEM SHALL run `cargo publish --workspace --dry-run` as part of `CI Success`, on every push to `master` and on every pull request that changes a manifest, the lockfile or the release workflow. Because the real publish derives its order separately from the dry run, THE SYSTEM SHALL test that order, and the CI wait of `NFR-MNT-041`, in the same CI job | must | The dry run, `publish-crates.test.sh` and `wait-ci-success.test.sh` are steps of `publish-dry-run`, which `CI Success` needs: it runs on every `master` push, on pull requests behind a path filter that includes `.github/scripts/**`, and not on schedule; the release workflow has no dry-run step; a manifest error (missing metadata, an unpublishable path dependency) fails the PR |
+| NFR-MNT-043 | THE SYSTEM SHALL publish the seven crates in dependency order, counting `normal`, `build` and versioned `dev` dependencies (a path-only `dev` dependency adds no order), and SHALL be safe to re-run after a partial failure: a crate version already on crates.io, yanked or not, is skipped, and a crate version different from the tag is never published. WHEN the registry state of a version cannot be determined, THE SYSTEM SHALL fail and SHALL NOT treat it as unpublished. THE SYSTEM SHALL upload a crate only after the workspace versions it depends on are available in the index | must | Re-running the workflow on a tag where the first crates are already published completes the rest; the job log lists published, skipped and failed crates; a cycle or an incomplete order fails before the first upload; `publish-crates.test.sh` covers the order, the skips, a cycle, an unknown registry state and an index timeout; publishing verifies packages and uses `--locked` |
 | NFR-MNT-044 | THE SYSTEM SHALL take the GitHub Release body from the `[X.Y.Z]` section of `CHANGELOG.md` verbatim and SHALL fail when that section is missing or empty; it SHALL NOT use `git log` subjects or auto-generated notes as the body | must | The release body of a tag equals the changelog section byte for byte; a tag with an empty section fails before the release is created |
 | NFR-MNT-045 | THE SYSTEM SHALL list every change that is breaking per `NFR-COM-040` under `### Breaking` of the version's changelog section, one line ending with the PR link | must | The `semver-checks` result and the review are compared against the section before the tag; a breaking PR without the entry blocks the release |
-| NFR-MNT-046 | THE SYSTEM SHALL run `cargo semver-checks` in CI for each of the seven published crates against the last published version on crates.io, on every pull request and in the release gate, with the action pinned to a full commit SHA | must (from the 1.0.0 baseline) | The job exists, covers all seven crates and fails on a major-level lint; before 1.0.0 is published there is no meaningful baseline, so the job is added with the 1.0.0 release (#679) and until then runs without failing the build |
+| NFR-MNT-046 | THE SYSTEM SHALL run `cargo semver-checks` in CI for each of the seven published crates against the last published version on crates.io, on every pull request and on every `master` push whose `CI Success` a release requires, with the action pinned to a full commit SHA | must (from the 1.0.0 baseline) | The job exists, covers all seven crates and fails on a major-level lint; before 1.0.0 is published there is no meaningful baseline, so the job is added with the 1.0.0 release (#679) and until then runs without failing the build |
 | NFR-MNT-047 | WHEN `cargo semver-checks` reports a lint on a change intended as compatible, THE SYSTEM SHALL fix the change or reclassify it as breaking with a major version; a suppression of a lint SHALL carry a comment naming the issue and the reason and is **Ask First** | must | No exclusion, lint allow or baseline override exists without that comment. `cargo semver-checks` cannot see MSRV, behavior, wire or CLI changes, so those stay covered by the `NFR-COM-040` review, the `NFR-COM-055` fixtures and the `NFR-COM-060` to `NFR-COM-062` tests |
 | NFR-MNT-048 | THE SYSTEM SHALL keep crates.io publication on trusted publishing (OIDC, no long-lived token) and every workflow action pinned to a full commit SHA with a trailing version comment | must | `.github/workflows/*.yml` contains no `uses:` with a tag or branch; the publish job holds no secret token |
-| NFR-MNT-049 | BEFORE the first 1.0.0 tag, THE SYSTEM SHALL complete one rehearsal release (a 0.12.0 trial as in #669) that passes every gate above and leaves the latest version of all seven crates on crates.io | must (one time) | The rehearsal run links to the passing gate, dry run and publish; crates.io lists the trial version for the seven crates |
+| NFR-MNT-049 | BEFORE the first 1.0.0 tag, THE SYSTEM SHALL complete one rehearsal release (a 0.12.0 trial as in #669) that passes every release check and leaves the latest version of all seven crates on crates.io. The `v0.12.0` release (#698) is that rehearsal; neither the job graph nor the publishing script of #728 requires a second one | must (one time) | Recorded: release run 46289408140, on the former graph, did not pass unaided. Attempt 1 failed while publishing `mcp-execution-skill`; `mcp-execution-codegen` 0.12.0 was then published manually, outside trusted publishing, and attempt 2 published the rest and created the GitHub Release; crates.io has 0.12.0 of the seven crates |
 
 ### 12.7 Open decisions (Ask First)
 
@@ -623,7 +695,7 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 | NFR-COM-050 to NFR-COM-056 | Golden fixtures and mismatch tests under `crates/*/tests/` | CI (`test` job) | Every push/PR |
 | NFR-COM-060 to NFR-COM-066 | `docs_examples` test, golden JSON tests and binary-level exit-code tests | CI (`test` job) | Every push/PR |
 | NFR-COM-070 to NFR-COM-072 | `msrv` job and diff review | CI | Every push/PR |
-| NFR-MNT-040 to NFR-MNT-049 | Release workflow gates, a throwaway-tag run and the rehearsal release | Release workflow | Every tag, and once before 1.0.0 |
+| NFR-MNT-040 to NFR-MNT-049 | Release `preflight` and CI wait, the `CI Success` job, `wait-ci-success.test.sh` and `publish-crates.test.sh`, a throwaway-tag run and the rehearsal release | Release workflow and CI | Every tag, every `master` push, pull requests that change release files, and once before 1.0.0 |
 
 | BRD | SRS | NFR | Block specs |
 |-----|-----|-----|-------------|
