@@ -8,16 +8,6 @@ on:
   schedule:
     # Weekly security audit on Sundays at midnight
     - cron: "0 0 * * 0"
-  # The release workflow calls this workflow as its gate with `full: true`.
-  workflow_call:
-    inputs:
-      full:
-        description: "Run every job and require each one to succeed"
-        type: boolean
-        default: false
-    secrets:
-      CODECOV_TOKEN:
-        required: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,18 +17,19 @@ env:
   # Don't use RUSTFLAGS=-D warnings, use workspace lints configuration instead
   RUSTUP_MAX_RETRIES: 10
 
-# Cancel previous runs on new push
+# Cancel superseded runs; master pushes are grouped per commit because the release waits for each.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
   # Detect whether the diff touches anything beyond documentation so the full
   # check chain can be skipped on docs-only changes. Workflow file changes
   # always force the full chain to run, since they could be the thing that's
-  # broken. Scheduled runs (weekly security audit) always run everything too,
-  # since there's no meaningful diff to compare against. A `full` call (the
-  # release gate) runs everything and skips the filter.
+  # broken. Scheduled runs (weekly security audit) have no meaningful diff to
+  # compare against, so they run every job gated on `run-checks`, but not the
+  # publish dry run. A push to master runs every job regardless of the diff:
+  # the release relies on its result.
   changes:
     name: Detect Changes
     runs-on: ubuntu-latest
@@ -46,15 +37,15 @@ jobs:
     permissions:
       contents: read
     outputs:
-      run-checks: ${{ inputs.full || github.event_name == 'schedule' || steps.filter.outputs.code == 'true' || steps.filter.outputs.workflows == 'true' }}
-      run-publish: ${{ inputs.full || steps.filter.outputs.manifests == 'true' }}
+      run-checks: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'schedule' || steps.filter.outputs.code == 'true' || steps.filter.outputs.workflows == 'true' }}
+      run-publish: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || steps.filter.outputs.manifests == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Check changed paths
-        if: github.event_name != 'schedule' && !inputs.full
+        if: github.event_name != 'schedule'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
@@ -387,8 +378,8 @@ jobs:
 
   # Packaging gate: every crate must package and compile from its own tarball,
   # and the workspace version needs a changelog section for the release notes.
-  # Runs for the release gate and for diffs that touch manifests, the lockfile,
-  # license files or the release workflow.
+  # Runs on every master push and for diffs that touch manifests, the lockfile,
+  # license files, these workflows or the release scripts.
   publish-dry-run:
     name: Publish Dry Run
     needs: [changes]
@@ -413,6 +404,11 @@ jobs:
           # Restore only, to stay within the cache quota.
           shared-key: "build-ubuntu-latest-stable"
           save-if: false
+
+      - name: Test the release scripts
+        run: |
+          .github/scripts/wait-ci-success.test.sh
+          .github/scripts/publish-crates.test.sh
 
       - name: Check the changelog section of the workspace version
         run: |
@@ -565,23 +561,22 @@ jobs:
       contents: read
     steps:
       - name: Check all jobs
-        # `skipped` is an acceptable outcome on push and pull requests: on docs-only
-        # diffs the gated jobs skip themselves via the `changes` job's outputs rather
-        # than failing, and this status check must still report success rather than
-        # staying red or pending. A `full` call (the release gate) never skips, so
-        # there every job must be `success`.
+        # `skipped` is acceptable on pull requests and other branches: on docs-only
+        # diffs the gated jobs skip themselves via the `changes` job's outputs, and
+        # this status check must still report success. The release publishes on the
+        # result of a master push, so there every job must be `success`.
         env:
-          FULL: ${{ inputs.full }}
+          MASTER_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           for result in $RESULTS; do
             if [[ "$result" == "success" ]]; then
               continue
             fi
-            if [[ "$result" == "skipped" && "$FULL" != "true" ]]; then
+            if [[ "$result" == "skipped" && "$MASTER_PUSH" != "true" ]]; then
               continue
             fi
-            echo "A required job reported '$result' (full run: ${FULL:-false})"
+            echo "A required job reported '$result' (master push: $MASTER_PUSH)"
             exit 1
           done
           echo "All required jobs passed"

@@ -336,9 +336,11 @@ else is internal (`NFR-COM-031`, `NFR-COM-032`).
 whole 1.x line; OD-4 (c) foreign types (#678); OD-5 (a) minimal `cli` and `server` surface (#675). **Open (Ask First):**
 OD-3, MSRV against semver for libraries. See [[NFR-mcp-execution-2026-07-27#12.7 Open decisions (Ask First)]].
 
-The API freeze items (#674 to #680) and the release pipeline (#672, `NFR-MNT-040` to `NFR-MNT-044`) are implemented;
-the pipeline is proven only by the rehearsal release (`NFR-MNT-049`). Still open before the tag include #686
-(blocking semver check) and #706 (crates.io trusted publishers and the `release` environment).
+The API freeze items (#674 to #680) and the release pipeline (#672, `NFR-MNT-040` to `NFR-MNT-044`) are implemented.
+The pipeline now waits for `CI Success` of the tagged `master` commit and publishes with its own ordering script
+(#728); that graph has not run in GitHub Actions yet. The rehearsal (`NFR-MNT-049`) was the `v0.12.0` release on the
+former graph. Still open before the tag include #686 (blocking semver check) and #706 (crates.io trusted publishers
+and the `release` environment).
 
 ## See Also
 
