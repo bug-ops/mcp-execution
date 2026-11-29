@@ -25,4 +25,5 @@ fn test_config_types_are_send_sync() {
 fn test_error_is_send_sync() {
     // Error type must be Send + Sync
     assert_send_sync::<Error>();
+    assert_send_sync::<RegularFileError>();
 }

@@ -20,6 +20,7 @@ cargo add mcp-execution-skill
 ## Usage
 
 ```rust
+use mcp_execution_core::ServerSlug;
 use mcp_execution_skill::{scan_tools_directory, build_skill_context};
 use std::path::Path;
 
@@ -29,7 +30,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tools = scan_tools_directory(Path::new("~/.claude/servers/github")).await?;
 
     // Build skill generation context
-    let context = build_skill_context("github", &tools, None, None);
+    let server_id = ServerSlug::new("github")?;
+    let context = build_skill_context(&server_id, &tools.tools, None, None, None);
 
     // Use context.generation_prompt with LLM to generate SKILL.md
     println!("Skill: {}", context.skill_name);
@@ -89,9 +91,21 @@ use mcp_execution_skill::build_skill_context;
 
 // Add use-case hints for better context
 let hints = vec!["managing pull requests".to_string(), "code review".to_string()];
-let context = build_skill_context("github", &tools, Some(&hints), None);
+let context = build_skill_context(&server_id, &tools.tools, Some(&hints), None, None);
 
 println!("Categories: {:?}", context.categories.len());
+```
+
+### Name a Custom Servers Directory
+
+By default the skill and prompt name `~/.claude/servers`. For another directory, pass it as a
+`ServersDirText`, which refuses a path that cannot be written verbatim:
+
+```rust
+use mcp_execution_skill::ServersDirText;
+
+let dir = ServersDirText::new(Path::new("/srv/mcp servers"))?;
+let context = build_skill_context(&server_id, &tools.tools, None, None, Some(&dir));
 ```
 
 ## Types

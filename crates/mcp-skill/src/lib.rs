@@ -20,7 +20,7 @@
 //! # async fn example() -> Result<(), ScanError> {
 //! let result = scan_tools_directory(Path::new("~/.claude/servers/github")).await?;
 //! let server_id = ServerSlug::new("github").unwrap();
-//! let context = build_skill_context(&server_id, &result.tools, None, None);
+//! let context = build_skill_context(&server_id, &result.tools, None, None, None);
 //! # Ok(())
 //! # }
 //! ```
@@ -45,6 +45,6 @@ pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_
 pub use types::{
     GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH, MAX_SKILL_DESCRIPTION_LENGTH,
     MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH, MAX_USE_CASE_HINTS, SaveSkillParams,
-    SaveSkillResult, SkillCategory, SkillDirectoryMismatch, SkillMetadata, SkillName,
-    SkillNameError, SkillTool, ToolExample,
+    SaveSkillResult, ServersDirText, ServersDirTextError, SkillCategory, SkillDirectoryMismatch,
+    SkillMetadata, SkillName, SkillNameError, SkillTool, ToolExample,
 };

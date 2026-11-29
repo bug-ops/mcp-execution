@@ -27,8 +27,8 @@ use mcp_execution_files::FilesBuilder;
 use mcp_execution_introspector::{Introspector, ToolInfo};
 use mcp_execution_skill::{
     GenerateSkillParams, MAX_TOOL_FILES, OutputPathError, SaveSkillParams, SaveSkillResult,
-    ScanError, SkillName, build_skill_context, ensure_no_delimiter, extract_skill_metadata,
-    resolve_skill_output_path, scan_tools_directory, skill_directory_name,
+    ScanError, ServersDirText, SkillName, build_skill_context, ensure_no_delimiter,
+    extract_skill_metadata, resolve_skill_output_path, scan_tools_directory, skill_directory_name,
 };
 use rmcp::handler::server::ServerHandler;
 use rmcp::handler::server::tool::ToolRouter;
@@ -864,6 +864,7 @@ impl GeneratorService {
         ensure_no_delimiter(params.server_id.as_str())
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
 
+        let is_custom_dir = params.servers_dir.is_some();
         let servers_dir =
             ServersDir::resolve(params.servers_dir).map_err(|error| home_dir_error(&error))?;
         let server_dir = servers_dir.as_path().join(params.server_id.as_str());
@@ -872,6 +873,10 @@ impl GeneratorService {
         if !server_dir.exists() {
             return Err(server_dir_not_found_error(&server_dir));
         }
+
+        let named_servers_dir = is_custom_dir
+            .then(|| name_servers_dir(servers_dir.as_path()))
+            .transpose()?;
 
         // Scan and parse tool files. A missing or version-mismatched sidecar reflects the
         // same "not generated / stale directory" caller situation as the `!server_dir.exists()`
@@ -932,6 +937,7 @@ impl GeneratorService {
             &scan_result.tools,
             params.use_case_hints.as_deref(),
             skill_name.as_ref(),
+            named_servers_dir.as_ref(),
         );
 
         // Surface non-fatal drift warnings (e.g. `.ts` files excluded for lacking
@@ -1199,6 +1205,18 @@ fn home_dir_error(error: &HomeDirError) -> McpError {
             None,
         ),
     }
+}
+
+/// A custom servers directory as the generation prompt names it: absolute, with symlinks left
+/// unresolved (canonicalizing would yield a `\\?\` form on Windows).
+///
+/// A path that cannot be made absolute (such as an empty one) or written verbatim is
+/// `invalid_params`; neither message carries the path.
+fn name_servers_dir(servers_dir: &Path) -> Result<ServersDirText, McpError> {
+    let absolute = std::path::absolute(servers_dir)
+        .map_err(|error| McpError::invalid_params(format!("invalid servers_dir: {error}"), None))?;
+    ServersDirText::new(&absolute)
+        .map_err(|error| McpError::invalid_params(format!("invalid servers_dir: {error}"), None))
 }
 
 /// Builds the `generate_skill` error for a missing server directory, redacting the home path.
@@ -4885,24 +4903,12 @@ mod tests {
         );
     }
 
-    /// Issue #435: a valid custom `skill_name` must be honored end to end through the actual
-    /// `generate_skill` MCP handler — this is the exact layer the original bug lived in (the
-    /// handler called `build_skill_context` before threading the custom name through, so
-    /// `generation_prompt` always embedded the `{server_id}` default name regardless of
-    /// what was requested). Covers FR-001/FR-005: `generation_prompt` contains the custom name,
-    /// the stale default does not appear, and `result.skill_name` matches what's in the prompt.
-    #[tokio::test]
-    async fn test_generate_skill_requires_custom_skill_name_to_equal_its_directory() {
+    /// Writes a generated directory of one tool for the server `test-server` under `base_dir`.
+    async fn write_one_tool_server(base_dir: &Path) {
         use mcp_execution_core::metadata::{
             METADATA_FILE_NAME, METADATA_SCHEMA_VERSION, ParameterMetadata, ServerMetadata,
             ToolMetadata as SidecarToolMetadata,
         };
-        use mcp_execution_skill::GenerateSkillResult;
-        use tempfile::TempDir;
-
-        let service = GeneratorService::new();
-        let temp_dir = TempDir::new().unwrap();
-        let base_dir = temp_dir.path().to_path_buf();
 
         let target_dir = base_dir.join("test-server");
         tokio::fs::create_dir_all(&target_dir).await.unwrap();
@@ -4932,6 +4938,69 @@ mod tests {
         tokio::fs::write(target_dir.join("createIssue.ts"), "export {}")
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn test_empty_servers_dir_is_invalid_params() {
+        let error = name_servers_dir(Path::new("")).unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn test_generate_skill_names_the_custom_servers_dir_in_the_prompt() {
+        use mcp_execution_skill::GenerateSkillResult;
+
+        let service = GeneratorService::new();
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let params = |base_dir: &Path| {
+            serde_json::from_value::<GenerateSkillParams>(serde_json::json!({
+                "server_id": "test-server",
+                "servers_dir": base_dir,
+            }))
+            .unwrap()
+        };
+
+        let plain = temp_dir.path().join("my servers");
+        write_one_tool_server(&plain).await;
+        let content = service
+            .generate_skill(Parameters(params(&plain)), CancellationToken::new())
+            .await
+            .unwrap();
+        let text = &content.content[0].as_text().unwrap().text;
+        let parsed: GenerateSkillResult = serde_json::from_str(text).unwrap();
+        let expected = format!("run --servers-dir '{}' script.ts", plain.display());
+        assert!(
+            parsed.generation_prompt.contains(&expected),
+            "{}",
+            parsed.generation_prompt
+        );
+
+        let quoted = temp_dir.path().join("o'brien");
+        write_one_tool_server(&quoted).await;
+        let refused = service
+            .generate_skill(Parameters(params(&quoted)), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::INVALID_PARAMS);
+        assert!(!refused.message.contains("brien"), "{}", refused.message);
+    }
+
+    /// Issue #435: a valid custom `skill_name` must be honored end to end through the actual
+    /// `generate_skill` MCP handler — this is the exact layer the original bug lived in (the
+    /// handler called `build_skill_context` before threading the custom name through, so
+    /// `generation_prompt` always embedded the `{server_id}` default name regardless of
+    /// what was requested). Covers FR-001/FR-005: `generation_prompt` contains the custom name,
+    /// the stale default does not appear, and `result.skill_name` matches what's in the prompt.
+    #[tokio::test]
+    async fn test_generate_skill_requires_custom_skill_name_to_equal_its_directory() {
+        use mcp_execution_skill::GenerateSkillResult;
+        use tempfile::TempDir;
+
+        let service = GeneratorService::new();
+        let temp_dir = TempDir::new().unwrap();
+        let base_dir = temp_dir.path().to_path_buf();
+        write_one_tool_server(&base_dir).await;
 
         let params = |skill_name: &str| {
             serde_json::from_value::<GenerateSkillParams>(serde_json::json!({

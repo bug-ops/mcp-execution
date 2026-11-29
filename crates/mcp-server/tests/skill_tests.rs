@@ -180,6 +180,7 @@ async fn test_build_skill_context_integration() {
         &tools,
         Some(&use_case_hints),
         None,
+        None,
     );
 
     assert_eq!(context.server_id.as_str(), "github");
@@ -313,7 +314,7 @@ async fn test_build_skill_context_many_categories() {
         })
         .collect();
 
-    let context = build_skill_context(&ServerSlug::new("test").unwrap(), &tools, None, None);
+    let context = build_skill_context(&ServerSlug::new("test").unwrap(), &tools, None, None, None);
 
     assert_eq!(context.tool_count, 20);
     assert_eq!(context.categories.len(), 5);
@@ -328,7 +329,7 @@ async fn test_build_skill_context_many_categories() {
 async fn test_build_skill_context_empty_tools() {
     let tools: Vec<ParsedToolFile> = vec![];
 
-    let context = build_skill_context(&ServerSlug::new("test").unwrap(), &tools, None, None);
+    let context = build_skill_context(&ServerSlug::new("test").unwrap(), &tools, None, None, None);
 
     assert_eq!(context.tool_count, 0);
     assert_eq!(context.categories.len(), 0);

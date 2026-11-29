@@ -654,23 +654,49 @@ async fn existing_scripts_dir(skill_dir: &Path) -> Result<Option<PathBuf>, Scrip
     Ok(Some(skill_dir.join(SCRIPTS_DIR)))
 }
 
-/// Names of the regular `*.ts` files in `dir`, sorted, at most `limit` of them.
-async fn script_file_names(dir: &Path, limit: usize) -> Result<Vec<String>, ScriptError> {
+/// UTF-8 names of the `*.ts` entries of a `scripts/` directory, split by entry type.
+struct ScriptEntries {
+    regular: Vec<String>,
+    /// Directories, links, FIFOs and anything else that must never be opened.
+    irregular: Vec<String>,
+}
+
+/// How [`check`] treats a `*.ts` entry.
+#[derive(Clone, Copy)]
+enum EntryKind {
+    Regular,
+    Irregular,
+}
+
+/// The `*.ts` entries of `dir`; each list is sorted and holds at most `limit` names.
+async fn script_entries(dir: &Path, limit: usize) -> Result<ScriptEntries, ScriptError> {
     let mut entries = tokio::fs::read_dir(dir).await.map_err(ScriptError::Io)?;
-    let mut names = Vec::new();
+    let mut found = ScriptEntries {
+        regular: Vec::new(),
+        irregular: Vec::new(),
+    };
     while let Some(entry) = entries.next_entry().await.map_err(ScriptError::Io)? {
-        let is_script = Path::new(&entry.file_name()).extension() == Some(OsStr::new("ts"));
-        let is_file = entry.file_type().await.is_ok_and(|kind| kind.is_file());
-        if is_script
-            && is_file
-            && let Some(name) = entry.file_name().to_str()
-        {
-            names.push(name.to_owned());
+        let file_name = entry.file_name();
+        if Path::new(&file_name).extension() != Some(OsStr::new(SCRIPT_EXTENSION)) {
+            continue;
         }
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        // `file_type` does not follow links.
+        let is_file = entry.file_type().await.is_ok_and(|kind| kind.is_file());
+        let names = if is_file {
+            &mut found.regular
+        } else {
+            &mut found.irregular
+        };
+        names.push(name.to_owned());
     }
-    names.sort();
-    names.truncate(limit);
-    Ok(names)
+    for names in [&mut found.regular, &mut found.irregular] {
+        names.sort();
+        names.truncate(limit);
+    }
+    Ok(found)
 }
 
 /// Reads the header of the script file `file_name` in `dir`. The file stem is validated before
@@ -817,7 +843,7 @@ pub async fn save(
             name: name.as_str().to_owned(),
         });
     }
-    if !exists && script_file_names(dir, usize::MAX).await?.len() >= MAX_SCRIPTS_PER_SKILL {
+    if !exists && script_entries(dir, usize::MAX).await?.regular.len() >= MAX_SCRIPTS_PER_SKILL {
         return Err(ScriptError::TooManyScripts {
             limit: MAX_SCRIPTS_PER_SKILL,
         });
@@ -882,7 +908,7 @@ pub async fn list(skill_dir: &Path) -> Result<Vec<ScriptListing>, ScriptError> {
         return Ok(Vec::new());
     };
     let mut listings = Vec::new();
-    for file_name in script_file_names(&dir, MAX_SCRIPTS_PER_SKILL).await? {
+    for file_name in script_entries(&dir, MAX_SCRIPTS_PER_SKILL).await?.regular {
         if let Ok(header) = read_header(&dir, &file_name).await {
             listings.push(ScriptListing {
                 name: header.name,
@@ -899,8 +925,9 @@ pub async fn list(skill_dir: &Path) -> Result<Vec<ScriptListing>, ScriptError> {
 ///
 /// Never modifies anything; reports scripts that reference tools missing from `metadata` (a
 /// tool of another server counts as missing) and every invalid script once, with its
-/// [`InvalidScriptReason`]. A `scripts/` directory that cannot be inspected is reported as one
-/// unreadable entry named `scripts`.
+/// [`InvalidScriptReason`]. A `*.ts` entry that is not a regular file (a directory, a link, a
+/// FIFO) is reported as unreadable without being opened. A `scripts/` directory that cannot be
+/// inspected is reported as one unreadable entry named `scripts`.
 ///
 /// # Examples
 ///
@@ -928,12 +955,28 @@ pub async fn check(skill_dir: &Path, metadata: &ServerMetadata) -> CheckReport {
             return report;
         }
     };
-    let Ok(file_names) = script_file_names(&dir, MAX_SCRIPTS_PER_SKILL).await else {
+    let Ok(entries) = script_entries(&dir, MAX_SCRIPTS_PER_SKILL).await else {
         report.invalid_scripts.push(uninspectable_dir());
         return report;
     };
-    for file_name in file_names {
-        match read_header(&dir, &file_name).await {
+    let mut files: Vec<(String, EntryKind)> = entries
+        .regular
+        .into_iter()
+        .map(|name| (name, EntryKind::Regular))
+        .chain(
+            entries
+                .irregular
+                .into_iter()
+                .map(|name| (name, EntryKind::Irregular)),
+        )
+        .collect();
+    files.sort_by(|(left, _), (right, _)| left.cmp(right));
+    for (file_name, kind) in files {
+        let header = match kind {
+            EntryKind::Regular => read_header(&dir, &file_name).await,
+            EntryKind::Irregular => Err(InvalidScriptReason::Unreadable),
+        };
+        match header {
             Ok(header) => {
                 for tool in header.tools {
                     let known = tool.server == metadata.server_id

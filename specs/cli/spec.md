@@ -481,13 +481,19 @@ directory only; exit 2, nothing written), then validates `server` with `ServerSl
 classification), resolves the tool directory (default
 `~/.claude/servers/{server}`), scans via `scan_tools_directory`, then calls
 the private `prepare_skill_context(server, tools, hints, skill_name,
-output_path) -> Result<(GenerateSkillResult, PathBuf)>`, and **renders
+output_path, servers_dir) -> Result<(GenerateSkillResult, Option<PathBuf>)>`, and **renders
 `SKILL.md` directly** (`render_skill_md`) — no LLM/prompt round-trip, unlike
 `mcp-server`'s `generate_skill`/`save_skill` split. The crate's own doc
 comment recommends preferring the MCP server path for "optimal results,"
 since it can leverage Claude's own summarization instead of the mechanical
 template-only rendering this command does. Refuses to overwrite an existing
 output file unless `--overwrite`.
+
+**A given `--servers-dir` is written into the skill (#715).** The workflow text then names that directory's catalog and
+`run --servers-dir '<dir>' script.ts` ([[../skill/spec]] §6). The written form is the resolved directory (a leading `~`
+expanded) made absolute with `std::path::absolute`; symlinks are not resolved, and the path is not canonicalized
+(which would give a `\\?\` form on Windows). A directory that cannot be written verbatim (`ServersDirText`) is
+`CoreError::InvalidArgument` (exit 2) before anything is written. Without the option the output is unchanged.
 
 `prepare_skill_context` validates a custom `skill_name` (if any) via
 `SkillName::new` up front, then passes it straight into
@@ -530,6 +536,9 @@ runs `catalog --server=<id>`; it needs `mcp-execution-cli` on the host's `PATH`.
 - stdout is one wrapped, escaped block of whole entries, each line sanitized and
   made inert (`to_inert_skill_text`); when entries are left out, the line "The
   catalog is cut at the load-time bound; read <path> for every tool." follows;
+- the file is read through `open_regular_file` ([[../core/spec]], #719), so the
+  symlink and file-type checks apply to the opened handle; on Windows every
+  reparse point is refused;
 - otherwise it is the single line "No catalog could be inserted here; read
   <path>.", printed when the file is missing, is not a regular file (a symlink
   included), is not UTF-8 or cannot be read, when the servers directory cannot be
@@ -1180,7 +1189,8 @@ it.
 
 - `list` prints `name [writes]: description (tools)`; `check` prints `script: missing tool server/tool` and
   `<file>: <reason>` for an invalid script (`invalid script name: <rule>`, `invalid header` or `unreadable`,
-  [[../skill/spec]] §13) and exits 5 on any problem, 0 when clean; `--format json` is structured, with
+  [[../skill/spec]] §13; a `*.ts` entry of `scripts/` that is not a regular file is reported as `unreadable` without
+  being opened, #718) and exits 5 on any problem, 0 when clean; `--format json` is structured, with
   `invalid_scripts: [{"file", "reason"}]` and `reason` one of `invalid_name`, `invalid_header`, `unreadable`
   (breaking, #712; formerly a list of file names). `check` takes
   `--servers-dir` (#619; `CheckArgs` wraps the shared `ScriptsArgs` and the option, `ScriptsAction::Check(CheckArgs)`) and
@@ -1293,12 +1303,9 @@ tests. A missing config base is an error, never a silent temp-dir fallback.
 - Unit tests that raise signals, redirect `HOME` or install a scoped log subscriber run only under `cargo nextest`, which gives
   each test its own process (#658; `commands::common::test_isolation`, `process_per_test`; the former `HOME_ENV_LOCK` is gone).
   Under plain `cargo test` they skip with a stderr line; under nextest without `NEXTEST_EXECUTION_MODE=process-per-test` they panic.
-- `.config/nextest.toml` (#666), macOS only: the binaries `acceptance_run_tty`, `acceptance_run_tty_ignored_keys`
-  and `acceptance_helper` run exclusively (`threads-required = "num-test-threads"`) with a 2 s `leak-timeout`,
-  because a test spawned in parallel can inherit another test's output pipe.
-- The same file recommends cargo-nextest 0.9.148 or later (`nextest-version`, #704): release 0.9.145 fixed the macOS
-  capture-pipe inheritance behind the remaining false LEAK flags, and 12 full macOS runs on 0.9.152 showed none. The
-  #666 override is unchanged.
+- `.config/nextest.toml` recommends cargo-nextest 0.9.148 or later (`nextest-version`, #704): release 0.9.145 fixed the
+  macOS capture-pipe inheritance behind false LEAK flags. The macOS-only override of #666, which ran three test binaries
+  exclusively, is removed (#717): 12 full macOS runs without it on 0.9.152 showed no LEAK flag.
 - Tests that need `~/.claude/mcp.json` are `#[ignore]`d on Windows: `dirs::home_dir()` ignores `HOME` and `USERPROFILE`
   there, so the file cannot be redirected (#604).
 
@@ -1638,7 +1645,7 @@ saved scripts therefore belong beside `SKILL.md`, and the commands that touch th
 | ID | Requirement | Priority |
 |----|-------------|----------|
 | FR-044.14 | WHEN the user lists saved scripts THE SYSTEM SHALL print each signature (name, one-line description, declared inputs, referenced tools) and no script body, with header text sanitised as untrusted and the listing bounded | must |
-| FR-044.15 | WHEN the user checks saved scripts THE SYSTEM SHALL report per script why it is invalid (invalid name, invalid header, or unreadable, which includes an over-bound file) and each referenced tool absent from the generated server's `_meta.json`, SHALL NOT connect to any server, and SHALL NOT modify or delete anything | must |
+| FR-044.15 | WHEN the user checks saved scripts THE SYSTEM SHALL report per script why it is invalid (invalid name, invalid header, or unreadable, which includes an over-bound file and a `*.ts` entry that is not a regular file) and each referenced tool absent from the generated server's `_meta.json`, SHALL NOT connect to any server, and SHALL NOT modify or delete anything | must |
 | FR-044.16 | WHEN the check finds a problem THE SYSTEM SHALL exit non-zero with a code distinct from usage and I/O errors | must |
 | FR-044.17 | WHEN the run command is given a save option THE SYSTEM SHALL save exactly the executed text under an explicit script name and header, refuse an existing name unless overwrite is requested, and write nothing when the header or name is invalid | should |
 | FR-044.18 | THE SYSTEM SHALL NOT execute a saved script as a side effect of saving, listing or checking | must |

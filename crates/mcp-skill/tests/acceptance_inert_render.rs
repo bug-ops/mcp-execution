@@ -21,7 +21,7 @@ const LOAD_LINE: &str = "!`mcp-execution-cli catalog --server=acme`";
 const ALLOWED_TOOLS: &str = "Bash(mcp-execution-cli catalog --server=acme)";
 
 fn context(tools: &[mcp_execution_skill::ParsedToolFile]) -> GenerateSkillResult {
-    build_skill_context(&ServerSlug::new("acme").unwrap(), tools, None, None)
+    build_skill_context(&ServerSlug::new("acme").unwrap(), tools, None, None, None)
 }
 
 fn hostile_context(payload: &str) -> GenerateSkillResult {
@@ -30,6 +30,7 @@ fn hostile_context(payload: &str) -> GenerateSkillResult {
         &ServerSlug::new("acme").unwrap(),
         &[hostile_tool(payload)],
         Some(&hints),
+        None,
         None,
     )
 }

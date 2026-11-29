@@ -5,7 +5,6 @@
 //! holds the server's text as escaped data only, and the command succeeds even when there is no
 //! catalog to show: a failing command would abort the skill invocation.
 
-use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +12,9 @@ use clap::Args;
 use mcp_execution_core::cli::ExitCode;
 use mcp_execution_core::metadata::CATALOG_FILE_NAME;
 use mcp_execution_core::untrusted::{sanitize_untrusted_text, wrap_untrusted_block};
-use mcp_execution_core::{ServerId, ServerSlug, ServersDir, sanitize_path_for_error};
+use mcp_execution_core::{
+    ServerId, ServerSlug, ServersDir, open_regular_file, sanitize_path_for_error,
+};
 use mcp_execution_skill::to_inert_skill_text;
 
 use super::stats::BYTES_PER_TOKEN_ESTIMATE;
@@ -102,11 +103,8 @@ fn notice(shown_path: &str) -> String {
 /// Reads at most [`MAX_LOAD_TIME_CATALOG_BYTES`] of the regular file at `path`; `None` for
 /// anything else, including a symlink and text that is not UTF-8.
 fn read_excerpt(path: &Path) -> Option<Excerpt> {
-    if !std::fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
-    }
     let mut bytes = Vec::new();
-    File::open(path)
+    open_regular_file(path)
         .ok()?
         .take(MAX_LOAD_TIME_CATALOG_BYTES as u64 + 1)
         .read_to_end(&mut bytes)

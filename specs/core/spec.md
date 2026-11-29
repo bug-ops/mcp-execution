@@ -73,7 +73,8 @@ related:
      component-by-component resolve-and-confine filesystem walk used by both
      `mcp-skill::resolve_skill_output_path` and
      `mcp-server::output_dir::resolve_output_dir`, previously two independent
-     copies of the same algorithm.
+     copies of the same algorithm. The module also holds the symlink-safe terminal opens
+     `open_confined_write` and `open_regular_file`.
    - `redact` — `Debug`-redaction wrapper types (`RedactedItems`,
      `RedactedMapValues`, `RedactedUrl`) used by `ServerConfig` itself and
      by `mcp-cli`'s CLI-argument types. `RedactedUrl`'s URL-splitting logic is factored out into
@@ -517,13 +518,9 @@ policy suggestions) and `mcp-skill`'s scan all call it, so the rules below canno
 - **Contract.** `dir` is the server directory and may itself be a symlink; the sidecar `dir/_meta.json` must be a regular
   file that is not a symlink, at most `MAX_METADATA_FILE_BYTES` (1 MiB), and carry `METADATA_SCHEMA_VERSION`. A symlinked
   sidecar is refused even when its target lies inside `dir`.
-- **Open.** On Unix the file is opened with `O_NOFOLLOW | O_NONBLOCK` and the regular-file check is an `fstat` on the
-  opened handle, so there is no window between check and open and a FIFO never blocks. `ELOOP` maps to `Link`; any other
-  type maps to `NotRegularFile`. On Windows (#639) the sidecar is opened with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` and judged only by the
-  opened handle: a symlink reparse point is `Link`, any other reparse point or a directory (which opens because of backup
-  semantics) is `NotRegularFile`. There is no check-then-open window. Backup semantics bypass the DACL only for a token with
-  SeBackupPrivilege enabled (approved deviation, architect, 2026-11-25). The Windows runtime behaviour is covered by a
-  `cfg(windows)` test and Windows CI only.
+- **Open.** The sidecar is opened through `open_regular_file` (#719, [[#`confinement` module (`src/confinement.rs`)]]),
+  and its `RegularFileError` maps 1:1 onto `NotFound`, `Link`, `NotRegularFile` and `Unreadable`. A Unix socket in the
+  sidecar's place is `NotRegularFile` (before #719 it was `Unreadable`).
 - **Size.** The size is checked from the handle, and the read is bounded by `take(MAX_METADATA_FILE_BYTES + 1)`, so a file
   that grows after the check still yields `TooLarge`.
 - **Order.** Valid JSON is parsed to a `serde_json::Value`, `schema_version` is compared first (`SchemaMismatch`, so an
@@ -828,7 +825,25 @@ pub async fn resolve_confined_existing(
 ) -> Result<PathBuf, ConfinementError>;
 pub async fn write_confined_file(path: &Path, content: &[u8]) -> Result<(), ConfinementError>;
 pub fn open_confined_write(path: &Path) -> std::io::Result<std::fs::File>;
+pub fn open_regular_file(path: &Path) -> Result<std::fs::File, RegularFileError>;
+#[non_exhaustive]
+pub enum RegularFileError { NotFound, Link, NotRegularFile, Io(#[source] std::io::Error) }
 ```
+
+**`open_regular_file` is the symlink-safe read open (#719).** It is shared by the `_meta.json` reader and the CLI
+`catalog` command. It is synchronous and read-only. `Ok` means the opened handle's own metadata is a regular file and
+the terminal component was not followed. There is no check-then-open window.
+
+- Unix: the open carries `O_NOFOLLOW | O_NONBLOCK` and the type check is an `fstat`, so a FIFO never blocks. `ELOOP` is
+  `Link`; a socket (`ENXIO` or `EOPNOTSUPP` on open), directory, FIFO or device is `NotRegularFile`.
+- Windows (#639): the open carries `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` and is judged only by the
+  opened handle: a symlink reparse point is `Link`; any other reparse point (which includes cloud placeholder and
+  deduplicated files) or a directory is `NotRegularFile`. Backup semantics bypass the DACL only for a token with
+  SeBackupPrivilege enabled (approved deviation, architect, 2026-11-25). The Windows runtime behaviour is covered by
+  `cfg(windows)` tests and Windows CI only.
+- A missing path is `NotFound`; anything else is `Io`. Messages never name the path.
+- Not guaranteed: intermediate components (a symlinked parent directory is followed) and any size bound, which each
+  caller applies to its own read.
 
 `resolve_confined_existing` (issue #486) is the read-only counterpart for callers that list a
 directory inside the base and have no `segment`: it creates nothing, returns a non-existent
@@ -1210,7 +1225,7 @@ a capture of the function. The `untrusted_text` section of `mcp-codegen`'s `shar
 | `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::open_confined_write` directly (issue #504) |
 | `mcp-skill` | `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path}` |
 | `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LOG_FORMAT_ENV_VAR, RmcpLogCap}`, `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path, write_confined_file}` |
-| `mcp-cli` | `cli::{OutputFormat, ExitCode, LogFormat, LOG_FORMAT_ENV_VAR, RmcpLogCap}`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification) |
+| `mcp-cli` | `cli::{OutputFormat, ExitCode, LogFormat, LOG_FORMAT_ENV_VAR, RmcpLogCap}`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
 
 ## 4. Defense in Depth
 
@@ -1338,7 +1353,7 @@ digest, so it is Ask First and lands only with a schema bump.
 | `ServerConfig`, `ServerConfigBuilder`, `Transport` | configuration | Validation runs at construction |
 | `validate_server_config`, `validate_url_scheme`, the `MAX_ARG_*`, `MAX_ENV_*`, `MAX_HEADER_*`, `MAX_URL_LEN` bounds | validation | The bound values are documented limits (`NFR-COM-040`) |
 | `HomeDir`, `HomeDirError`, `ServersDir`, `SkillsDir`, `expand_home` | directories | One resolution of home, servers and skills directories |
-| `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `ConfinementTarget`, `open_confined_write`, `resolve_confined_existing`, `resolve_confined_path`, `write_confined_file` | path confinement | Shared by `mcp-execution-skill` and `mcp-execution-server` |
+| `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `ConfinementTarget`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_existing`, `resolve_confined_path`, `write_confined_file` | path confinement | Shared by `mcp-execution-skill` and `mcp-execution-server` |
 | `REDACTED_PLACEHOLDER`, `RedactedItems`, `RedactedMapValues`, `RedactedUrl`, `redact_urls_in_text` | redaction | Hand-written `Debug` discipline of the workspace |
 | module `annotations` | tool annotations | `Hint`, `AnnotationTitle`, `ToolAnnotations` (`not_stated()`, no `Default`) |
 | module `cli` | CLI contract types | `OutputFormat`, `LogFormat`, `ExitCode` (values frozen by `NFR-COM-061`), `ServerConnectionString`, `LOG_FORMAT_ENV_VAR` |
@@ -1369,7 +1384,7 @@ or dependency.
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
 `#[non_exhaustive]`: `Error`, `ResourceKind`, `ServerIdError`, `ServerIdSlugError`, `ToolNameError`, `HomeDirError`,
-`ConfinementError`, `MetadataReadError`, `Transport`, `OutputFormat`, `LogFormat`, `RmcpLogCap`, `ResultTypeOrigin`,
+`ConfinementError`, `RegularFileError`, `MetadataReadError`, `Transport`, `OutputFormat`, `LogFormat`, `RmcpLogCap`, `ResultTypeOrigin`,
 `ServerMetadata`, `ToolMetadata`, `ParameterMetadata`, `GenerationProvenance`, `ToolDigestEntry`, `ToolAnnotations`.
 Structs built outside the crate have a constructor (`new` with the required fields; `ToolAnnotations::not_stated`).
 

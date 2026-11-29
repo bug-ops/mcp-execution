@@ -9,6 +9,9 @@
 //! loop with their own error types; [`resolve_confined_path`] is that walk, extracted once so
 //! the two copies cannot silently drift apart.
 //!
+//! The module also holds the symlink-safe terminal opens: [`open_confined_write`] for writing
+//! and [`open_regular_file`] for reading.
+//!
 //! The absolute-path, `..`-component, and file-name pre-checks stay in each crate's own
 //! `relative_subpath`/`relative_target` helper, since callers disagree on what an *absent* path
 //! means (no subdirectory override, vs. the default `SKILL.md`) and on whether an empty result
@@ -16,7 +19,8 @@
 //! walk, and the terminal-component check — lives here.
 
 use std::ffi::OsStr;
-use std::io::{ErrorKind, Write};
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
@@ -572,6 +576,133 @@ pub fn open_confined_write(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Refusal reasons of [`open_regular_file`]. Messages never name the path.
+///
+/// # Examples
+///
+/// ```
+/// use std::assert_matches;
+/// use mcp_execution_core::{RegularFileError, open_regular_file};
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// assert_matches!(
+///     open_regular_file(&dir.path().join("absent")),
+///     Err(RegularFileError::NotFound)
+/// );
+/// ```
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RegularFileError {
+    /// Nothing exists at the path.
+    #[error("file not found")]
+    NotFound,
+
+    /// The terminal component is a symbolic link.
+    #[error("file is a symbolic link")]
+    Link,
+
+    /// The path is a directory, FIFO, socket, device, or a reparse point other than a symlink.
+    #[error("not a regular file")]
+    NotRegularFile,
+
+    /// The file could not be opened or examined.
+    #[error("file is unreadable: {0}")]
+    Io(#[source] io::Error),
+}
+
+/// Opens `path` for reading and proves that the opened file is a regular, non-symlink file.
+///
+/// Use this instead of checking the path and opening it afterwards: here the check is made on the
+/// opened handle, so nothing can be swapped in between. On Unix the open carries
+/// `O_NOFOLLOW | O_NONBLOCK` and the type check is an `fstat`, so a FIFO never blocks. On Windows
+/// the open carries `FILE_FLAG_OPEN_REPARSE_POINT` and the opened handle's attributes are checked,
+/// so every reparse point is refused.
+///
+/// Only the terminal component is guarded: a symlinked parent directory is followed. No size
+/// limit applies, so the caller bounds its own read. The call blocks, so async callers must move
+/// it off the executor.
+///
+/// # Errors
+///
+/// Returns a [`RegularFileError`] naming why `path` was refused.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::open_regular_file;
+/// use std::io::Read as _;
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// let path = dir.path().join("data.txt");
+/// std::fs::write(&path, "content").unwrap();
+///
+/// let mut text = String::new();
+/// open_regular_file(&path)
+///     .unwrap()
+///     .take(1024)
+///     .read_to_string(&mut text)
+///     .unwrap();
+/// assert_eq!(text, "content");
+/// ```
+pub fn open_regular_file(path: &Path) -> Result<File, RegularFileError> {
+    let file = open_no_follow(path)?;
+    if file.metadata().map_err(open_error)?.is_file() {
+        Ok(file)
+    } else {
+        Err(RegularFileError::NotRegularFile)
+    }
+}
+
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> Result<File, RegularFileError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP) => RegularFileError::Link,
+            // A socket cannot be opened at all: `ENXIO` on Linux, `EOPNOTSUPP` on macOS.
+            Some(libc::ENXIO | libc::EOPNOTSUPP) => RegularFileError::NotRegularFile,
+            _ => open_error(error),
+        })
+}
+
+// FILE_FLAG_OPEN_REPARSE_POINT opens a link itself instead of its target; the handle is then
+// judged by its own attributes, so there is no check-then-open window.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> Result<File, RegularFileError> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Lets a directory open, so it is reported as `NotRegularFile` instead of an access error.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(open_error)?;
+    let metadata = file.metadata().map_err(open_error)?;
+    if metadata.file_type().is_symlink() {
+        Err(RegularFileError::Link)
+    } else if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        Err(RegularFileError::NotRegularFile)
+    } else {
+        Ok(file)
+    }
+}
+
+fn open_error(error: io::Error) -> RegularFileError {
+    if error.kind() == ErrorKind::NotFound {
+        RegularFileError::NotFound
+    } else {
+        RegularFileError::Io(error)
+    }
+}
+
 /// Resolves `relative` under `base_dir` for a read-only scan, confining the result to `base_dir`
 /// without creating anything.
 ///
@@ -655,6 +786,94 @@ mod tests {
     use super::*;
     use std::assert_matches;
     use tempfile::TempDir;
+
+    #[test]
+    fn open_regular_file_reads_a_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data");
+        std::fs::write(&path, "content").unwrap();
+
+        let text = std::io::read_to_string(open_regular_file(&path).unwrap()).unwrap();
+
+        assert_eq!(text, "content");
+    }
+
+    #[test]
+    fn open_regular_file_reports_a_missing_file() {
+        let dir = TempDir::new().unwrap();
+
+        let outcome = open_regular_file(&dir.path().join("absent"));
+
+        assert_matches!(outcome, Err(RegularFileError::NotFound));
+    }
+
+    #[test]
+    fn open_regular_file_refuses_a_directory() {
+        let dir = TempDir::new().unwrap();
+
+        let outcome = open_regular_file(dir.path());
+
+        assert_matches!(outcome, Err(RegularFileError::NotRegularFile));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_refuses_a_symlink_even_to_a_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "content").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let outcome = open_regular_file(&link);
+
+        assert_matches!(outcome, Err(RegularFileError::Link));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_follows_a_symlinked_parent_directory() {
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("data"), "content").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert_matches!(open_regular_file(&link.join("data")), Ok(_));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_refuses_a_fifo_without_blocking() {
+        let dir = TempDir::new().unwrap();
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_regular_file(&fifo));
+        });
+        let outcome = rx.recv_timeout(std::time::Duration::from_secs(10));
+
+        assert_matches!(outcome, Ok(Err(RegularFileError::NotRegularFile)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_refuses_a_socket() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+        let outcome = open_regular_file(&path);
+
+        assert_matches!(outcome, Err(RegularFileError::NotRegularFile));
+    }
 
     #[tokio::test]
     async fn empty_relative_returns_base_unchanged() {

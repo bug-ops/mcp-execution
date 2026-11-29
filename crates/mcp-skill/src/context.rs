@@ -5,8 +5,10 @@
 
 use crate::inert::to_inert_skill_text;
 use crate::parser::ParsedToolFile;
+use crate::template::WorkflowPaths;
 use crate::types::{
-    GenerateSkillResult, MAX_USE_CASE_HINTS, SkillCategory, SkillName, SkillTool, ToolExample,
+    GenerateSkillResult, MAX_SKILL_DESCRIPTION_LENGTH, MAX_USE_CASE_HINTS, ServersDirText,
+    SkillCategory, SkillName, SkillTool, ToolExample,
 };
 use mcp_execution_core::ServerSlug;
 use mcp_execution_core::untrusted::{
@@ -34,6 +36,8 @@ pub fn skill_field(raw: &str) -> String {
 ///   `generation_prompt` (issue #435). That line additionally passes through
 ///   `wrap_untrusted_block`'s `<`/`>`/`&` boundary-escaping (issue #411, S1), a prompt-rendering
 ///   concern that is not applied to `GenerateSkillResult::skill_name`.
+/// * `servers_dir` - The custom servers directory the skill and prompt must name, in place of
+///   `~/.claude/servers`; `None` for the default
 ///
 /// # Returns
 ///
@@ -47,13 +51,13 @@ pub fn skill_field(raw: &str) -> String {
 ///
 /// let tools: Vec<ParsedToolFile> = vec![]; // Parsed from scan_tools_directory
 /// let server_id = ServerSlug::new("github").unwrap();
-/// let context = build_skill_context(&server_id, &tools, None, None);
+/// let context = build_skill_context(&server_id, &tools, None, None, None);
 ///
 /// assert_eq!(context.server_id.as_str(), "github");
 /// assert_eq!(context.skill_name, "github");
 ///
 /// let name = SkillName::new("github").unwrap();
-/// let custom = build_skill_context(&server_id, &tools, None, Some(&name));
+/// let custom = build_skill_context(&server_id, &tools, None, Some(&name), None);
 /// assert_eq!(custom.skill_name, "github");
 /// assert!(custom.generation_prompt.contains("github"));
 /// ```
@@ -63,6 +67,7 @@ pub fn build_skill_context(
     tools: &[ParsedToolFile],
     use_case_hints: Option<&[String]>,
     custom_name: Option<&SkillName>,
+    servers_dir: Option<&ServersDirText>,
 ) -> GenerateSkillResult {
     let tool_count = tools.len();
 
@@ -99,6 +104,7 @@ pub fn build_skill_context(
         &categories,
         &example_tools,
         &sanitized_hints,
+        &WorkflowPaths::new(server_id, servers_dir),
     );
 
     GenerateSkillResult {
@@ -117,6 +123,7 @@ pub fn build_skill_context(
         // while scanning.
         warnings: hint_warnings,
         use_case_hints: sanitized_hints,
+        servers_dir: servers_dir.cloned(),
     }
 }
 
@@ -528,11 +535,38 @@ fn infer_server_description(tools: &[ParsedToolFile]) -> Option<String> {
     }
 
     let category_list: Vec<_> = categories.iter().map(String::as_str).collect();
-    Some(format!(
-        "MCP server for {} operations ({} tools)",
-        category_list.join(", "),
-        tools.len()
-    ))
+    Some(describe_categories(&category_list, tools.len()))
+}
+
+/// Names the categories in a description of at most [`MAX_SKILL_DESCRIPTION_LENGTH`] chars,
+/// listing whole ones only (a cut could split an inert escape) and counting the rest.
+fn describe_categories(categories: &[&str], tool_count: usize) -> String {
+    let fits = |text: &String| text.chars().count() <= MAX_SKILL_DESCRIPTION_LENGTH;
+    // Bounds the candidates before any join, so the cost does not grow with the category count.
+    let candidates = categories
+        .iter()
+        .scan(0, |joined, category| {
+            *joined += category.chars().count() + ", ".len();
+            Some(*joined)
+        })
+        .take_while(|&joined| joined <= MAX_SKILL_DESCRIPTION_LENGTH + ", ".len())
+        .count();
+    let describe = |listed: usize| {
+        let names = categories[..listed].join(", ");
+        let rest = categories.len() - listed;
+        let noun = if rest == 1 { "category" } else { "categories" };
+        let covered = match (listed, rest) {
+            (_, 0) => names,
+            (0, _) => format!("{rest} {noun} of"),
+            _ => format!("{names} and {rest} more {noun} of"),
+        };
+        format!("MCP server for {covered} operations ({tool_count} tools)")
+    };
+    (1..=candidates)
+        .rev()
+        .map(describe)
+        .find(fits)
+        .unwrap_or_else(|| describe(0))
 }
 
 /// Build the generation prompt.
@@ -548,6 +582,7 @@ fn build_generation_prompt(
     categories: &[SkillCategory],
     examples: &[ToolExample],
     use_case_hints: &[String],
+    paths: &WorkflowPaths,
 ) -> String {
     // Pre-allocate String capacity to reduce reallocations
     // Estimate: 500 base + 100/category + 200/example
@@ -652,7 +687,15 @@ fn build_generation_prompt(
     }
 
     // `server_id` is a validated slug, so substituting it cannot inject structure.
-    prompt.push_str(&GENERATION_INSTRUCTIONS.replace("__SERVER_ID__", server_id.as_str()));
+    // Split on one marker and join afterwards, so an inserted path is never scanned again.
+    let instructions: Vec<String> = GENERATION_INSTRUCTIONS
+        .split("__CATALOG_PATH__")
+        .map(|part| {
+            part.replace("__SERVER_ID__", server_id.as_str())
+                .replace("__RUN_COMMAND__", &paths.run_command)
+        })
+        .collect();
+    prompt.push_str(&instructions.join(&paths.catalog_path));
 
     prompt
 }
@@ -681,11 +724,11 @@ Generate a SKILL.md file with the following structure:
    - When to use this skill
 
 3. **Workflow** (numbered steps, exactly these three):
-   - Find tools in `~/.claude/servers/__SERVER_ID__/catalog.ts` first
+   - Find tools in `__CATALOG_PATH__` first
    - One lookup, one or two sequential calls, or a small catalog: call the tool directly with
      `mcp-execution-cli call --from-config __SERVER_ID__ -- <tool> '<json params>'`
    - Anything larger: write one script that imports from `mcp:__SERVER_ID__` and run it with
-     `mcp-execution-cli run script.ts`, printing only what answers the question
+     `__RUN_COMMAND__`, printing only what answers the question
 
 4. **Privileges**: state that scripts run with the user's privileges and without a sandbox.
 
@@ -714,6 +757,10 @@ mod tests {
     use mcp_execution_core::ServerId;
     use serde_json::json;
 
+    fn default_paths() -> WorkflowPaths {
+        WorkflowPaths::new(&ServerSlug::new("test").unwrap(), None)
+    }
+
     fn create_test_tool(name: &str, category: Option<&str>) -> ParsedToolFile {
         ParsedToolFile {
             name: name.to_string(),
@@ -738,7 +785,13 @@ mod tests {
             create_test_tool("list_repos", Some("repos")),
         ];
 
-        let context = build_skill_context(&ServerSlug::new("github").unwrap(), &tools, None, None);
+        let context = build_skill_context(
+            &ServerSlug::new("github").unwrap(),
+            &tools,
+            None,
+            None,
+            None,
+        );
 
         assert_eq!(context.server_id.as_str(), "github");
         assert_eq!(context.skill_name, "github");
@@ -763,6 +816,7 @@ mod tests {
             &tools,
             Some(&raw_hints),
             None,
+            None,
         );
 
         assert_eq!(context.use_case_hints.len(), MAX_USE_CASE_HINTS);
@@ -777,13 +831,25 @@ mod tests {
         let tools = vec![create_test_tool("create_issue", Some("issues"))];
 
         assert_eq!(
-            build_skill_context(&ServerSlug::new("github").unwrap(), &tools, None, None)
-                .use_case_hints,
+            build_skill_context(
+                &ServerSlug::new("github").unwrap(),
+                &tools,
+                None,
+                None,
+                None
+            )
+            .use_case_hints,
             Vec::<String>::new()
         );
         assert_eq!(
-            build_skill_context(&ServerSlug::new("github").unwrap(), &tools, Some(&[]), None)
-                .use_case_hints,
+            build_skill_context(
+                &ServerSlug::new("github").unwrap(),
+                &tools,
+                Some(&[]),
+                None,
+                None
+            )
+            .use_case_hints,
             Vec::<String>::new()
         );
     }
@@ -800,6 +866,7 @@ mod tests {
             &ServerSlug::new("github").unwrap(),
             &tools,
             Some(&[hostile_hint]),
+            None,
             None,
         );
 
@@ -829,6 +896,7 @@ mod tests {
             &tools,
             Some(&raw_hints),
             None,
+            None,
         );
 
         assert_eq!(context.use_case_hints.len(), MAX_USE_CASE_HINTS);
@@ -856,6 +924,7 @@ mod tests {
             &ServerSlug::new("github").unwrap(),
             &tools,
             Some(&[long_hint]),
+            None,
             None,
         );
 
@@ -893,6 +962,7 @@ mod tests {
             &tools,
             Some(&hints),
             None,
+            None,
         );
 
         assert_eq!(context.use_case_hints, vec!["real hint".to_string()]);
@@ -908,8 +978,13 @@ mod tests {
     fn test_build_skill_context_some_empty_hints_omits_use_case_hints_block_in_prompt() {
         let tools = vec![create_test_tool("create_issue", Some("issues"))];
 
-        let context =
-            build_skill_context(&ServerSlug::new("github").unwrap(), &tools, Some(&[]), None);
+        let context = build_skill_context(
+            &ServerSlug::new("github").unwrap(),
+            &tools,
+            Some(&[]),
+            None,
+            None,
+        );
 
         assert!(!context.generation_prompt.contains("### Use Case Hints"));
     }
@@ -929,6 +1004,7 @@ mod tests {
             &tools,
             None,
             Some(&name),
+            None,
         );
 
         assert_eq!(context.skill_name, "my-custom-skill");
@@ -942,6 +1018,97 @@ mod tests {
                 .generation_prompt
                 .contains("**Skill Name**: github\n")
         );
+    }
+
+    fn tools_in_categories(categories: &[String]) -> Vec<ParsedToolFile> {
+        categories
+            .iter()
+            .enumerate()
+            .map(|(i, category)| create_test_tool(&format!("tool{i}"), Some(category)))
+            .collect()
+    }
+
+    fn description_of(categories: &[String]) -> String {
+        infer_server_description(&tools_in_categories(categories)).unwrap()
+    }
+
+    #[test]
+    fn description_lists_every_category_up_to_the_exact_limit() {
+        let overhead = "MCP server for ,  ,  operations (3 tools)".len() - 1;
+        let (a, b) = ("a".repeat(400), "b".repeat(400));
+        let c = "c".repeat(MAX_SKILL_DESCRIPTION_LENGTH - overhead - 800);
+
+        let fitting = description_of(&[a.clone(), b.clone(), c.clone()]);
+
+        assert_eq!(fitting.chars().count(), MAX_SKILL_DESCRIPTION_LENGTH);
+        assert_eq!(
+            fitting,
+            format!("MCP server for {a}, {b}, {c} operations (3 tools)")
+        );
+        assert_eq!(
+            description_of(&[a.clone(), b.clone(), format!("{c}c")]),
+            format!("MCP server for {a}, {b} and 1 more category of operations (3 tools)")
+        );
+    }
+
+    #[test]
+    fn description_names_no_category_when_the_first_one_is_too_long() {
+        let long = "a".repeat(MAX_SKILL_DESCRIPTION_LENGTH);
+
+        assert_eq!(
+            describe_categories(&[&long, "b"], 7),
+            "MCP server for 2 categories of operations (7 tools)"
+        );
+        assert_eq!(
+            describe_categories(&[&long], 7),
+            "MCP server for 1 category of operations (7 tools)"
+        );
+    }
+
+    #[test]
+    fn description_counts_whole_categories_that_do_not_fit() {
+        let categories: Vec<String> = (0..200)
+            .map(|i| format!("c{i:03}-{}", "@\u{e9}".repeat(i % 7 * 4)))
+            .collect();
+
+        let description = description_of(&categories);
+
+        assert!(
+            description.chars().count() <= MAX_SKILL_DESCRIPTION_LENGTH,
+            "{description}"
+        );
+        let (names, tail) = description
+            .strip_prefix("MCP server for ")
+            .unwrap()
+            .split_once(" and ")
+            .unwrap();
+        let listed: Vec<&str> = names.split(", ").collect();
+        let expected: Vec<String> = categories.iter().map(|c| skill_field(c)).collect();
+        assert_eq!(listed, expected[..listed.len()]);
+        assert_eq!(
+            tail,
+            format!(
+                "{} more categories of operations (200 tools)",
+                200 - listed.len()
+            )
+        );
+    }
+
+    /// Issue #716: three long categories must still give a description the project accepts.
+    #[test]
+    fn rendered_description_of_long_categories_passes_metadata_validation() {
+        let categories: Vec<String> = ["a", "b", "c"].map(|c| c.repeat(400)).to_vec();
+        let context = build_skill_context(
+            &ServerSlug::new("github").unwrap(),
+            &tools_in_categories(&categories),
+            None,
+            None,
+            None,
+        );
+
+        let md = crate::render_skill_md(&context, crate::CatalogInsertion::Static).unwrap();
+
+        crate::extract_skill_metadata(&md).unwrap();
     }
 
     #[test]
@@ -1163,6 +1330,7 @@ mod tests {
             std::slice::from_ref(&hostile),
             None,
             None,
+            None,
         );
         let prompt = &context.generation_prompt;
 
@@ -1204,6 +1372,7 @@ mod tests {
             &categories,
             &example_tools,
             &[],
+            &default_paths(),
         );
 
         assert!(
@@ -1252,6 +1421,7 @@ mod tests {
             &categories,
             &example_tools,
             &hints,
+            &default_paths(),
         );
 
         assert!(
@@ -1296,6 +1466,7 @@ mod tests {
             &categories,
             &example_tools,
             &hints,
+            &default_paths(),
         );
 
         assert!(
@@ -1332,6 +1503,7 @@ mod tests {
             &categories,
             &example_tools,
             &hints,
+            &default_paths(),
         );
 
         for i in 0..MAX_USE_CASE_HINTS {
@@ -1370,6 +1542,7 @@ mod tests {
             &categories,
             &example_tools,
             &[],
+            &default_paths(),
         );
 
         // The untrusted section must contain exactly one blank-line-separated "##"
@@ -1430,6 +1603,7 @@ mod tests {
             &ServerSlug::new("github").unwrap(),
             &[tool],
             Some(&hints),
+            None,
             None,
         );
 
