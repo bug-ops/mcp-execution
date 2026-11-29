@@ -550,7 +550,7 @@ jobs:
       - name: Check binary sizes
         run: |
           echo "Binary sizes:"
-          ls -lh target/release/ | grep -E "(mcp-execution-cli|mcp-examples)" || true
+          ls -lh target/release/mcp-execution-cli* target/release/mcp-examples* 2>/dev/null || true
           echo ""
           echo "Target directory size:"
           du -sh target/release/

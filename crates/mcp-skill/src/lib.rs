@@ -41,7 +41,7 @@ pub use parser::{
     MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES, ParsedParameter, ParsedToolFile,
     ScanError, ScanResult, SkillMetadataError, extract_skill_metadata, scan_tools_directory,
 };
-pub use template::{CatalogInsertion, TemplateError, render_skill_md};
+pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md};
 pub use types::{
     GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH, MAX_SKILL_DESCRIPTION_LENGTH,
     MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH, MAX_USE_CASE_HINTS, SaveSkillParams,

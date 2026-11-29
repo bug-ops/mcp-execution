@@ -149,7 +149,7 @@ fn a_rendered_skill_with_server_text_is_valid_save_content() {
 }
 
 #[test]
-fn render_never_emits_a_form_that_bypassed_context_building() {
+fn text_set_directly_on_the_context_stays_inert_in_the_render() {
     for payload in ["!`echo marker`", "```! echo marker", "$ARGUMENTS"] {
         let mut context = context(&[plain_tool("getThing", "issues")]);
         context.categories[0].tools[0].description = payload.to_string();

@@ -23,7 +23,7 @@ Skill for the `{{server_id}}` MCP server ({{tool_count}} tools).
 ### {{display_name}} ({{tool_count}} tools)
 
 {{#each tools}}
-- `{{typescript_name}}` — {{{description}}}
+- `{{{typescript_name}}}` — {{{description}}}
 {{/each}}
 {{#if more_tools}}
 - and {{more_tools}} more
@@ -34,4 +34,12 @@ No tools categorized.
 {{/each}}
 {{#if listing.more_categories}}
 And {{listing.more_categories}} more categories.
+{{/if}}
+{{#if load_line}}
+
+## Catalog at load
+
+{{{load_line}}}
+
+If no catalog appears above, read `~/.claude/servers/{{server_id}}/catalog.ts`.
 {{/if}}

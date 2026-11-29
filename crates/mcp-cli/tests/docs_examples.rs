@@ -636,6 +636,7 @@ fn bash_problems(doc: &Path, text: &str, generated: &Path) -> Vec<String> {
 
 /// The import statements of a fence as one module: static imports verbatim, dynamic `import(..)`
 /// expressions awaited. `None` when the fence imports nothing.
+#[cfg(feature = "test-fixtures")]
 fn import_module(fence: &Fence) -> Option<String> {
     let mut statements = Vec::new();
     let mut open_static: Option<String> = None;

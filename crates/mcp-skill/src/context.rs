@@ -3,6 +3,7 @@
 //! Transforms parsed tool files into structured context
 //! that the LLM uses to generate SKILL.md content.
 
+use crate::inert::to_inert_skill_text;
 use crate::parser::ParsedToolFile;
 use crate::types::{
     GenerateSkillResult, MAX_USE_CASE_HINTS, SkillCategory, SkillName, SkillTool, ToolExample,
@@ -11,7 +12,13 @@ use mcp_execution_core::ServerSlug;
 use mcp_execution_core::untrusted::{
     MAX_UNTRUSTED_FIELD_LEN, is_bare_identifier, sanitize_untrusted_text, wrap_untrusted_block,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+/// The one route by which a server- or caller-supplied field enters a skill or its prompt: one
+/// bounded line that a loading host treats as text.
+pub fn skill_field(raw: &str) -> String {
+    to_inert_skill_text(&sanitize_untrusted_text(raw, MAX_UNTRUSTED_FIELD_LEN))
+}
 
 /// Build skill generation context from parsed tools.
 ///
@@ -23,8 +30,7 @@ use std::collections::HashMap;
 /// * `custom_name` - Optional caller-supplied skill name, already validated by
 ///   [`crate::SkillName`] (so it holds no control characters or markup). When `None`, the
 ///   name defaults to `server_id`, the skill's directory name. Either way, the resulting name is
-///   flattened with [`sanitize_untrusted_text`] before being stored in
-///   `GenerateSkillResult::skill_name`, so it matches the `**Skill Name**` line of
+///   flattened before being stored in `GenerateSkillResult::skill_name`, so it matches the `**Skill Name**` line of
 ///   `generation_prompt` (issue #435). That line additionally passes through
 ///   `wrap_untrusted_block`'s `<`/`>`/`&` boundary-escaping (issue #411, S1), a prompt-rendering
 ///   concern that is not applied to `GenerateSkillResult::skill_name`.
@@ -64,15 +70,14 @@ pub fn build_skill_context(
     let categories = group_by_category(tools);
 
     // Select representative examples
-    let example_tools = select_example_tools(tools, 5);
+    let example_tools = select_example_tools(server_id, tools, 5);
 
     // Generate skill name: caller-supplied name takes precedence over the default, and — unlike
     // the pre-#435 handler-side override — this is the name actually baked into
-    // `generation_prompt` below, not just the response's `skill_name` field. Flattened with
-    // `sanitize_untrusted_text` up front (idempotent against `build_generation_prompt`'s own
-    // identical call below) so `GenerateSkillResult::skill_name` holds exactly the same
-    // control-character-flattened, length-truncated text as the prompt's `**Skill Name**` line —
-    // not the raw, unflattened custom name (issue #435, S1).
+    // `generation_prompt` below, not just the response's `skill_name` field. Flattened up front so
+    // `GenerateSkillResult::skill_name` holds exactly the text of the prompt's `**Skill Name**`
+    // line, not the raw custom name (issue #435, S1). Both sources are validated tokens, and they
+    // are not rewritten: a name the render cannot write is refused there.
     let skill_name = sanitize_untrusted_text(
         &custom_name.map_or_else(|| server_id.to_string(), ToString::to_string),
         MAX_UNTRUSTED_FIELD_LEN,
@@ -160,9 +165,9 @@ fn sanitize_use_case_hints(hints: Option<&[String]>) -> (Vec<String>, Vec<String
                     hint.chars().count()
                 ));
             }
-            let sanitized_hint = sanitize_untrusted_text(hint, MAX_UNTRUSTED_FIELD_LEN)
-                .trim()
-                .to_string();
+            // Trimmed before the inert rewrite, whose inserted spaces must stay.
+            let sanitized_hint =
+                skill_field(sanitize_untrusted_text(hint, MAX_UNTRUSTED_FIELD_LEN).trim());
             if sanitized_hint.is_empty() {
                 None
             } else {
@@ -174,16 +179,22 @@ fn sanitize_use_case_hints(hints: Option<&[String]>) -> (Vec<String>, Vec<String
     (sanitized, warnings)
 }
 
-/// Display form of a raw parameter key for the SKILL.md body and generation prompt.
+/// Whether `raw` is an identifier that reaches a skill unchanged.
+fn is_plain_identifier(raw: &str) -> bool {
+    is_bare_identifier(raw) && skill_field(raw) == raw
+}
+
+/// Display form of a raw parameter key or TypeScript name for the SKILL.md body and generation
+/// prompt.
 ///
-/// An identifier-like key is shown verbatim. Any other key is shown as a double-quoted JSON
-/// string literal of its sanitized text, with every backtick written as `\u0060` so the result
-/// can never close a Markdown code span around it early.
-fn display_param_name(raw: &str) -> String {
-    if raw.chars().count() <= MAX_UNTRUSTED_FIELD_LEN && is_bare_identifier(raw) {
+/// A plain identifier is shown verbatim. Anything else is shown as a double-quoted JSON string
+/// literal of its inert text, with every backtick written as `\u0060` so the result can never
+/// close a Markdown code span around it early.
+fn display_identifier(raw: &str) -> String {
+    if is_plain_identifier(raw) {
         return raw.to_string();
     }
-    serde_json::Value::from(sanitize_untrusted_text(raw, MAX_UNTRUSTED_FIELD_LEN))
+    serde_json::Value::from(skill_field(raw))
         .to_string()
         .replace('`', "\\u0060")
 }
@@ -202,39 +213,32 @@ fn group_by_category(tools: &[ParsedToolFile]) -> Vec<SkillCategory> {
         // before it can reach the SKILL.md body (`crate::template::render_skill_md`)
         // or the LLM-facing generation prompt (`build_generation_prompt`), so neither
         // can have Markdown structure or prompt directives smuggled in via embedded
-        // control characters or line breaks (issues #298, #288). `category` is
-        // sanitized here, before `humanize_category` derives `display_name` from it,
-        // rather than after: `humanize_category` only splits on `-` and upper-cases,
-        // so it cannot reintroduce a control character that isn't already sanitized
-        // out of its input.
-        let category = tool.category.as_deref().map_or_else(
-            || "uncategorized".to_string(),
-            |c| sanitize_untrusted_text(c, MAX_UNTRUSTED_FIELD_LEN),
-        );
-        let name = sanitize_untrusted_text(&tool.name, MAX_UNTRUSTED_FIELD_LEN);
+        // control characters or line breaks (issues #298, #288), and a loading host
+        // treats none of it as more than text.
+        let category = tool
+            .category
+            .as_deref()
+            .map_or_else(|| "uncategorized".to_string(), skill_field);
+        let name = skill_field(&tool.name);
         let skill_tool = SkillTool {
             name: name.clone(),
-            typescript_name: tool.typescript_name.clone(),
-            description: tool.description.as_deref().map_or_else(
-                || format!("{name} tool"),
-                |d| sanitize_untrusted_text(d, MAX_UNTRUSTED_FIELD_LEN),
-            ),
-            keywords: tool
-                .keywords
-                .iter()
-                .map(|k| sanitize_untrusted_text(k, MAX_UNTRUSTED_FIELD_LEN))
-                .collect(),
+            typescript_name: display_identifier(&tool.typescript_name),
+            description: tool
+                .description
+                .as_deref()
+                .map_or_else(|| format!("{name} tool"), skill_field),
+            keywords: tool.keywords.iter().map(|k| skill_field(k)).collect(),
             required_params: tool
                 .parameters
                 .iter()
                 .filter(|p| p.required)
-                .map(|p| display_param_name(&p.name))
+                .map(|p| display_identifier(&p.name))
                 .collect(),
             optional_params: tool
                 .parameters
                 .iter()
                 .filter(|p| !p.required)
-                .map(|p| display_param_name(&p.name))
+                .map(|p| display_identifier(&p.name))
                 .collect(),
         };
 
@@ -245,7 +249,8 @@ fn group_by_category(tools: &[ParsedToolFile]) -> Vec<SkillCategory> {
     let mut categories: Vec<SkillCategory> = category_map
         .into_iter()
         .map(|(name, tools)| {
-            let display_name = humanize_category(&name);
+            // Again after humanizing: replacing `-` with a space can complete a form.
+            let display_name = to_inert_skill_text(&humanize_category(&name));
             SkillCategory {
                 name,
                 display_name,
@@ -284,7 +289,11 @@ fn humanize_category(name: &str) -> String {
 /// Select representative example tools.
 ///
 /// Prioritizes common CRUD operations and picks one per category.
-fn select_example_tools(tools: &[ParsedToolFile], max_examples: usize) -> Vec<ToolExample> {
+fn select_example_tools(
+    server_id: &ServerSlug,
+    tools: &[ParsedToolFile],
+    max_examples: usize,
+) -> Vec<ToolExample> {
     // Priority keywords for example selection
     let priority_prefixes = ["create", "list", "get", "search", "update"];
 
@@ -305,7 +314,7 @@ fn select_example_tools(tools: &[ParsedToolFile], max_examples: usize) -> Vec<To
             let category = tool.category.as_deref().unwrap_or("uncategorized");
 
             if tool.name.starts_with(prefix) && !seen_categories.contains(category) {
-                examples.push(build_tool_example(tool));
+                examples.push(build_tool_example(server_id, tool));
                 seen_categories.insert(category.to_string());
             }
         }
@@ -320,7 +329,7 @@ fn select_example_tools(tools: &[ParsedToolFile], max_examples: usize) -> Vec<To
         let category = tool.category.as_deref().unwrap_or("uncategorized");
 
         if !seen_categories.contains(category) {
-            examples.push(build_tool_example(tool));
+            examples.push(build_tool_example(server_id, tool));
             seen_categories.insert(category.to_string());
         }
     }
@@ -329,11 +338,11 @@ fn select_example_tools(tools: &[ParsedToolFile], max_examples: usize) -> Vec<To
 }
 
 /// Build example for a single tool.
-fn build_tool_example(tool: &ParsedToolFile) -> ToolExample {
+fn build_tool_example(server_id: &ServerSlug, tool: &ParsedToolFile) -> ToolExample {
     let params: serde_json::Map<String, serde_json::Value> = tool
         .parameters
         .iter()
-        .filter(|p| p.required && is_bare_identifier(&p.name))
+        .filter(|p| p.required && is_plain_identifier(&p.name))
         .map(|p| (p.name.clone(), example_value(&p.typescript_type)))
         .collect();
 
@@ -354,21 +363,19 @@ fn build_tool_example(tool: &ParsedToolFile) -> ToolExample {
         "<tool>"
     };
     let cli_command = format!(
-        "mcp-execution-cli call --from-config {} -- {tool_arg} '{}'",
-        tool.server_id,
+        "mcp-execution-cli call --from-config {server_id} -- {tool_arg} '{}'",
         serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string())
     );
 
     // See the comment in `group_by_category`: `tool.name`/`tool.description` are
-    // untrusted server-reported metadata and must be sanitized before landing in the
-    // LLM-facing generation prompt (issue #288).
-    let name = sanitize_untrusted_text(&tool.name, MAX_UNTRUSTED_FIELD_LEN);
+    // untrusted server-reported metadata (issue #288).
+    let name = skill_field(&tool.name);
     ToolExample {
         tool_name: name.clone(),
-        description: tool.description.as_deref().map_or_else(
-            || format!("Execute {name}"),
-            |d| sanitize_untrusted_text(d, MAX_UNTRUSTED_FIELD_LEN),
-        ),
+        description: tool
+            .description
+            .as_deref()
+            .map_or_else(|| format!("Execute {name}"), skill_field),
         cli_command,
         params_json,
     }
@@ -440,9 +447,7 @@ fn safe_string_literal(ty: &str) -> Option<&str> {
     let text = ty
         .strip_circumfix('\'', '\'')
         .or_else(|| ty.strip_circumfix('"', '"'))?;
-    let plain = !text.is_empty()
-        && !text.contains(['\\', '\'', '"'])
-        && sanitize_untrusted_text(text, MAX_UNTRUSTED_FIELD_LEN) == text;
+    let plain = !text.is_empty() && !text.contains(['\\', '\'', '"']) && skill_field(text) == text;
     plain.then_some(text)
 }
 
@@ -511,15 +516,18 @@ fn infer_server_description(tools: &[ParsedToolFile]) -> Option<String> {
         return None;
     }
 
-    // Get unique categories
-    let categories: std::collections::HashSet<_> =
-        tools.iter().filter_map(|t| t.category.as_ref()).collect();
+    // Unique categories in a stable order.
+    let categories: BTreeSet<String> = tools
+        .iter()
+        .filter_map(|t| t.category.as_deref())
+        .map(skill_field)
+        .collect();
 
     if categories.is_empty() {
         return Some(format!("MCP server with {} tools", tools.len()));
     }
 
-    let category_list: Vec<_> = categories.iter().map(|s| s.as_str()).collect();
+    let category_list: Vec<_> = categories.iter().map(String::as_str).collect();
     Some(format!(
         "MCP server for {} operations ({} tools)",
         category_list.join(", "),
@@ -573,7 +581,7 @@ fn build_generation_prompt(
     // so it's included inside this same wrapped block rather than spliced into the trusted
     // preamble above, where sanitization alone would stop structural breakout but not the
     // text *reading* as an instruction to the LLM (issue #411, S1).
-    let sanitized_skill_name = sanitize_untrusted_text(skill_name, MAX_UNTRUSTED_FIELD_LEN);
+    let sanitized_skill_name = skill_field(skill_name);
     let mut untrusted_metadata = String::new();
     untrusted_metadata.push_str(&format!("**Skill Name**: {sanitized_skill_name}\n\n"));
     untrusted_metadata.push_str("### Categories and Tools\n\n");
@@ -689,6 +697,9 @@ Generate a SKILL.md file with the following structure:
 - Focus on WHEN to use tools, not just HOW
 - Use exactly the commands above; invent no others
 - Keep the size independent of the number of tools
+- Put only `name` and `description` in the frontmatter
+- Never write `!` directly before a backtick, and never open a code fence with `!`
+- Never write three hyphens inside the frontmatter
 
 ## Output Format
 
@@ -971,7 +982,7 @@ mod tests {
             create_test_tool("delete_branch", Some("branches")),
         ];
 
-        let examples = select_example_tools(&tools, 3);
+        let examples = select_example_tools(&ServerSlug::new("test").unwrap(), &tools, 3);
 
         assert_eq!(examples.len(), 3);
         // Should prioritize create, list, get
@@ -1054,7 +1065,7 @@ mod tests {
             },
         ];
 
-        let example = build_tool_example(&tool);
+        let example = build_tool_example(&ServerSlug::new("test").unwrap(), &tool);
 
         assert!(
             example
@@ -1370,21 +1381,79 @@ mod tests {
     }
 
     #[test]
-    fn display_param_name_keeps_identifiers_and_quotes_everything_else() {
-        assert_eq!(display_param_name("page_size"), "page_size");
-        assert_eq!(display_param_name("$ref"), "$ref");
-        assert_eq!(display_param_name("per-page"), "\"per-page\"");
-        assert_eq!(display_param_name("1st"), "\"1st\"");
-        assert_eq!(display_param_name("a\nb"), "\"a b\"");
+    fn display_identifier_keeps_identifiers_and_quotes_everything_else() {
+        assert_eq!(display_identifier("page_size"), "page_size");
+        assert_eq!(display_identifier("$ref"), "$ref");
+        assert_eq!(display_identifier("per-page"), "\"per-page\"");
+        assert_eq!(display_identifier("1st"), "\"1st\"");
+        assert_eq!(display_identifier("a\nb"), "\"a b\"");
     }
 
     #[test]
-    fn display_param_name_bounds_an_overlong_identifier() {
+    fn display_identifier_bounds_an_overlong_identifier() {
         let long = "k".repeat(MAX_UNTRUSTED_FIELD_LEN + 5);
 
         assert_eq!(
-            display_param_name(&long).chars().count(),
+            display_identifier(&long).chars().count(),
             MAX_UNTRUSTED_FIELD_LEN + 2
         );
+    }
+
+    #[test]
+    fn every_field_of_the_result_is_inert_for_server_text_in_every_input() {
+        let forms = "a !`x` ```! b ~~~ \\! $1 $ARGUMENTS ${CLAUDE_SKILL_DIR} @a --- !";
+        let tool = ParsedToolFile {
+            name: forms.to_string(),
+            typescript_name: forms.to_string(),
+            server_id: ServerId::new("test").unwrap(),
+            category: Some(format!("x-!`y`-```-! {forms}")),
+            keywords: vec![forms.to_string()],
+            description: Some(forms.to_string()),
+            parameters: vec![
+                ParsedParameter {
+                    name: forms.to_string(),
+                    typescript_type: format!("'{forms}'"),
+                    required: true,
+                    description: Some(forms.to_string()),
+                },
+                ParsedParameter {
+                    name: "mode".to_string(),
+                    typescript_type: format!("'{forms}' | string"),
+                    required: true,
+                    description: None,
+                },
+            ],
+        };
+        let hints = [forms.to_string()];
+
+        let result = build_skill_context(
+            &ServerSlug::new("github").unwrap(),
+            &[tool],
+            Some(&hints),
+            None,
+        );
+
+        let mut value = serde_json::to_value(&result).unwrap();
+        let mut pending = vec![value["generation_prompt"].take()];
+        assert_inert_leaf(&pending[0]);
+        pending[0] = value;
+        while let Some(value) = pending.pop() {
+            match value {
+                serde_json::Value::Array(items) => pending.extend(items),
+                serde_json::Value::Object(map) => pending.extend(map.into_values()),
+                serde_json::Value::String(text) => {
+                    assert_eq!(to_inert_skill_text(&text), text);
+                    assert_inert_leaf(&serde_json::Value::String(text));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn assert_inert_leaf(value: &serde_json::Value) {
+        let text = value.as_str().unwrap();
+        assert_eq!(crate::inert::first_command_form(text), None, "{text:?}");
+        assert_eq!(crate::inert::first_placeholder(text), None, "{text:?}");
+        assert_eq!(crate::inert::first_mention_form(text), None, "{text:?}");
     }
 }

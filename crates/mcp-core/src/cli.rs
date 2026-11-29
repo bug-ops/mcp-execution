@@ -507,7 +507,9 @@ impl FromStr for LogFormat {
 /// The cap is a second filter applied on top of the user's filter, so it only ever lowers
 /// verbosity: a stricter `RUST_LOG=error` or `rmcp=error` stays in force, while a looser
 /// `rmcp=debug` is lowered to the cap. A *more specific* target such as
-/// `RUST_LOG=rmcp::transport=debug` is exempt, which is the escape hatch.
+/// `RUST_LOG=rmcp::transport=debug` is exempt, which is the escape hatch. A binary also lowers
+/// every level of the parsed cap filter to its base filter's max level hint, so that the cap does
+/// not raise the hint of the combined subscriber.
 ///
 /// The type carries no `tracing` types, so `mcp-execution-core` stays free of that dependency:
 /// each binary parses [`cap_filter_directives`](Self::cap_filter_directives) into its own

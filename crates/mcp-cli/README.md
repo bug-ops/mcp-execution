@@ -288,6 +288,9 @@ mcp-execution-cli skill --server <SERVER_ID> [OPTIONS]
 - `--skill-name <NAME>`: Custom skill name
 - `--hint <HINT>`: Use case hints (repeatable)
 - `--overwrite`: Overwrite existing SKILL.md
+- `--catalog <static|at-load>`: How the skill gives its reader the tool catalog (default `static`, a pointer to `catalog.ts`). `at-load` also asks the host to run `mcp-execution-cli catalog --server=<id>` each time it loads the skill and pre-approves exactly that command; it cannot be combined with `--servers-dir`
+
+A server id or skill name containing `---` is refused with exit 2. Text reported by the server stays data in the generated skill: nothing in it runs, is substituted or attaches a file when a host loads it.
 
 **Examples**:
 
@@ -303,12 +306,25 @@ mcp-execution-cli skill --server github \
 
 # Overwrite existing skill
 mcp-execution-cli skill --server github --overwrite
+
+# Insert the catalog each time the skill is loaded
+mcp-execution-cli skill --server github --catalog at-load --overwrite
 ```
 
 > [!TIP]
 > For optimal results, prefer using the MCP server (`mcp-execution-server`) for skill generation.
 > The MCP server can leverage LLM capabilities to summarize tool descriptions and reduce
 > context size, resulting in more concise and effective skill files.
+
+### `catalog`
+
+Print a generated server's `catalog.ts` for a skill generated with `--catalog at-load`:
+
+```bash
+mcp-execution-cli catalog --server <SERVER_ID> [--servers-dir <PATH>]
+```
+
+The output is escaped and bounded text for every `--format`, and a long catalog is cut between entries. The command exits 0 and names the file to read when it has no catalog to show. The `mcp-execution-cli` on the host's `PATH` must have this command: with an older install an at-load skill does not load.
 
 ### `server`
 

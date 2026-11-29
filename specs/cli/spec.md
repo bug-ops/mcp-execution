@@ -53,7 +53,8 @@ of those modules in this spec describe internal code.
 |---|---|---|
 | `introspect` | Connect + display server capabilities/tools | `--from-config`, `server` (positional), `--arg`/`-a`, `--env`/`-e`, `--cwd`, `--http`/`--sse`, `--header`, `--detailed`/`-d`, `--connect-timeout-secs`, `--discover-timeout-secs` |
 | `generate` | Introspect + emit a typed TypeScript SDK to `~/.claude/servers/{id}/` | identical transport flags as `introspect` (`--arg`/`-a`, `--env`/`-e`, `--cwd`, `--http`/`--sse`, `--header` — both commands flatten the same `ServerFlags`, so the `-a`/`-e` short aliases apply here too), plus `--name`, `--servers-dir`, `--observed-shapes <FILE>`, `--dry-run` |
-| `skill` | Render SKILL.md directly from a generated server's tools (no LLM) | `-s/--server`, `--servers-dir`, `-o/--output`, `--skill-name`, `--hint` (repeatable), `--overwrite` |
+| `skill` | Render SKILL.md directly from a generated server's tools (no LLM) | `-s/--server`, `--servers-dir`, `-o/--output`, `--skill-name`, `--hint` (repeatable), `--overwrite`, `--catalog {static,at-load}` (default `static`) |
+| `catalog` | Print a generated server's catalog for a skill that inserts it when it loads (section 8) | `--server`, `--servers-dir` |
 | `server` | Manage `~/.claude/mcp.json` entries | subcommand: `list`, `info <server>`, `validate <command>` |
 | `setup` | Validate the local runtime (Node.js, else Bun or Deno; executable bits, config presence) | none |
 | `completions` | Emit a shell completion script | `<shell>` (bash/zsh/fish/powershell/elvish) |
@@ -334,7 +335,8 @@ default). The subscriber applies base, then cap, then the format layer.
 lowers verbosity. The cap is a `Targets` filter parsed from `cap_filter_directives(&base.to_string())`: `rmcp` at
 `info` (`warn` for the quiet profile default), plus the base filter's `rmcp::` target directives (without span or
 field parts) as exemptions. `cap_filter_directives` returns a `trace` default, which the binary replaces with the base
-filter's max level hint. With the `info` cap:
+filter's max level hint. Each binary also clamps every cap directive to that hint, so the combined hint follows the base
+filter at every level (`error` gives ERROR, `warn` gives WARN) (#713). With the `info` cap:
 
 | Base filter | `rmcp` events emitted |
 |---|---|
@@ -472,8 +474,9 @@ string values.
 
 ## 8. `skill` Command (`commands/skill.rs`)
 
-`run(server, servers_dir, output_path, skill_name, hints, overwrite, output_format) -> Result<ExitCode>`:
-validates `server` with `ServerSlug::new`
+`run(server, servers_dir, output_path, skill_name, hints, overwrite, catalog, output_format) -> Result<ExitCode>`:
+first refuses `--catalog at-load` together with `--servers-dir` (the inserted command reads the default
+directory only; exit 2, nothing written), then validates `server` with `ServerSlug::new`
 (mapped to `CoreError::InvalidArgument` for correct exit-code
 classification), resolves the tool directory (default
 `~/.claude/servers/{server}`), scans via `scan_tools_directory`, then calls
@@ -506,13 +509,36 @@ resolved via `resolve_default_output_path(skills_dir, server)`, which
 confines and creates the `{server}/` segment directory through
 `mcp_execution_core::resolve_confined_path`, **rejecting it outright if it
 already exists as a symlink**, mirroring `mcp-server`'s `save_skill`
-default-path confinement. This has a side effect: the segment directory is
-created *before* the `--overwrite` check and before rendering, so a
-refused (existing file, no `--overwrite`) or otherwise failed run can leave
-an empty `{server}/` directory behind — the same side effect `save_skill`'s
-own default-path resolution has. A custom `--output` path's parent
-directory, by contrast, is created only *after* the `--overwrite` gate and
-rendering succeed.
+default-path confinement. `SKILL.md` is rendered **before** this resolution
+(`render_skill_md(context, catalog)`), so a server id or skill name holding
+`---` (`TemplateError::DelimiterInName`, mapped to `CoreError::InvalidArgument`,
+exit 2) or a failed render writes nothing. The segment directory is then
+created *before* the `--overwrite` check, so a refused (existing file, no
+`--overwrite`) or later failed run can leave an empty `{server}/` directory
+behind — the same side effect `save_skill`'s own default-path resolution has.
+A custom `--output` path's parent directory is created only *after* the
+`--overwrite` gate.
+
+**`--catalog at-load` and the `catalog` command (#615).** `--catalog at-load`
+renders `CatalogInsertion::AtLoad` ([[../skill/spec]] §6), whose load-time line
+runs `catalog --server=<id>`; it needs `mcp-execution-cli` on the host's `PATH`.
+`catalog --server <id> [--servers-dir DIR]` (`commands/catalog.rs`):
+
+- prints text for every `--format`, emits no log events of its own (quiet
+  profile; log output requested through `RUST_LOG` would reach the inserted
+  text) and always exits 0; an invalid server id is rejected by clap with exit 2;
+- stdout is one wrapped, escaped block of whole entries, each line sanitized and
+  made inert (`to_inert_skill_text`); when entries are left out, the line "The
+  catalog is cut at the load-time bound; read <path> for every tool." follows;
+- otherwise it is the single line "No catalog could be inserted here; read
+  <path>.", printed when the file is missing, is not a regular file (a symlink
+  included), is not UTF-8 or cannot be read, when the servers directory cannot be
+  resolved, or when the catalog's opening does not fit the bound;
+- the read and the printed block (with its cut line) are capped at
+  `MAX_LOAD_TIME_CATALOG_BYTES` = 5,000 retained skill tokens x 4 bytes per token
+  (`BYTES_PER_TOKEN_ESTIMATE`) minus a 4,096-byte reserve for a typical body (not
+  a bound on the body) = 15,904 bytes; a longer file is cut at the last newline
+  of the bytes read, before strict UTF-8 decoding, and entries are kept whole.
 
 `write_skill_md` writes `SKILL.md` atomically (write-temp-file then
 `rename`). The temp file (`{output}.tmp`, a predictable path) is written
@@ -804,7 +830,7 @@ itself.
   redaction helpers, `Error`), `mcp-introspector::Introspector`,
   `mcp-codegen::PackageGenerator`,
   `mcp-files::FilesBuilder`, `mcp-skill::{scan_tools_directory,
-  build_skill_context, render_skill_md,
+  build_skill_context, render_skill_md, CatalogInsertion, to_inert_skill_text,
   MAX_SERVER_ID_LENGTH}`.
 - Shares the exact `ServerFlags`/`ServerSource`/`resolve_server_config` code
   path between `introspect` and `generate` — any transport-resolution fix
@@ -1012,9 +1038,9 @@ itself.
   in both. Best effort: a missing skill directory or a `list` error gives no names. `read_recorded` is gone (#618):
   `drift` and `scripts check` both call `read_generated_metadata_async`.
 
-### Logging profile for `call`, `run` and `helper`
+### Logging profile for `call`, `run`, `catalog` and `helper`
 
-`Commands::log_profile()` returns `LogProfile::{Standard, Quiet}`. `call`, `run` and the hidden `helper` use `Quiet`:
+`Commands::log_profile()` returns `LogProfile::{Standard, Quiet}`. `call`, `run`, `catalog` and the hidden `helper` use `Quiet`:
 the default level is `warn` and rmcp is capped at `warn`. `--verbose` or `RUST_LOG` restores the standard behaviour
 (rmcp capped at `info`). `runner.rs`: `init_logging(verbose, log_format, profile)`,
 `log_filter(verbose, profile, env)` (returns the base filter and the `RmcpLogCap` filter, section 4); `run` passes
@@ -1148,7 +1174,10 @@ it.
 ### `scripts list` and `scripts check` (#579, `commands/scripts.rs`)
 
 - `list` prints `name [writes]: description (tools)`; `check` prints `script: missing tool server/tool` and
-  `file.ts: invalid header` and exits 5 on any problem, 0 when clean; `--format json` is structured. `check` takes
+  `<file>: <reason>` for an invalid script (`invalid script name: <rule>`, `invalid header` or `unreadable`,
+  [[../skill/spec]] §13) and exits 5 on any problem, 0 when clean; `--format json` is structured, with
+  `invalid_scripts: [{"file", "reason"}]` and `reason` one of `invalid_name`, `invalid_header`, `unreadable`
+  (breaking, #712; formerly a list of file names). `check` takes
   `--servers-dir` (#619; `CheckArgs` wraps the shared `ScriptsArgs` and the option, `ScriptsAction::Check(CheckArgs)`) and
   reads `<servers-dir>/<server>/_meta.json`, default `~/.claude/servers`, through `read_generated_metadata_async`: a missing
   sidecar is exit 1, a schema-version mismatch exit 2, a symlinked sidecar refused. `--skills-dir` and `--servers-dir` expand
@@ -1261,8 +1290,10 @@ tests. A missing config base is an error, never a silent temp-dir fallback.
   Under plain `cargo test` they skip with a stderr line; under nextest without `NEXTEST_EXECUTION_MODE=process-per-test` they panic.
 - `.config/nextest.toml` (#666), macOS only: the binaries `acceptance_run_tty`, `acceptance_run_tty_ignored_keys`
   and `acceptance_helper` run exclusively (`threads-required = "num-test-threads"`) with a 2 s `leak-timeout`,
-  because a test spawned in parallel can inherit another test's output pipe. Other binaries can still be flagged LEAK
-  (noise, the test passes; open follow-up #704).
+  because a test spawned in parallel can inherit another test's output pipe.
+- The same file recommends cargo-nextest 0.9.148 or later (`nextest-version`, #704): release 0.9.145 fixed the macOS
+  capture-pipe inheritance behind the remaining false LEAK flags, and 12 full macOS runs on 0.9.152 showed none. The
+  #666 override is unchanged.
 - Tests that need `~/.claude/mcp.json` are `#[ignore]`d on Windows: `dirs::home_dir()` ignores `HOME` and `USERPROFILE`
   there, so the file cannot be redirected (#604).
 
@@ -1602,7 +1633,7 @@ saved scripts therefore belong beside `SKILL.md`, and the commands that touch th
 | ID | Requirement | Priority |
 |----|-------------|----------|
 | FR-044.14 | WHEN the user lists saved scripts THE SYSTEM SHALL print each signature (name, one-line description, declared inputs, referenced tools) and no script body, with header text sanitised as untrusted and the listing bounded | must |
-| FR-044.15 | WHEN the user checks saved scripts THE SYSTEM SHALL report per script an invalid header, an over-bound file and each referenced tool absent from the generated server's `_meta.json`, SHALL NOT connect to any server, and SHALL NOT modify or delete anything | must |
+| FR-044.15 | WHEN the user checks saved scripts THE SYSTEM SHALL report per script why it is invalid (invalid name, invalid header, or unreadable, which includes an over-bound file) and each referenced tool absent from the generated server's `_meta.json`, SHALL NOT connect to any server, and SHALL NOT modify or delete anything | must |
 | FR-044.16 | WHEN the check finds a problem THE SYSTEM SHALL exit non-zero with a code distinct from usage and I/O errors | must |
 | FR-044.17 | WHEN the run command is given a save option THE SYSTEM SHALL save exactly the executed text under an explicit script name and header, refuse an existing name unless overwrite is requested, and write nothing when the header or name is invalid | should |
 | FR-044.18 | THE SYSTEM SHALL NOT execute a saved script as a side effect of saving, listing or checking | must |
@@ -1679,7 +1710,7 @@ SIGINT or SIGTERM exits 130 or 143 (and, on Unix, 129 or 131 for SIGHUP or SIGQU
 Deferred or excluded:
 - #622 item 3 (kill the whole `tsc` process tree on timeout or cancel) was built later for Unix only (#633); the Windows
   half is a follow-up. Items 1, 2 and 4 are built (item 4 needed no change, the code already used `tokio::fs::metadata`).
-- #615 and #475 are out of scope and stay open.
+- #615 and #475 were out of scope of this batch (#615 landed later, section 8).
 - `ServersDir`/`SkillsDir` moved to `mcp-execution-core` and `mcp-server` uses them (#634, #637); a bare `~` is now expanded.
 
 ## 20. 1.0 Public API Contract

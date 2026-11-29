@@ -350,6 +350,10 @@ a `~name` `servers_dir` is invalid input, MCP `invalid_params` (-32602), with th
 
 ### `generate_skill`
 
+A `server_id` holding `---` is refused first, before any filesystem access, as `invalid_params`
+(`mcp_execution_skill::ensure_no_delimiter`): `save_skill` could not accept a skill for it. A custom
+`skill_name` must equal the id, so this covers it.
+
 Thin MCP-tool wrapper around `mcp_execution_skill::scan_tools_directory` +
 `build_skill_context`, observing cancellation via the same
 `tokio::select! { biased; ... }` pattern as `introspect_server` (the scan
@@ -381,7 +385,15 @@ moved the gate from `if let Some(hints)` to `if !use_case_hints.is_empty()`).
 Thin MCP-tool wrapper around `mcp_execution_skill::resolve_skill_output_path`
 + `extract_skill_metadata`. Validates `server_id`, content size
 (`MAX_SKILL_CONTENT_SIZE` = 100 KiB), and that content starts with `---`
-before the more expensive frontmatter parse. Rejects overwriting an existing
+before the more expensive frontmatter parse. Through `extract_skill_metadata`
+([[../skill/spec]] §7) it also refuses, as `invalid_params` without echoing the
+content, a load-time command (`LoadTimeCommand`), a frontmatter delimiter that is
+not an exact `---` line or any other `---` in the block
+(`AmbiguousFrontmatterDelimiter`), and a top-level frontmatter key that changes
+what a host may do, a merge key or a key that cannot be compared as text
+(`RestrictedFrontmatterKey`). Argument placeholders and `@` mentions are
+accepted: a saved skill may contain host references written by its author, and
+they keep their host meaning. Rejects overwriting an existing
 file unless `overwrite: true`. Observes cancellation at two checkpoints
 only (`ct.is_cancelled()`, issue #404): S1 before `server_id`/content
 validation and `resolve_skill_output_path`; S2 immediately before the
@@ -683,7 +695,9 @@ or not `RUST_LOG` is set.
 **AND filter (#702).** An event is emitted only if the base filter enables it **and** the cap does. The cap is a
 `Targets` filter parsed from `cap_filter_directives(&base.to_string())`: `rmcp` at `info`, plus the base filter's
 `rmcp::` target directives (without span or field parts) as exemptions. `cap_filter_directives` returns a `trace`
-default, which the binary replaces with the base filter's max level hint. Consequences:
+default, which the binary replaces with the base filter's max level hint. Each binary also clamps every cap directive to
+that hint, so the combined hint follows the base filter at every level (`error` gives ERROR, `warn` gives WARN) (#713).
+Consequences:
 
 | `RUST_LOG` | `rmcp` events emitted |
 |---|---|
@@ -822,7 +836,7 @@ rules of the skill block have to hold for what `save_skill` writes.
 
 **Resolved and open decisions.**
 
-- Resolved: `save_skill` checks the name against the directory name of the resolved output path, after path resolution, and bounds the description through `extract_skill_metadata` (section 13). Load-time catalog insertion (FR-043.8) is deferred by the user.
+- Resolved: `save_skill` checks the name against the directory name of the resolved output path, after path resolution, and bounds the description through `extract_skill_metadata` (section 13). Load-time catalog insertion (FR-043.8) landed later (#615) in the CLI only: it is not offered by `generate_skill`, and its output is not valid `save_skill` content. FR-043.13 is met by the checks of section 3, `save_skill` (#615).
 
 Ask first: any exception to FR-043.13; any change to the declared tool schemas beyond bounds
 that mirror the runtime rule.

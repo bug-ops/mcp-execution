@@ -952,7 +952,7 @@ previously-resolved path.
 > option B). FR-030 to FR-035 carry a "Status: implemented" line and their detail is in
 > [[codegen/spec#13. Script-First Capabilities (implemented, #556)]]; FR-036 to FR-046 are described as built in
 > [[cli/spec]] sections 16 to 19 and in the introspector, codegen, skill, server and core specs. Deferred and
-> limited by the user: load-time catalog insertion (FR-043.8), `--restrict` on Windows (FR-041, refused with exit 2),
+> limited by the user: `--restrict` on Windows (FR-041, refused with exit 2),
 > and the human-run investigation of the host's code mode (#581). Decision records are in `specs/decisions/`:
 > ADR-569, 562, 579, 588, 589, 590 and 591 are accepted; ADR-581 is proposed.
 >

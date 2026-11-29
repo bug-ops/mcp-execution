@@ -5,7 +5,7 @@
 //! - `Commands` - Available subcommands
 
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use std::str::FromStr;
 
 use crate::actions::ServerAction;
 use crate::commands::call::CallArgs;
+use crate::commands::catalog::CatalogArgs;
 use crate::commands::common::{ServerSource, TransportArgs};
 use crate::commands::drift::DriftArgs;
 use crate::commands::run::RunArgs;
@@ -20,9 +21,10 @@ use crate::commands::scripts::ScriptsAction;
 use crate::commands::stats::StatsArgs;
 use mcp_execution_core::cli::{LogFormat, OutputFormat};
 use mcp_execution_core::{
-    Error as CoreError, RedactedItems, RedactedUrl, ServerId, ServerIdError,
-    sanitize_path_for_error,
+    Error as CoreError, RedactedItems, RedactedUrl, ServerId, ServerIdError, ServerIdSlugError,
+    ServerSlug, sanitize_path_for_error,
 };
+use mcp_execution_skill::CatalogInsertion;
 
 /// Clap value parser for a [`ServerId`] argument.
 ///
@@ -31,6 +33,35 @@ use mcp_execution_core::{
 /// Returns the [`ServerIdError`] [`ServerId::new`] reports.
 pub fn parse_server_id(raw: &str) -> Result<ServerId, ServerIdError> {
     ServerId::new(raw)
+}
+
+/// Clap value parser for the argument of a command that needs a server slug.
+///
+/// # Errors
+///
+/// Returns [`ServerIdSlugError`] when `raw` is not a valid server slug; clap reports it and exits
+/// with the invalid-input code.
+pub fn parse_server_slug(raw: &str) -> Result<ServerSlug, ServerIdSlugError> {
+    ServerSlug::new(raw)
+}
+
+/// Value of `skill --catalog`: how the generated skill gives its reader the tool catalog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum CatalogMode {
+    /// The skill points at `catalog.ts`.
+    #[default]
+    Static,
+    /// The skill also inserts the catalog when it loads, by running `catalog`.
+    AtLoad,
+}
+
+impl From<CatalogMode> for CatalogInsertion {
+    fn from(mode: CatalogMode) -> Self {
+        match mode {
+            CatalogMode::Static => Self::Static,
+            CatalogMode::AtLoad => Self::AtLoad,
+        }
+    }
 }
 
 /// MCP Code Execution - typed TypeScript SDK generation for MCP servers.
@@ -394,6 +425,9 @@ pub enum Commands {
     ///
     /// # Overwrite existing skill
     /// mcp-execution-cli skill --server github --overwrite
+    ///
+    /// # Insert the catalog when the skill loads
+    /// mcp-execution-cli skill --server github --catalog at-load
     /// ```
     Skill {
         /// Server identifier (e.g., "github")
@@ -433,6 +467,14 @@ pub enum Commands {
         /// Overwrite existing SKILL.md file
         #[arg(long)]
         overwrite: bool,
+
+        /// How the skill gives its reader the tool catalog
+        ///
+        /// `at-load` adds a command the host runs when it loads the skill (`catalog`), and
+        /// pre-approves exactly that command. It needs this CLI on the host's `PATH`, reads the
+        /// default servers directory only and so cannot be combined with --servers-dir.
+        #[arg(long, value_enum, default_value_t)]
+        catalog: CatalogMode,
     },
 
     /// Generate a typed TypeScript package from an MCP server.
@@ -612,6 +654,11 @@ pub enum Commands {
     /// Print deterministic size figures of a generated server.
     Stats(StatsArgs),
 
+    /// Print a generated server's catalog for a skill that inserts it when it loads.
+    ///
+    /// Prints bounded, escaped text for every `--format` and exits 0 even without a catalog.
+    Catalog(CatalogArgs),
+
     /// Compare a live server's tool list with the metadata recorded at generation.
     ///
     /// Exits 0 when nothing changed and 5 when tools differ. Writes nothing.
@@ -639,7 +686,7 @@ impl Commands {
     #[must_use]
     pub const fn log_profile(&self) -> LogProfile {
         match self {
-            Self::Call(_) | Self::Run(_) | Self::Helper => LogProfile::Quiet,
+            Self::Call(_) | Self::Run(_) | Self::Catalog(_) | Self::Helper => LogProfile::Quiet,
             _ => LogProfile::Standard,
         }
     }
@@ -660,6 +707,7 @@ impl fmt::Debug for Commands {
                 skill_name,
                 hints,
                 overwrite,
+                catalog,
             } => f
                 .debug_struct("Skill")
                 .field("server", server)
@@ -668,6 +716,7 @@ impl fmt::Debug for Commands {
                 .field("skill_name", skill_name)
                 .field("hints", hints)
                 .field("overwrite", overwrite)
+                .field("catalog", catalog)
                 .finish(),
             Self::Generate {
                 flags,
@@ -692,6 +741,7 @@ impl fmt::Debug for Commands {
             Self::Call(args) => f.debug_tuple("Call").field(args).finish(),
             Self::Scripts { action } => f.debug_struct("Scripts").field("action", action).finish(),
             Self::Stats(args) => f.debug_tuple("Stats").field(args).finish(),
+            Self::Catalog(args) => f.debug_tuple("Catalog").field(args).finish(),
             Self::Drift(args) => f.debug_tuple("Drift").field(args).finish(),
             Self::Helper => write!(f, "Helper"),
         }
@@ -1111,8 +1161,10 @@ mod tests {
             skill_name,
             hints,
             overwrite,
+            catalog,
         } = cli.command
         {
+            assert_eq!(catalog, CatalogMode::Static);
             assert_eq!(server, "github");
             assert!(servers_dir.is_none());
             assert!(output.is_none());
@@ -1150,6 +1202,7 @@ mod tests {
             skill_name,
             hints,
             overwrite,
+            ..
         } = cli.command
         {
             assert_eq!(server, "github");

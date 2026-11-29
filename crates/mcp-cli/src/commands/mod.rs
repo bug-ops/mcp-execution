@@ -5,6 +5,7 @@
 //! operation, and formatting output according to the requested format.
 
 pub mod call;
+pub mod catalog;
 pub mod common;
 pub mod completions;
 pub mod drift;

@@ -139,6 +139,20 @@ cat ~/.claude/servers/github/createIssue.ts
 
 `catalog.ts` is the cheap level to read first: one type-only signature per tool. Open a tool file only for a tool you need in full.
 
+### Generate a Skill
+
+```bash
+# Write ~/.claude/skills/github/SKILL.md from the generated package
+mcp-execution-cli skill --server github
+
+# Also insert the catalog each time the skill is loaded (default: --catalog static)
+mcp-execution-cli skill --server github --catalog at-load --overwrite
+```
+
+Text reported by the server stays data in the generated skill: nothing in it runs, is substituted or attaches a file when a host loads it. A server id or skill name containing `---` is refused.
+
+With `--catalog at-load` the skill asks the host to run `mcp-execution-cli catalog --server=github` on load and pre-approves exactly that command. The output is escaped and bounded, and a long catalog is cut between entries. The `mcp-execution-cli` on the host's `PATH` must be a version that has the `catalog` command: with an older install the command fails and the skill does not load. The option cannot be combined with `--servers-dir`. A host that refuses the command refuses to load the skill.
+
 ### Call One Tool
 
 ```bash
@@ -221,7 +235,7 @@ mcp-execution-cli scripts list --server github
 mcp-execution-cli scripts check --server github
 ```
 
-`scripts check` exits 5 when a saved script references a tool the server no longer has or has an invalid header, and changes nothing. `generate` and `skill` never touch the `scripts/` directory, and no command runs a saved script on its own. A skill holds at most 50 scripts of up to 64 KiB each.
+`scripts check` exits 5 when a saved script references a tool the server no longer has or is invalid (its name, its header or the file itself; `--format json` gives each one a `reason` of `invalid_name`, `invalid_header` or `unreadable`), and changes nothing. `generate` and `skill` never touch the `scripts/` directory, and no command runs a saved script on its own. A skill holds at most 50 scripts of up to 64 KiB each.
 
 ### Check for Drift
 

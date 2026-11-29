@@ -117,11 +117,11 @@ List all servers with generated SDK files.
 
 ### `generate_skill`
 
-Analyze generated files and return context for SKILL.md generation.
+Analyze generated files and return context for SKILL.md generation. A server id containing `---` is refused, because no skill for it could be saved.
 
 ### `save_skill`
 
-Save generated SKILL.md content to the filesystem.
+Save generated SKILL.md content to the filesystem. Content a host would act on when it loads the skill is refused: a load-time command (also one that forms once placeholders are substituted), any `---` inside the frontmatter, and frontmatter keys that change what the host may do or substitute (such as `hooks`, `allowed-tools` or `arguments`). Keep the frontmatter to `name` and `description`.
 
 > [!NOTE]
 > Sessions expire automatically after 30 minutes with lazy cleanup.

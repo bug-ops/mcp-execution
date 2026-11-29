@@ -12,12 +12,14 @@
 //! `mcp_execution_core::metadata`, so no re-parsing of generated source is
 //! needed at all.
 
+use crate::inert::{first_command_form, is_host_line_end, is_host_whitespace};
 use mcp_execution_core::metadata::{
     CATALOG_FILE_NAME, INDEX_FILE_NAME, MAX_METADATA_FILE_BYTES, MAX_TOOL_COUNT,
     METADATA_FILE_NAME, MetadataReadError, read_server_metadata_async,
 };
 use regex::Regex;
-use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_saphyr::budget::{BudgetBreach, BudgetReport};
 use serde_saphyr::options::{DuplicateKeyPolicy, MergeKeyPolicy};
 use std::cell::Cell;
@@ -51,12 +53,92 @@ pub const MAX_FILE_SIZE: u64 = MAX_METADATA_FILE_BYTES;
 /// detail of this one — see the project constitution's security section.
 pub const MAX_FRONTMATTER_SIZE: usize = 8 * 1024;
 
-// Locates the raw YAML block between a SKILL.md's `---` delimiters. The
-// block's contents are handed to `serde-saphyr` for actual parsing, so this
-// regex never inspects individual field values (see `extract_skill_metadata`).
+// The opening `---` line, then everything up to the first later line that starts with `---`;
+// the second group is the rest of that line (see `frontmatter_block`).
 #[expect(clippy::expect_used, reason = "literal regex pattern is valid")]
 static FRONTMATTER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^---\s*\n([\s\S]*?)\n---").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?ms)\A---[ \t]*\r?\n(.*?)^---([^\n]*)").expect("valid regex"));
+
+/// Top-level frontmatter keys that change what a host may do once it loads the skill, in the
+/// form keys are compared: lowercase without `-` and `_`, so every spelling a host reads matches.
+const RESTRICTED_FRONTMATTER_KEYS: [&str; 11] = [
+    "agent",
+    "allowedtools",
+    // Declared names are substituted in the body, so their `$name` can vanish and join a form.
+    "arguments",
+    "background",
+    "context",
+    "disallowedtools",
+    "effort",
+    "hooks",
+    "model",
+    "paths",
+    "shell",
+];
+
+/// Proof that no top-level frontmatter key is restricted or a merge key. Values are skipped,
+/// not buffered.
+struct UnrestrictedKeys;
+
+impl<'de> Deserialize<'de> for UnrestrictedKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = UnrestrictedKeys;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a mapping with string keys")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while let Some(key) = map.next_key::<String>()? {
+                    let normalized = key
+                        .trim_matches(is_host_whitespace)
+                        .to_ascii_lowercase()
+                        .replace(['-', '_'], "");
+                    if key == "<<" || RESTRICTED_FRONTMATTER_KEYS.contains(&normalized.as_str()) {
+                        return Err(serde::de::Error::custom("restricted key"));
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                }
+                Ok(UnrestrictedKeys)
+            }
+        }
+
+        deserializer.deserialize_map(KeyVisitor)
+    }
+}
+
+/// The YAML between the two delimiter lines, each exactly `---` with optional trailing blanks.
+///
+/// A `---` anywhere inside the block is refused: the host ends the frontmatter at the first one,
+/// on a line of its own or not, and reads the rest as the body.
+pub fn frontmatter_block(content: &str) -> Result<&str, SkillMetadataError> {
+    let (_, [block, delimiter_rest]) = FRONTMATTER_REGEX
+        .captures(content)
+        .ok_or(SkillMetadataError::MissingFrontmatter)?
+        .extract();
+    let delimiter_rest = delimiter_rest.strip_suffix('\r').unwrap_or(delimiter_rest);
+    if !delimiter_rest.trim_end_matches([' ', '\t']).is_empty() || block.contains("---") {
+        return Err(SkillMetadataError::AmbiguousFrontmatterDelimiter);
+    }
+    Ok(block.strip_suffix('\n').unwrap_or(block))
+}
+
+/// Refuses a restricted key under either reading of the block: as written, and with every line
+/// end a host may honour turned into LF, so no key hides behind one this parser does not split at.
+///
+/// Any failure of the pass is a refusal: a key it could not read is not known to be safe.
+fn check_frontmatter_keys(block: &str) -> Result<(), SkillMetadataError> {
+    let split_everywhere = block.replace("\r\n", "\n").replace(is_host_line_end, "\n");
+    for reading in [block, &split_everywhere] {
+        let (options, _) = frontmatter_options();
+        serde_saphyr::from_str_with_options::<UnrestrictedKeys>(reading, options)
+            .map_err(|_| SkillMetadataError::RestrictedFrontmatterKey)?;
+    }
+    Ok(())
+}
 
 // `sanitize_path_for_error` lives in `mcp-execution-core`, the workspace's
 // security-validation foundation crate.
@@ -517,12 +599,15 @@ pub enum SkillMetadataError {
         line: usize,
     },
 
-    /// The frontmatter holds a key that changes what the host may do.
-    #[error("frontmatter holds a restricted key; keep only 'name' and 'description'")]
+    /// The frontmatter holds a key that changes what the host may do, or its keys could not be
+    /// checked (a parse error or a non-string key).
+    #[error(
+        "frontmatter holds a key that changes what the host may do, or its keys could not be checked"
+    )]
     RestrictedFrontmatterKey,
 
-    /// A line starts like a frontmatter delimiter without being one.
-    #[error("frontmatter delimiter lines must be exactly '---'")]
+    /// The frontmatter holds `---` other than as its two exact delimiter lines.
+    #[error("frontmatter must be delimited by lines of exactly '---' and hold no other '---'")]
     AmbiguousFrontmatterDelimiter,
 
     /// The extracted frontmatter block exceeded `MAX_FRONTMATTER_SIZE`.
@@ -830,6 +915,12 @@ fn require_field(value: Option<String>, field: &'static str) -> Result<String, S
 /// malformed, a required field (`name`, `description`) is absent or empty, or
 /// `name` exceeds [`MAX_SKILL_NAME_LENGTH`](crate::types::MAX_SKILL_NAME_LENGTH).
 ///
+/// The content must also be safe for a host to load: a frontmatter delimiter that is only
+/// almost `---` or a `---` inside the frontmatter, a load-time command anywhere, or a top-level
+/// key that changes what the host may do (`hooks`, `allowed-tools`, a merge key and the like)
+/// is refused. Argument placeholders and `@` mentions are accepted: the content is the model
+/// author's own, and mentions are rewritten only in text from a server or caller.
+///
 /// # Examples
 ///
 /// ```
@@ -856,12 +947,7 @@ pub fn extract_skill_metadata(
 ) -> Result<crate::types::SkillMetadata, SkillMetadataError> {
     use crate::types::SkillMetadata;
 
-    // Locate the raw YAML block between the `---` delimiters (using pre-compiled regex).
-    let frontmatter_block = FRONTMATTER_REGEX
-        .captures(content)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str())
-        .ok_or(SkillMetadataError::MissingFrontmatter)?;
+    let frontmatter_block = frontmatter_block(content)?;
 
     // Bound parse cost before handing the block to `serde-saphyr`: even with an explicit parse
     // Budget, the overall SKILL.md size limit (`MAX_SKILL_CONTENT_SIZE` in mcp-execution-server)
@@ -909,6 +995,11 @@ pub fn extract_skill_metadata(
             limit: crate::types::MAX_SKILL_DESCRIPTION_LENGTH,
         });
     }
+
+    if let Some(line) = first_command_form(content) {
+        return Err(SkillMetadataError::LoadTimeCommand { line });
+    }
+    check_frontmatter_keys(frontmatter_block)?;
 
     // Count sections (H2 headers)
     let section_count = content.lines().filter(|l| l.starts_with("## ")).count();
@@ -2044,5 +2135,164 @@ base: &defaults
             Err(SkillMetadataError::InvalidYaml(_)),
             "expected InvalidYaml for a duplicate key, got: {result:?}"
         );
+    }
+
+    #[test]
+    fn frontmatter_delimiters_accept_a_crlf_line_end_and_nothing_else() {
+        let crlf = "---\r\nname: a\r\ndescription: d\r\n---\r\n";
+        assert_eq!(
+            frontmatter_block(crlf).unwrap(),
+            "name: a\r\ndescription: d\r"
+        );
+        assert_matches!(
+            frontmatter_block("---\r\nname: a\r\n---x\r\n---\r\n"),
+            Err(SkillMetadataError::AmbiguousFrontmatterDelimiter)
+        );
+        assert_matches!(
+            frontmatter_block("---x\nname: a\n---\n"),
+            Err(SkillMetadataError::MissingFrontmatter)
+        );
+    }
+
+    #[test]
+    fn a_command_form_after_any_host_whitespace_is_refused_on_save() {
+        let spaces = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|&c| is_host_whitespace(c));
+        for space in spaces {
+            for body in [
+                format!("x{space}!`id`"),
+                format!("{space}!`id`"),
+                format!("```{space}! id"),
+            ] {
+                // LF between a fence and `!` starts an ordinary next line.
+                if space == '\n' && body.starts_with("```") {
+                    continue;
+                }
+                let content = format!("---\nname: a\ndescription: d\n---\n\n{body}\n");
+
+                let result = extract_skill_metadata(&content);
+
+                assert_matches!(
+                    result,
+                    Err(SkillMetadataError::LoadTimeCommand { .. }),
+                    "{body:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frontmatter_is_checked_at_every_line_end_a_host_may_honour() {
+        for end in ['\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let delimiter = format!("---\nname: a\ndescription: d{end}---\nx: y\n---\n");
+            assert!(extract_skill_metadata(&delimiter).is_err(), "{end:?}");
+
+            let key = format!("---\nname: a\ndescription: d\n# note{end}hooks: {{}}\n---\n");
+            assert_matches!(
+                extract_skill_metadata(&key),
+                Err(SkillMetadataError::RestrictedFrontmatterKey),
+                "{end:?}"
+            );
+        }
+        let padded = "---\nname: a\ndescription: d\n\"\u{FEFF}hooks\": {}\n---\n";
+        assert_matches!(
+            extract_skill_metadata(padded),
+            Err(SkillMetadataError::RestrictedFrontmatterKey)
+        );
+    }
+
+    #[test]
+    fn a_triple_hyphen_anywhere_in_the_frontmatter_is_refused() {
+        for entry in [
+            "description: a---!`id`",
+            "description: a---b",
+            "description: \"---\"",
+            "description: d # ---",
+            "description: d\nlicense: x----y",
+        ] {
+            let content = format!("---\nname: a\n{entry}\n---\n\nbody\n");
+
+            assert_matches!(
+                extract_skill_metadata(&content),
+                Err(SkillMetadataError::AmbiguousFrontmatterDelimiter),
+                "{entry}"
+            );
+        }
+        let body = "---\nname: a\ndescription: d\n---\n\na---b\n\n---\n";
+        assert!(extract_skill_metadata(body).is_ok());
+    }
+
+    #[test]
+    fn every_spelling_of_a_restricted_key_is_refused() {
+        for key in [
+            "disallowedTools",
+            "allowedTools",
+            "Disallowed_Tools",
+            "allowedtools",
+        ] {
+            let content = format!("---\nname: a\ndescription: d\n{key}: Bash\n---\n");
+
+            assert_matches!(
+                extract_skill_metadata(&content),
+                Err(SkillMetadataError::RestrictedFrontmatterKey),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_written_mention_is_accepted() {
+        for body in [
+            "see @notes.md",
+            "```\n@\"a b\"\n```",
+            "a@[b](claude-ref:c \"d\")",
+        ] {
+            let content = format!("---\nname: a\ndescription: d\n---\n{body}\n");
+
+            assert!(extract_skill_metadata(&content).is_ok(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_declared_argument_list_or_string_is_refused() {
+        for entry in [
+            "arguments: [x]",
+            "arguments: x y",
+            "arguments:\n  - x",
+            "Arguments: x",
+        ] {
+            let content = format!("---\nname: a\ndescription: d\n{entry}\n---\nrun $x!`id`\n");
+            let benign = format!("---\nname: a\ndescription: d\n{entry}\n---\nbody\n");
+
+            assert!(extract_skill_metadata(&content).is_err(), "{entry}");
+            assert_matches!(
+                extract_skill_metadata(&benign),
+                Err(SkillMetadataError::RestrictedFrontmatterKey),
+                "{entry}"
+            );
+        }
+        let hint = "---\nname: a\ndescription: d\nargument-hint: x\n---\nbody\n";
+        assert!(extract_skill_metadata(hint).is_ok());
+    }
+
+    #[test]
+    fn a_placeholder_followed_by_a_bang_alone_is_accepted() {
+        let content = "---\nname: a\ndescription: d\n---\npass $1! now\n";
+
+        assert!(extract_skill_metadata(content).is_ok());
+    }
+
+    #[test]
+    fn an_indexed_placeholder_before_a_command_is_refused() {
+        for token in ["$ARGUMENTS[0]", "$ARGUMENTS[10]"] {
+            let content = format!("---\nname: a\ndescription: d\n---\n{token}!`id`\n");
+
+            assert_matches!(
+                extract_skill_metadata(&content),
+                Err(SkillMetadataError::LoadTimeCommand { line: 5 }),
+                "{token}"
+            );
+        }
     }
 }
