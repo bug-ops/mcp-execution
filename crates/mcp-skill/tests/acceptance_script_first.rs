@@ -14,7 +14,9 @@
 use std::collections::BTreeSet;
 
 use mcp_execution_core::{ServerId, ServerSlug};
-use mcp_execution_skill::{ParsedParameter, ParsedToolFile, build_skill_context, render_skill_md};
+use mcp_execution_skill::{
+    CatalogInsertion, ParsedParameter, ParsedToolFile, build_skill_context, render_skill_md,
+};
 
 fn tool(index: usize, category: &str, description: &str) -> ParsedToolFile {
     {
@@ -58,7 +60,7 @@ fn commands(text: &str) -> BTreeSet<String> {
 fn render_teaches_the_direct_call_and_the_script_runner_commands() {
     let context = build_skill_context(&ServerSlug::new("acme").unwrap(), &tools(12), None, None);
 
-    let rendered = render_skill_md(&context).unwrap();
+    let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
     let taught = commands(&rendered);
     for command in ["call", "run"] {
@@ -79,19 +81,15 @@ fn render_teaches_the_direct_call_and_the_script_runner_commands() {
 
 #[test]
 fn rendered_body_size_does_not_depend_on_the_tool_count() {
-    let small = render_skill_md(&build_skill_context(
-        &ServerSlug::new("acme").unwrap(),
-        &tools(10),
-        None,
-        None,
-    ))
+    let small = render_skill_md(
+        &build_skill_context(&ServerSlug::new("acme").unwrap(), &tools(10), None, None),
+        CatalogInsertion::Static,
+    )
     .unwrap();
-    let large = render_skill_md(&build_skill_context(
-        &ServerSlug::new("acme").unwrap(),
-        &tools(1000),
-        None,
-        None,
-    ))
+    let large = render_skill_md(
+        &build_skill_context(&ServerSlug::new("acme").unwrap(), &tools(1000), None, None),
+        CatalogInsertion::Static,
+    )
     .unwrap();
 
     assert!(
@@ -104,12 +102,10 @@ fn rendered_body_size_does_not_depend_on_the_tool_count() {
 
 #[test]
 fn rendered_skill_states_the_privilege_level_and_when_not_to_script() {
-    let rendered = render_skill_md(&build_skill_context(
-        &ServerSlug::new("acme").unwrap(),
-        &tools(3),
-        None,
-        None,
-    ))
+    let rendered = render_skill_md(
+        &build_skill_context(&ServerSlug::new("acme").unwrap(), &tools(3), None, None),
+        CatalogInsertion::Static,
+    )
     .unwrap()
     .to_lowercase();
 

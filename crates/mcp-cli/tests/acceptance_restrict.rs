@@ -16,12 +16,14 @@ fn permission_args_allow_reading_only_the_script_servers_and_run_dir() {
     use std::ffi::OsString;
     use std::path::Path;
 
+    use mcp_execution_cli::runtime::node::NodeVersion;
     use mcp_execution_cli::runtime::restrict::permission_args;
 
     let args = permission_args(
         Path::new("/work/script.ts"),
         Path::new("/home/u/.claude/servers"),
         Path::new("/state/runs/r1"),
+        NodeVersion::parse("22.18.0").unwrap(),
     )
     .unwrap();
 

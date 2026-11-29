@@ -155,7 +155,7 @@ impl From<&CheckReport> for CheckOutput {
             invalid_scripts: report
                 .invalid_scripts
                 .iter()
-                .map(|name| sanitize_untrusted_inline(name))
+                .map(|invalid| sanitize_untrusted_inline(&invalid.file_name))
                 .collect(),
         }
     }

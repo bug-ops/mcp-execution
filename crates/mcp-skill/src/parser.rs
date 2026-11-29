@@ -510,6 +510,21 @@ pub enum SkillMetadataError {
     #[error("YAML frontmatter not found")]
     MissingFrontmatter,
 
+    /// The content holds a form a host would run when it loads the skill.
+    #[error("content holds a load-time command at line {line}")]
+    LoadTimeCommand {
+        /// 1-based line of the first offending form.
+        line: usize,
+    },
+
+    /// The frontmatter holds a key that changes what the host may do.
+    #[error("frontmatter holds a restricted key; keep only 'name' and 'description'")]
+    RestrictedFrontmatterKey,
+
+    /// A line starts like a frontmatter delimiter without being one.
+    #[error("frontmatter delimiter lines must be exactly '---'")]
+    AmbiguousFrontmatterDelimiter,
+
     /// The extracted frontmatter block exceeded `MAX_FRONTMATTER_SIZE`.
     #[error("YAML frontmatter too large: {size} bytes exceeds {limit} limit")]
     FrontmatterTooLarge {

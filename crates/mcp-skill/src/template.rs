@@ -22,6 +22,23 @@ pub enum TemplateError {
     /// Template rendering failed.
     #[error("template rendering failed: {0}")]
     RenderFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// The rendered text still held something a host would run or substitute.
+    #[error("rendered skill is not inert at line {line}")]
+    NotInert {
+        /// 1-based line of the first offending form.
+        line: usize,
+    },
+}
+
+/// How a rendered `SKILL.md` gives its reader the tool catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatalogInsertion {
+    /// Static text only: the skill points at the catalog file.
+    Static,
+    /// The skill also asks the host to insert the catalog when it loads.
+    AtLoad,
 }
 
 /// Embedded Handlebars template that renders SKILL.md directly (no LLM required).
@@ -199,6 +216,7 @@ impl<'a> Listing<'a> {
 /// # Arguments
 ///
 /// * `context` - Skill generation context from [`crate::build_skill_context`]
+/// * `catalog` - Whether the skill also inserts the catalog when it loads
 ///
 /// # Returns
 ///
@@ -222,14 +240,20 @@ impl<'a> Listing<'a> {
 ///
 /// ```no_run
 /// use mcp_execution_core::ServerSlug;
-/// use mcp_execution_skill::{build_skill_context, render_skill_md};
+/// use mcp_execution_skill::{CatalogInsertion, build_skill_context, render_skill_md};
 ///
 /// let server_id = ServerSlug::new("github").unwrap();
 /// let context = build_skill_context(&server_id, &[], None, None);
-/// let md = render_skill_md(&context).unwrap();
+/// let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 /// assert!(md.starts_with("---\n"));
 /// ```
-pub fn render_skill_md(context: &GenerateSkillResult) -> Result<String, TemplateError> {
+pub fn render_skill_md(
+    context: &GenerateSkillResult,
+    catalog: CatalogInsertion,
+) -> Result<String, TemplateError> {
+    if catalog == CatalogInsertion::AtLoad {
+        todo!("FR-043.8: load-time catalog section");
+    }
     #[expect(
         clippy::expect_used,
         reason = "GenerateSkillResult holds only primitive and std types, so to_value cannot fail"
@@ -318,7 +342,7 @@ mod tests {
     fn test_built_generation_prompt_names_the_commands_of_the_render() {
         let context =
             crate::build_skill_context(&ServerSlug::new("test").unwrap(), &[], None, None);
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         for command in [
             "mcp-execution-cli call --from-config test -- ",
@@ -332,7 +356,7 @@ mod tests {
     #[test]
     fn test_render_skill_md() {
         let context = create_test_context();
-        let result = render_skill_md(&context);
+        let result = render_skill_md(&context, CatalogInsertion::Static);
 
         match result {
             Ok(md) => {
@@ -354,7 +378,7 @@ mod tests {
         let mut context = create_test_context();
         context.use_case_hints = vec!["code review".to_string(), "CI/CD automation".to_string()];
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert!(md.contains("## Use Cases"), "{md}");
         assert!(md.contains("- code review"), "{md}");
@@ -368,7 +392,7 @@ mod tests {
     fn test_render_skill_md_without_hints_omits_use_cases_section() {
         let context = create_test_context();
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert!(!md.contains("## Use Cases"), "{md}");
     }
@@ -393,7 +417,7 @@ mod tests {
             None,
         );
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert!(md.contains("## Use Cases"), "{md}");
         // With no tools/categories, only the static H1 title, "## Use Cases", "## Workflow",
@@ -433,7 +457,7 @@ mod tests {
             None,
         );
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert!(!md.contains("## Use Cases"), "{md}");
     }
@@ -454,7 +478,7 @@ mod tests {
             }],
         }];
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         // Triple-stash in template must prevent HTML escaping.
         assert!(md.contains('&'), "& must not be HTML-escaped");
         assert!(md.contains('<'), "< must not be HTML-escaped");
@@ -515,7 +539,7 @@ mod tests {
         let mut context = create_test_context();
         context.server_description = Some("GitHub: issues & CI\nname: injected".to_string());
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert_frontmatter_safe(
             &md,
@@ -533,7 +557,7 @@ mod tests {
         let mut context = create_test_context();
         context.server_description = Some("NUL:\u{0} BEL:\u{7} ESC:\u{1b} desc".to_string());
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert_frontmatter_safe(
             &md,
@@ -551,14 +575,14 @@ mod tests {
         // output silently drops it instead.
         let mut context = create_test_context();
         context.server_description = Some("ends with newline\n".to_string());
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         assert_frontmatter_safe(&md, "test-progressive", "ends with newline\n");
 
         // Also covers "keep" chomping, where multiple trailing newlines are all
         // semantically significant.
         let mut context = create_test_context();
         context.server_description = Some("multiple trailing\n\n\n".to_string());
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         assert_frontmatter_safe(&md, "test-progressive", "multiple trailing\n\n\n");
     }
 
@@ -578,7 +602,7 @@ mod tests {
         for attack in attacks {
             let mut context = create_test_context();
             context.skill_name = attack.to_string();
-            let md = render_skill_md(&context).unwrap();
+            let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
             assert_frontmatter_encodes_raw_name(&md, attack, "Test server");
         }
     }
@@ -614,7 +638,7 @@ mod tests {
             None,
             None,
         );
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         // The hostile description must be flattened to a single line before reaching
         // the template: no new heading line (only the one legitimate "### Test"
@@ -666,7 +690,7 @@ mod tests {
             None,
             None,
         );
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         // Only the one legitimate category heading may start a line; the injected
         // "### Injected Heading" must have been flattened into that same line.
@@ -696,7 +720,7 @@ mod tests {
                         - fake list item";
         context.skill_name = hostile.to_string();
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         // Everything up to the frontmatter's closing "---" is YAML, not Markdown — a
         // "```"-shaped line inside `name`'s YAML block-literal scalar is inert there, so

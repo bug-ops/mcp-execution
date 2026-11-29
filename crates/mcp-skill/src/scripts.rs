@@ -406,6 +406,28 @@ pub struct MissingTool {
     pub tool: ToolRef,
 }
 
+/// Why [`check`] reports a script as invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidScriptReason {
+    /// The file stem is not a valid [`RecipeName`].
+    InvalidName,
+    /// The header cannot be parsed, or names another script.
+    InvalidHeader,
+    /// The entry cannot be read as a script file.
+    Unreadable,
+}
+
+/// One entry [`check`] could not accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvalidScript {
+    /// File name, or `scripts` when the directory itself cannot be inspected.
+    pub file_name: String,
+    /// Why the entry is invalid.
+    pub reason: InvalidScriptReason,
+}
+
 /// Outcome of [`check`].
 ///
 /// # Examples
@@ -421,8 +443,8 @@ pub struct MissingTool {
 pub struct CheckReport {
     /// Scripts referencing tools missing from the server metadata.
     pub missing_tools: Vec<MissingTool>,
-    /// File names whose header could not be read or validated.
-    pub invalid_scripts: Vec<String>,
+    /// Files that could not be read or validated.
+    pub invalid_scripts: Vec<InvalidScript>,
 }
 
 impl CheckReport {
@@ -818,6 +840,14 @@ pub async fn list(skill_dir: &Path) -> Result<Vec<ScriptListing>, ScriptError> {
     Ok(listings)
 }
 
+// TODO(#712): stub with one fixed reason until the typed mapping lands in this change.
+const fn unclassified(file_name: String) -> InvalidScript {
+    InvalidScript {
+        file_name,
+        reason: InvalidScriptReason::InvalidHeader,
+    }
+}
+
 /// Checks saved scripts against the server's current tools.
 ///
 /// Never modifies anything; reports scripts that reference tools missing from `metadata` (a
@@ -842,12 +872,16 @@ pub async fn check(skill_dir: &Path, metadata: &ServerMetadata) -> CheckReport {
         Ok(Some(dir)) => dir,
         Ok(None) => return report,
         Err(_) => {
-            report.invalid_scripts.push(SCRIPTS_DIR.to_owned());
+            report
+                .invalid_scripts
+                .push(unclassified(SCRIPTS_DIR.to_owned()));
             return report;
         }
     };
     let Ok(file_names) = script_file_names(&dir, MAX_SCRIPTS_PER_SKILL).await else {
-        report.invalid_scripts.push(SCRIPTS_DIR.to_owned());
+        report
+            .invalid_scripts
+            .push(unclassified(SCRIPTS_DIR.to_owned()));
         return report;
     };
     for file_name in file_names {
@@ -864,7 +898,7 @@ pub async fn check(skill_dir: &Path, metadata: &ServerMetadata) -> CheckReport {
                     }
                 }
             }
-            Err(_) => report.invalid_scripts.push(file_name),
+            Err(_) => report.invalid_scripts.push(unclassified(file_name)),
         }
     }
     report

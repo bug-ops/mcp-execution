@@ -12,6 +12,8 @@ use std::path::Path;
 use anyhow::Result;
 use mcp_execution_core::Error as CoreError;
 
+use super::node::NodeVersion;
+
 fn unsupported(reason: &str) -> anyhow::Error {
     anyhow::Error::new(CoreError::InvalidArgument(reason.to_string()))
 }
@@ -26,17 +28,25 @@ fn unsupported(reason: &str) -> anyhow::Error {
 /// # Examples
 ///
 /// ```
+/// use mcp_execution_cli::runtime::node::NodeVersion;
 /// use mcp_execution_cli::runtime::restrict::permission_args;
 /// use std::path::Path;
 ///
+/// let node = NodeVersion::parse("22.18.0").unwrap();
 /// let args = permission_args(
 ///     Path::new("script.ts"),
 ///     Path::new("/home/user/.claude/servers"),
 ///     Path::new("/state/runs/abc"),
+///     node,
 /// );
 /// assert_eq!(args.is_ok(), cfg!(unix));
 /// ```
-pub fn permission_args(script: &Path, servers_dir: &Path, run_dir: &Path) -> Result<Vec<OsString>> {
+pub fn permission_args(
+    script: &Path,
+    servers_dir: &Path,
+    run_dir: &Path,
+    _node: NodeVersion,
+) -> Result<Vec<OsString>> {
     if !cfg!(unix) {
         return Err(unsupported("--restrict is not supported on this platform"));
     }
@@ -63,10 +73,15 @@ pub fn permission_args(script: &Path, servers_dir: &Path, run_dir: &Path) -> Res
 mod tests {
     use super::*;
 
+    fn node() -> NodeVersion {
+        NodeVersion::parse("22.18.0").unwrap()
+    }
+
     #[cfg(unix)]
     #[test]
     fn grants_reads_of_exactly_the_three_paths_and_nothing_else() {
-        let args = permission_args(Path::new("/a.ts"), Path::new("/s"), Path::new("/r")).unwrap();
+        let args =
+            permission_args(Path::new("/a.ts"), Path::new("/s"), Path::new("/r"), node()).unwrap();
         assert_eq!(
             args,
             [
@@ -81,12 +96,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn refuses_a_path_with_a_comma() {
-        assert!(permission_args(Path::new("/a,b.ts"), Path::new("/s"), Path::new("/r")).is_err());
+        assert!(
+            permission_args(
+                Path::new("/a,b.ts"),
+                Path::new("/s"),
+                Path::new("/r"),
+                node()
+            )
+            .is_err()
+        );
     }
 
     #[cfg(not(unix))]
     #[test]
     fn refuses_every_request_off_unix() {
-        assert!(permission_args(Path::new("a"), Path::new("s"), Path::new("r")).is_err());
+        assert!(permission_args(Path::new("a"), Path::new("s"), Path::new("r"), node()).is_err());
     }
 }

@@ -41,7 +41,7 @@ use crate::runtime::helper::{
 };
 use crate::runtime::import_hook::import_argument;
 use crate::runtime::journal::Journal;
-use crate::runtime::node::check_node_version;
+use crate::runtime::node::check_node;
 use crate::runtime::notice::RunToken;
 use crate::runtime::policy::Policy;
 use crate::runtime::restrict::permission_args;
@@ -701,17 +701,17 @@ async fn execute(
     termination: &mut Termination,
 ) -> Result<ExitCode> {
     let save_plan = plan_save(args, script).await?;
-    let node_args = if args.restrict {
-        permission_args(&script.path, servers_dir, &script.run_dir)?
-    } else {
-        Vec::new()
-    };
-    tokio::select! {
+    let node = tokio::select! {
         biased;
         signal = termination.recv() => {
             return Ok(cancelled_exit(signal, "the script was not started"));
         }
-        checked = check_node_version() => checked?,
+        checked = check_node() => checked?,
+    };
+    let node_args = if args.restrict {
+        permission_args(&script.path, servers_dir, &script.run_dir, node)?
+    } else {
+        Vec::new()
     };
     if let Err(error) = dirs.prune_runs().await {
         tracing::debug!("could not prune old run directories: {error:#}");

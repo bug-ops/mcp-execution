@@ -160,6 +160,29 @@ impl std::fmt::Display for NodeVersion {
 /// # }
 /// ```
 pub async fn check_node_version() -> Result<String> {
+    Ok(check_node().await?.to_string())
+}
+
+/// Same check as [`check_node_version`], returning the typed version.
+///
+/// Exists for callers whose behaviour depends on the Node.js release, such as `--restrict`.
+///
+/// # Errors
+///
+/// Same as [`check_node_version`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use mcp_execution_cli::runtime::node::check_node;
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let major = check_node().await?.major();
+/// println!("Node.js {major}");
+/// # Ok(())
+/// # }
+/// ```
+pub async fn check_node() -> Result<NodeVersion> {
     let mut command = Command::new("node");
     command.arg("--version");
     let output = tokio::time::timeout(PROBE_TIMEOUT, capped_stdout(command))
@@ -190,7 +213,7 @@ pub async fn check_node_version() -> Result<String> {
         );
     }
 
-    Ok(version.to_string())
+    Ok(version)
 }
 
 fn node_failure(failure: CaptureError) -> anyhow::Error {

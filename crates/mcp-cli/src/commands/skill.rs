@@ -13,8 +13,8 @@ use mcp_execution_core::Error as CoreError;
 use mcp_execution_core::ServerSlug;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_skill::{
-    GenerateSkillResult, ParsedToolFile, ScanResult, SkillName, build_skill_context,
-    render_skill_md, scan_tools_directory, skill_directory_name,
+    CatalogInsertion, GenerateSkillResult, ParsedToolFile, ScanResult, SkillName,
+    build_skill_context, render_skill_md, scan_tools_directory, skill_directory_name,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -147,7 +147,8 @@ pub async fn run(
     }
 
     // Step 7: Render SKILL.md and write atomically.
-    let rendered = render_skill_md(&context).context("failed to render SKILL.md template")?;
+    let rendered = render_skill_md(&context, CatalogInsertion::Static)
+        .context("failed to render SKILL.md template")?;
 
     // A custom `--output` path's parent directory is created only now, after the `--overwrite`
     // gate and rendering above - matching this branch's pre-#501 behavior, where directory

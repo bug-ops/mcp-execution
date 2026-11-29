@@ -288,7 +288,7 @@ async fn check_reports_missing_tools_and_invalid_scripts_and_modifies_nothing() 
     assert_eq!(report.missing_tools[0].script.as_str(), "stale");
     assert_eq!(report.missing_tools[0].tool.tool.as_str(), "removed_tool");
     assert_eq!(report.invalid_scripts.len(), 1, "{report:?}");
-    assert!(report.invalid_scripts[0].contains("headerless"));
+    assert!(report.invalid_scripts[0].file_name.contains("headerless"));
     let mut after = files_in(&scripts_dir(skill.path()));
     after.sort();
     let after: Vec<_> = after
@@ -421,5 +421,8 @@ async fn an_existing_device_name_script_is_not_listed_and_is_reported_by_check()
 
     assert!(listings.is_empty(), "{listings:?}");
     assert_eq!(report.invalid_scripts.len(), 1, "{report:?}");
-    assert!(report.invalid_scripts[0].contains("nul"), "{report:?}");
+    assert!(
+        report.invalid_scripts[0].file_name.contains("nul"),
+        "{report:?}"
+    );
 }
