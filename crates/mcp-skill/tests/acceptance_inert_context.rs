@@ -79,7 +79,10 @@ fn server_description_is_built_from_flattened_categories() {
     let result = build_skill_context(&ServerSlug::new("acme").unwrap(), &[tool], None, None, None);
 
     let description = result.server_description.unwrap();
-    assert!(!description.contains(['\n', '\r']), "{description:?}");
+    assert!(
+        !description.as_str().contains(['\n', '\r']),
+        "{description:?}"
+    );
 }
 
 #[test]
@@ -93,7 +96,9 @@ fn server_description_lists_categories_in_a_stable_sorted_order() {
 
     let description = result.server_description.unwrap();
     assert!(
-        description.contains("alpha, bravo, charlie, delta, echo, foxtrot, golf, hotel"),
-        "{description}"
+        description
+            .as_str()
+            .contains("alpha, bravo, charlie, delta, echo, foxtrot, golf, hotel"),
+        "{description:?}"
     );
 }

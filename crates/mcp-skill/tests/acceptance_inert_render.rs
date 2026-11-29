@@ -12,7 +12,7 @@ use inert_oracle::{
 };
 use mcp_execution_core::ServerSlug;
 use mcp_execution_skill::{
-    CatalogInsertion, GenerateSkillResult, TemplateError, build_skill_context,
+    CatalogInsertion, GenerateSkillResult, SkillDescription, TemplateError, build_skill_context,
     extract_skill_metadata, render_skill_md, to_inert_skill_text,
 };
 use serde_json::Value;
@@ -214,7 +214,7 @@ fn at_load_output_is_not_valid_save_content() {
 fn frontmatter_description_stays_on_one_line_at_the_length_limit() {
     let mut context = context(&[plain_tool("getThing", "issues")]);
     let description = "word ".repeat(205)[..1024].trim_end().to_string();
-    context.server_description = Some(description.clone());
+    context.server_description = Some(SkillDescription::new(&description).unwrap());
 
     let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 

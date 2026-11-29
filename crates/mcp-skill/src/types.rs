@@ -232,7 +232,7 @@ pub struct GenerateSkillResult {
     pub skill_name: String,
 
     /// Server description (inferred from tools).
-    pub server_description: Option<String>,
+    pub server_description: Option<SkillDescription>,
 
     /// Tools grouped by category.
     pub categories: Vec<SkillCategory>,
@@ -676,6 +676,99 @@ impl SkillName {
 impl std::fmt::Display for SkillName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Why a text is not a [`SkillDescription`].
+///
+/// Carries no text, so a hostile description is never echoed back.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::{SkillDescription, SkillDescriptionError};
+///
+/// assert_eq!(SkillDescription::new(" "), Err(SkillDescriptionError::Empty));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum SkillDescriptionError {
+    /// The text was empty, or contained only whitespace.
+    #[error("skill description must not be empty")]
+    Empty,
+
+    /// The text exceeded [`MAX_SKILL_DESCRIPTION_LENGTH`].
+    #[error("skill description too long: {len} chars exceeds {limit} limit")]
+    TooLong {
+        /// Length of the rejected text, in `char`s.
+        len: usize,
+        /// Maximum allowed length ([`MAX_SKILL_DESCRIPTION_LENGTH`]).
+        limit: usize,
+    },
+}
+
+/// A validated skill description: not blank and at most [`MAX_SKILL_DESCRIPTION_LENGTH`] `char`s.
+///
+/// Holding one proves the frontmatter bound was checked, so a render never has to check it again.
+/// Serializes as a string; deserializing an invalid string fails.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::SkillDescription;
+///
+/// let description = SkillDescription::new("Acme tools").unwrap();
+/// assert_eq!(description.as_str(), "Acme tools");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct SkillDescription(String);
+
+impl SkillDescription {
+    /// Validates `text` and keeps it unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SkillDescriptionError::Empty`] if `text` is empty or all whitespace, and
+    /// [`SkillDescriptionError::TooLong`] if it exceeds [`MAX_SKILL_DESCRIPTION_LENGTH`] `char`s.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::SkillDescription;
+    ///
+    /// assert!(SkillDescription::new(&"a".repeat(1025)).is_err());
+    /// ```
+    pub fn new(text: &str) -> Result<Self, SkillDescriptionError> {
+        todo!("validate a description of {} bytes", text.len())
+    }
+
+    /// The description, exactly as given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::SkillDescription;
+    ///
+    /// assert_eq!(SkillDescription::new("d").unwrap().as_str(), "d");
+    /// ```
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SkillDescription {
+    type Error = SkillDescriptionError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::new(&text)
+    }
+}
+
+impl From<SkillDescription> for String {
+    fn from(description: SkillDescription) -> Self {
+        description.0
     }
 }
 

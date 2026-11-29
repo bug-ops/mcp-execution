@@ -8,7 +8,7 @@ use crate::parser::ParsedToolFile;
 use crate::template::WorkflowPaths;
 use crate::types::{
     GenerateSkillResult, MAX_SKILL_DESCRIPTION_LENGTH, MAX_USE_CASE_HINTS, ServersDirText,
-    SkillCategory, SkillName, SkillTool, ToolExample,
+    SkillCategory, SkillDescription, SkillName, SkillTool, ToolExample,
 };
 use mcp_execution_core::ServerSlug;
 use mcp_execution_core::untrusted::{
@@ -110,7 +110,8 @@ pub fn build_skill_context(
     GenerateSkillResult {
         server_id: server_id.clone(),
         skill_name,
-        server_description: infer_server_description(tools),
+        server_description: infer_server_description(tools)
+            .and_then(|text| SkillDescription::new(&text).ok()),
         categories,
         tool_count,
         example_tools,

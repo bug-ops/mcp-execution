@@ -45,6 +45,7 @@ pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_
 pub use types::{
     GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH, MAX_SKILL_DESCRIPTION_LENGTH,
     MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH, MAX_USE_CASE_HINTS, SaveSkillParams,
-    SaveSkillResult, ServersDirText, ServersDirTextError, SkillCategory, SkillDirectoryMismatch,
-    SkillMetadata, SkillName, SkillNameError, SkillTool, ToolExample,
+    SaveSkillResult, ServersDirText, ServersDirTextError, SkillCategory, SkillDescription,
+    SkillDescriptionError, SkillDirectoryMismatch, SkillMetadata, SkillName, SkillNameError,
+    SkillTool, ToolExample,
 };
