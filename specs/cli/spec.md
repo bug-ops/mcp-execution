@@ -1153,14 +1153,19 @@ it.
 ### `--restrict` (#576, `runtime/restrict.rs`)
 
 - `permission_args` (final, architect ruling): `--permission` plus exactly one `--allow-fs-read=<path>` per path
-  (script, servers dir, run dir). Windows is refused with exit 2 before node starts (support stays open, #616); a path containing a comma is also
+  (script, servers dir, run dir). Windows is accepted on Node.js below 25 (#616): `\\?\` drive and UNC prefixes are
+  removed from the granted paths (other verbatim forms are passed unchanged). On Windows with Node.js 25 or later the
+  flag is refused (exit 2) before the script starts, since connecting to the helper's named pipe is expected to need
+  `--allow-net` there, which would undo the network narrowing. A path containing a comma is also
   refused (exit 2), kept as a precaution for older Node lines that split on commas. Node 26 does not split a comma
   list, which is why one flag per path is used. `--preserve-symlinks` was tried in wave 2 and rejected: it is not needed
   once the per-path flags are used (`restrict_still_lets_the_script_call_tools_through_the_helper` passes without it
   under the canonical `/private/var` sandbox), and no path canonicalisation was added. The comma-joined argument and
   its `TODO(review)` are gone.
-- The fd-0 channel needs no `--allow-net`. Node 25+ narrows network through the permission model; Node 22 to 24 narrow
-  files and processes only.
+- The Unix fd-0 channel needs no `--allow-net`. Node 25+ narrows network through the permission model; Node 22 to 24
+  narrow files and processes only. Windows therefore never narrows the network.
+- Verification: `tests/acceptance_restrict.rs` (denied writes, foreign reads and child processes; tool calls through the
+  helper) also runs on the Windows CI leg with Node.js 22.18.
 
 ### `--save` (#579, `commands/run.rs`)
 
@@ -1470,7 +1475,7 @@ This component retired the generated bridge's connection code, mirrored validati
 | FR-041.2 | WHEN reduced-privilege execution is not active THE SYSTEM SHALL say so wherever it describes a run, and SHALL NOT describe the runner as sandboxed | must |
 | FR-041.3 | THE SYSTEM SHALL state what the narrowing covers and what it does not | must |
 
-Mechanism: the Node.js permission model through `--restrict` (section 17), Unix only; network is narrowed only on Node 25 and later, files and processes on every accepted line.
+Mechanism: the Node.js permission model through `--restrict` (section 17), on Unix and, below Node.js 25, on Windows (refused there with exit 2 on Node 25 or later); network is narrowed only on Node 25 and later (so never on Windows), files and processes on every accepted line.
 
 ### Pre-run typecheck (#577, FR-042)
 

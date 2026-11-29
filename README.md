@@ -208,7 +208,7 @@ Optional checks and limits:
 | `--typecheck` | Runs `tsc --noEmit` first and exits 2 before node starts on a type error. Skipped with a note, and the script runs, when `tsc` is missing, when Node type definitions are not installed, or when the dependencies of the generated SDK are not installed (run `npm install` in the server directory to enable the check). Real type errors in your script still exit 2. |
 | `--dry-run` | Executes only the tools listed under `reads` in the policy file and skips every other call, rejecting it with `write_skipped`; the report lists the skipped writes and says the result is incomplete. |
 | `--policy FILE` | Policy file for `--dry-run`: JSON `{"reads":["github/list_issues"]}`. Default: `mcp-execution/policy.json` in the per-user config directory. The default policy is empty, so every call counts as a write. |
-| `--restrict` | Unix only. Limits file reads to the script, the servers directory and the run directory, and grants no file writes, child processes or workers. Network access is narrowed only on Node.js 25 and later. Windows refuses the flag with exit 2. |
+| `--restrict` | Limits file reads to the script, the servers directory and the run directory, and grants no file writes, child processes or workers. Network access is narrowed only on Node.js 25 and later. On Windows the flag needs Node.js below 25 (exit 2 otherwise), so network access is not narrowed there. |
 | `--save NAME` | Saves the script as a named recipe after it exits 0 (see below). `--overwrite` replaces an existing recipe. |
 
 > [!WARNING]

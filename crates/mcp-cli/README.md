@@ -170,7 +170,7 @@ The script imports `mcp:<server-id>` (a server's tools) and `mcp:helpers` (`pagi
 - `--typecheck`: Run `tsc --noEmit` first; a type error exits 2 before node starts. Skipped with a note, and the script runs, when `tsc` is missing or when Node type definitions or the generated SDK's dependencies are not installed (run `npm install` in the server directory to enable the check); real type errors in the script still exit 2
 - `--dry-run`: Execute only the tools listed under `reads` in the policy file; skip and report every other call
 - `--policy <FILE>`: Policy for `--dry-run`, JSON `{"reads":["github/list_issues"]}` (default: `mcp-execution/policy.json` in the per-user config directory)
-- `--restrict`: Unix only. Narrow file reads to the script, the servers directory and the run directory; no file writes, child processes or workers. Network is narrowed on Node.js 25 and later only; Windows refuses the flag (exit 2)
+- `--restrict`: Narrow file reads to the script, the servers directory and the run directory; no file writes, child processes or workers. Network is narrowed on Node.js 25 and later only. On Windows the flag needs Node.js below 25 (exit 2 otherwise), so network is not narrowed there
 - `--save <NAME>`: Save the script as a recipe in `~/.claude/skills/<server>/scripts/` after it exits 0; `--overwrite` replaces an existing one
 
 **Output**: the first stdout line is `[mcp-execution <token>] run started`, every runner line carries the same token, and the last is `[mcp-execution <token>] script_status exit 0` (`exit N`, `signal N`, `timed out`). A cut stream is saved to a file and a notice names it. After a failed run a call summary lists the calls made and their state, never values. `--format json` prints one envelope.

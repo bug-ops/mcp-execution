@@ -586,7 +586,7 @@ pub enum Commands {
     ///
     /// Security: the script runs with your full privileges and without a sandbox. The journal
     /// and `--dry-run` are diagnostics, not a boundary. `--restrict` is an opt-in that narrows
-    /// file and process access (Unix only; network on Node 25+ only).
+    /// file and process access (on Windows it needs Node.js below 25; network on Node 25+ only).
     ///
     /// Stdin: under `run` the script cannot read stdin; it is reserved for the helper channel
     /// and `process.stdin` reads end-of-file immediately.
