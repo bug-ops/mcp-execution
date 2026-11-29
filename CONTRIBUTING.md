@@ -322,7 +322,45 @@ CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise 
 
 The override also lifts the age check for any other dependency that command has to resolve, so review the `Cargo.lock` diff. Until the fix is 7 days old, a plain `cargo update` downgrades it again; update other crates by name (`cargo update -p <other>`).
 
-Once Dependabot runs cargo 1.100 or later, the key may delay its security updates too. A delayed update opens no pull request; the `cargo deny` advisories check in CI (on pushes and weekly) is the backstop, so apply the override by hand.
+A version taken this way also needs an exemption for the [lockfile age check](#lockfile-age-check) in CI.
+
+Once Dependabot runs cargo 1.100 or later, the key may delay its security updates too. A delayed update opens no pull request. Two signals show it: the open Dependabot alert, with the error Dependabot records on it, and the `cargo deny` advisories check in CI (on pushes and weekly). Apply the override by hand.
+
+#### Lockfile Age Check
+
+Cargo applies the cooldown only while it resolves, so the "Lockfile Publish Age" CI job (`lockfile-age`) checks what is already written to `Cargo.lock`. It runs on pull requests and pushes, not on the weekly schedule. It fails if the registry index shows that a crates.io version absent from the baseline was published more recently than the cooldown. Path, git and other-registry dependencies are skipped; a version without a publish time only raises a warning.
+
+In CI, pull requests and pushes run the same mode, `--since-release`: the baseline is the nearest release tag (`v[0-9]*.[0-9]*.[0-9]*`) before `HEAD` (a tag on `HEAD` itself does not count). Without such a tag, every crates.io entry is checked. A pull request is checked on its merge commit, so the result predicts that of the push after merging; removing an exemption too early, or raising the cooldown over a version added since the release, fails in the pull request itself.
+
+A young version without an exemption, added since the last release, therefore keeps pushes red, which blocks the next release. While `master` is red for this reason, every pull request is red too, until the version is old enough or `master` gets an exemption.
+
+The cooldown is the stricter of the values in `.cargo/config.toml` at the baseline and in your working tree. A change that lowers or removes it is still checked under the old value (a notice says so); the new value applies once the baseline contains it.
+
+To run the check locally, pick exactly one mode (`--base` is for local use only) and run it from the repository root (Python 3.11+, network access, tags fetched):
+
+```bash
+# Only the versions your branch adds over master
+python3 .github/scripts/check-lock-publish-age.py --base origin/master
+
+# As in CI
+python3 .github/scripts/check-lock-publish-age.py --since-release
+```
+
+Its tests are in `.github/scripts/check-lock-publish-age.test.sh`. The exit status tells you what went wrong:
+
+- `1`, policy failure: a young version without an exemption, a malformed exemption line, or an invalid cooldown or TOML in your `.cargo/config.toml`.
+- `2`, the check could not run: wrong usage or an absolute `PUBLISH_AGE_CONFIG`, Python older than 3.11, an unreadable or all-zero `--base`, an invalid config at the baseline, a git or network error, or a version missing from the index.
+
+To accept a young version on purpose, add one line per version to `.github/publish-age-exemptions.txt`, including companion crates that arrive with it:
+
+```text
+# <crate> <version> <reason>
+rmcp-macros 3.12.0 released together with rmcp 3.12.0 (#734)
+```
+
+The version is exact (`MAJOR.MINOR.PATCH`, optionally with `-pre` or `+build`): ranges and wildcards are rejected. Blank lines and `#` comments are allowed. The check reads exemptions from your working tree. Keep an entry until its version is older than the cooldown, even after the pull request merges: CI re-checks everything since the last release, so removing it earlier fails the check. Remove it afterwards; a leftover entry only raises a warning.
+
+A Dependabot security pull request can bring in a young version and fail this check. Commit the exemption on that branch; Dependabot then stops rebasing the pull request.
 
 ---
 

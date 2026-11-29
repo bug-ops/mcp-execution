@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use mcp_execution_core::ServerId;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_core::metadata::{CATALOG_FILE_NAME, MAX_TOOL_COUNT, ResultTypeOrigin};
+use mcp_execution_core::{ServerId, counted};
 
 use super::common::{ServersDir, read_generated_metadata};
 use crate::cli::parse_server_id;
@@ -100,11 +100,12 @@ impl StatsReport {
     /// Renders the report as fixed-width text: the same input gives the same bytes.
     fn render(&self) -> String {
         let mut out = format!(
-            "Context cost of '{}' ({} tools)\n\
+            "Context cost of '{}' ({})\n\
              Tokens are an estimate (bytes/4); bytes are exact. Each figure is the size of the \
              text a model reads if it reads that level in full; it does not show that a model \
              does, nor a real token count.\n\n",
-            self.server, self.tool_count
+            self.server,
+            counted(self.tool_count, "tool", "tools")
         );
         let _ = writeln!(
             out,

@@ -1,12 +1,12 @@
 //! Injectable clock abstraction for session expiry.
 //!
 //! Production code uses [`SystemClock`], a zero-cost wrapper around
-//! [`Utc::now`](chrono::Utc::now). Tests can inject a fake clock to
+//! [`Timestamp::now`](jiff::Timestamp::now). Tests can inject a fake clock to
 //! deterministically exercise expiry boundaries instead of rewinding
 //! [`PendingGeneration::expires_at`](crate::types::PendingGeneration::expires_at)
 //! after construction.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::fmt::Debug;
 
 /// Provides the current time for session expiry calculations.
@@ -20,17 +20,16 @@ use std::fmt::Debug;
 /// use mcp_execution_server::clock::{Clock, SystemClock};
 ///
 /// let clock = SystemClock;
-/// assert!(clock.now().timestamp() > 0);
+/// assert!(clock.now().as_second() > 0);
 /// ```
 pub trait Clock: Send + Sync + Debug {
     /// Returns the current time.
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
 }
 
-/// Real-time [`Clock`] backed by [`Utc::now`].
+/// Real-time [`Clock`] backed by [`Timestamp::now`].
 ///
-/// This is the default clock used in production; it matches the previous
-/// unconditional `Utc::now()` calls exactly.
+/// This is the default clock used in production.
 ///
 /// # Examples
 ///
@@ -38,14 +37,14 @@ pub trait Clock: Send + Sync + Debug {
 /// use mcp_execution_server::clock::{Clock, SystemClock};
 ///
 /// let clock = SystemClock;
-/// assert!(clock.now().timestamp() > 0);
+/// assert!(clock.now().as_second() > 0);
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
     }
 }
 
@@ -55,7 +54,7 @@ pub use test_support::TestClock;
 #[cfg(test)]
 mod test_support {
     use super::Clock;
-    use chrono::{DateTime, Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::sync::{Arc, Mutex};
 
     /// Fake clock for tests: holds a mutable timestamp that can be advanced
@@ -66,12 +65,12 @@ mod test_support {
     /// handed to a `StateManager` or `PendingGeneration` observes the same
     /// advances as the original.
     #[derive(Debug, Clone)]
-    pub struct TestClock(Arc<Mutex<DateTime<Utc>>>);
+    pub struct TestClock(Arc<Mutex<Timestamp>>);
 
     impl TestClock {
         /// Creates a fake clock fixed at `now`.
         #[must_use]
-        pub fn new(now: DateTime<Utc>) -> Self {
+        pub fn new(now: Timestamp) -> Self {
             Self(Arc::new(Mutex::new(now)))
         }
 
@@ -80,7 +79,7 @@ mod test_support {
         /// # Panics
         ///
         /// Panics if the internal mutex is poisoned.
-        pub fn set(&self, now: DateTime<Utc>) {
+        pub fn set(&self, now: Timestamp) {
             *self.0.lock().unwrap() = now;
         }
 
@@ -89,14 +88,14 @@ mod test_support {
         /// # Panics
         ///
         /// Panics if the internal mutex is poisoned.
-        pub fn advance(&self, duration: Duration) {
+        pub fn advance(&self, duration: SignedDuration) {
             let mut guard = self.0.lock().unwrap();
             *guard += duration;
         }
     }
 
     impl Clock for TestClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             *self.0.lock().unwrap()
         }
     }

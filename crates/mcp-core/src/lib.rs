@@ -30,6 +30,7 @@
 
 #![warn(missing_docs, missing_debug_implementations)]
 
+mod bounded_read;
 mod command;
 mod confinement;
 mod error;
@@ -38,6 +39,7 @@ mod path;
 mod redact;
 mod server_config;
 mod types;
+mod wording;
 
 pub mod annotations;
 pub mod cli;
@@ -45,6 +47,12 @@ pub mod helper_protocol;
 pub mod metadata;
 pub mod provenance;
 pub mod untrusted;
+
+#[doc(hidden)]
+pub use bounded_read::{BoundedBytes, read_bounded};
+
+#[doc(hidden)]
+pub use wording::counted;
 
 // Re-export error types
 pub use error::{Error, ResourceKind, Result};

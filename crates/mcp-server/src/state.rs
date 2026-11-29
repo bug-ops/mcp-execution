@@ -573,6 +573,7 @@ mod tests {
     use super::*;
     use crate::clock::{SystemClock, TestClock};
     use crate::types::PendingGeneration;
+    use jiff::{SignedDuration, Timestamp};
     use mcp_execution_core::{ServerConfig, ServerId, ToolName};
     use mcp_execution_introspector::ServerInfo;
     use std::assert_matches;
@@ -612,7 +613,7 @@ mod tests {
     /// clock fixed an hour in the past, instead of rewinding `expires_at`
     /// after construction.
     fn create_expired_pending() -> PendingGeneration {
-        let past_clock = TestClock::new(chrono::Utc::now() - chrono::Duration::hours(1));
+        let past_clock = TestClock::new(Timestamp::now() - SignedDuration::from_hours(1));
         create_test_pending_with_clock(&past_clock)
     }
 
@@ -714,7 +715,7 @@ mod tests {
     /// `self.clock`.
     #[tokio::test]
     async fn test_shared_clock_drives_expiry() {
-        let start = chrono::Utc::now();
+        let start = Timestamp::now();
         let clock = Arc::new(TestClock::new(start));
         let state = StateManager::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
 
@@ -728,13 +729,13 @@ mod tests {
         // Jump the shared clock straight past the 30-minute boundary.
         clock.set(
             start
-                + chrono::Duration::minutes(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
-                + chrono::Duration::seconds(1),
+                + SignedDuration::from_mins(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
+                + SignedDuration::from_secs(1),
         );
 
         assert!(
             state.get(session_id).await.is_none(),
-            "expiry should track the injected clock, not Utc::now()"
+            "expiry should track the injected clock, not Timestamp::now()"
         );
         assert_eq!(state.pending_count().await, 0);
         assert_eq!(state.cleanup_expired().await, 1);
@@ -1047,7 +1048,7 @@ mod tests {
     /// immediately treated as expired by both `get` and `take_if` instead of being resurrected.
     #[tokio::test]
     async fn test_restore_does_not_extend_ttl_past_original_expiry() {
-        let start = chrono::Utc::now();
+        let start = Timestamp::now();
         let clock = Arc::new(TestClock::new(start));
         let state = StateManager::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
 
@@ -1063,8 +1064,8 @@ mod tests {
         // Advance the clock past the session's original expiry before restoring it.
         clock.set(
             start
-                + chrono::Duration::minutes(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
-                + chrono::Duration::seconds(1),
+                + SignedDuration::from_mins(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
+                + SignedDuration::from_secs(1),
         );
 
         state

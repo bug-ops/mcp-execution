@@ -34,9 +34,7 @@ yanked = "deny"
 # Ignore specific advisories if needed (add RUSTSEC IDs here). A yanked
 # version can be allowed temporarily via "a-crate@x.y.z" or
 # { crate = "a-crate@x.y.z", reason = "..." }.
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "accepted risk (#549): chrono has no safe upgrade and rmcp and schemars depend on it, so migrating the direct uses cannot remove it from the tree; revisit when rmcp drops chrono" },
-]
+ignore = []
 
 [licenses]
 version = 2

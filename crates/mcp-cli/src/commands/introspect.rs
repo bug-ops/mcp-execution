@@ -5,6 +5,7 @@
 use super::common::{ServerSource, resolve_server_config};
 use anyhow::{Context, Result};
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
+use mcp_execution_core::counted;
 use mcp_execution_introspector::{Introspector, ServerInfo, ToolInfo};
 use serde::Serialize;
 use tracing::info;
@@ -116,8 +117,8 @@ pub async fn run(
         })?;
 
     info!(
-        "Successfully discovered {} tools from server",
-        server_info.tools.len()
+        "Successfully discovered {} from server",
+        counted(server_info.tools.len(), "tool", "tools")
     );
 
     // Build result

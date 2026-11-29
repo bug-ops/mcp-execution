@@ -13,15 +13,14 @@
 //! `generate`/`skill` never touch the `scripts/` directory.
 
 use std::ffi::OsStr;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mcp_execution_core::metadata::ServerMetadata;
 use mcp_execution_core::{
-    ConfinementError, ConfinementTarget, ServerId, ToolName, is_reserved_device_name,
-    open_regular_file, resolve_confined_path,
+    BoundedBytes, ConfinementError, ConfinementTarget, ServerId, ToolName, is_reserved_device_name,
+    open_regular_file, read_bounded, resolve_confined_path,
 };
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt as _;
@@ -704,14 +703,10 @@ async fn script_entries(dir: &Path, limit: usize) -> Result<ScriptEntries, Scrip
 /// handle, so an entry swapped after listing cannot redirect, block or grow the read.
 fn read_script_bytes(path: &Path) -> Result<Vec<u8>, InvalidScriptReason> {
     let file = open_regular_file(path).map_err(|_| InvalidScriptReason::Unreadable)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SCRIPT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| InvalidScriptReason::Unreadable)?;
-    if bytes.len() > MAX_SCRIPT_BYTES {
-        return Err(InvalidScriptReason::Unreadable);
+    match read_bounded(file, MAX_SCRIPT_BYTES as u64) {
+        Ok(BoundedBytes::Complete(bytes)) => Ok(bytes),
+        Ok(BoundedBytes::Truncated(_)) | Err(_) => Err(InvalidScriptReason::Unreadable),
     }
-    Ok(bytes)
 }
 
 /// Reads the header of the script file `file_name` in `dir`. The file stem is validated before

@@ -7,12 +7,12 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use handlebars::Handlebars;
-use mcp_execution_core::ServerSlug;
 use mcp_execution_core::metadata::CATALOG_FILE_NAME;
+use mcp_execution_core::{ServerSlug, counted};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::context::{counted, skill_field};
+use crate::context::skill_field;
 use crate::inert::{first_command_form, first_mention_form, first_placeholder};
 use crate::parser::frontmatter_block;
 use crate::types::{GenerateSkillResult, ServersDirText, SkillDescription};
@@ -445,9 +445,7 @@ fn check_inert(
     frontmatter_yaml: &str,
     load: Option<&LoadTimeCatalog>,
 ) -> Result<(), TemplateError> {
-    let emitted = frontmatter_yaml
-        .strip_suffix('\n')
-        .unwrap_or(frontmatter_yaml);
+    let emitted = frontmatter_yaml.trim_suffix('\n');
     if frontmatter_block(rendered).ok() != Some(emitted) {
         return Err(TemplateError::NotInert { line: 1 });
     }

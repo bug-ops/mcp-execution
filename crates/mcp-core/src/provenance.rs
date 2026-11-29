@@ -35,7 +35,7 @@ use crate::annotations::{Hint, ToolAnnotations};
 use crate::redact::{UrlTailKind, split_url};
 use crate::server_config::{ServerConfig, Transport};
 use crate::untrusted::sanitize_untrusted_inline;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -769,7 +769,7 @@ fn hash_value_into(pre: &mut Preimage, value: &serde_json::Value) {
 #[non_exhaustive]
 pub struct GenerationProvenance {
     /// Wall-clock time generation completed, from the `generate` command's own clock.
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     /// Fingerprint of the [`ServerConfig`] used to connect to and introspect the server.
     pub config_fingerprint: ConfigFingerprint,
     /// Digest of the discovered tool list at generation time.
@@ -783,21 +783,21 @@ impl GenerationProvenance {
     /// # Examples
     ///
     /// ```
-    /// use chrono::Utc;
+    /// use jiff::Timestamp;
     /// use mcp_execution_core::ServerConfig;
     /// use mcp_execution_core::provenance::{ConfigFingerprint, GenerationProvenance, ToolDigest};
     ///
     /// let config = ServerConfig::builder().command("docker".to_string()).build().unwrap();
     /// let provenance = GenerationProvenance::new(
-    ///     Utc::now(),
+    ///     Timestamp::now(),
     ///     ConfigFingerprint::compute(&config),
     ///     ToolDigest::compute(&[]),
     /// );
-    /// assert!(provenance.generated_at <= Utc::now());
+    /// assert!(provenance.generated_at <= Timestamp::now());
     /// ```
     #[must_use]
     pub const fn new(
-        generated_at: DateTime<Utc>,
+        generated_at: Timestamp,
         config_fingerprint: ConfigFingerprint,
         tool_digest: ToolDigest,
     ) -> Self {
@@ -820,12 +820,12 @@ impl GenerationProvenance {
     ///
     /// let config = ServerConfig::builder().command("docker".to_string()).build().unwrap();
     /// let provenance = GenerationProvenance::capture(&config, &[]);
-    /// assert!(provenance.generated_at <= chrono::Utc::now());
+    /// assert!(provenance.generated_at <= jiff::Timestamp::now());
     /// ```
     #[must_use]
     pub fn capture(config: &ServerConfig, tools: &[ToolDigestEntry<'_>]) -> Self {
         Self {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             config_fingerprint: ConfigFingerprint::compute(config),
             tool_digest: ToolDigest::compute(tools),
         }
@@ -1391,9 +1391,9 @@ mod tests {
     #[test]
     fn generation_provenance_capture_stamps_current_time() {
         let config = stdio_config("docker");
-        let before = Utc::now();
+        let before = Timestamp::now();
         let provenance = GenerationProvenance::capture(&config, &[]);
-        let after = Utc::now();
+        let after = Timestamp::now();
         assert!(provenance.generated_at >= before && provenance.generated_at <= after);
     }
 

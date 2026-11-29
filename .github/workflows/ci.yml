@@ -144,6 +144,31 @@ jobs:
           arguments: --all-features
           command-arguments: advisories licenses bans sources
 
+  # Cargo applies the publish-age cooldown only while resolving, so this checks the versions
+  # added to Cargo.lock since the last release. On a pull request it checks the merge commit, so
+  # it predicts the result of the merge push. Scheduled runs are skipped.
+  lockfile-age:
+    name: Lockfile Publish Age
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    if: always() && needs.changes.outputs.run-checks == 'true' && github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No `ref:`, so a pull request checks its merge commit, not a head lacking master.
+          # The baseline's files and the release tags are read from history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test the checker
+        run: .github/scripts/check-lock-publish-age.test.sh
+
+      - name: Check the publish age of added versions
+        run: python3 .github/scripts/check-lock-publish-age.py --since-release
+
   # Cross-platform build matrix, run in parallel with `test` (not sequentially
   # before it): nextest builds whatever it needs on its own, so this job only
   # verifies that all targets/features compile across the full OS/toolchain
@@ -238,8 +263,17 @@ jobs:
         with:
           node-version: "22.18.0"
 
+      # `tsc` comes from the committed lockfile in .github/tools. The PATH entry is absolute
+      # because the CLI drops relative ones when it looks for `tsc`.
       - name: Install TypeScript
-        run: npm install -g typescript
+        shell: bash
+        run: |
+          npm ci --prefix .github/tools --ignore-scripts
+          echo "$GITHUB_WORKSPACE/.github/tools/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Check TypeScript
+        run: tsc --version
+        working-directory: crates/mcp-cli
 
       # Linux is linted by the `check` job; the other platforms compile cfg-gated code
       # that clippy there never sees.
@@ -290,7 +324,14 @@ jobs:
           node-version: "22.18.0"
 
       - name: Install TypeScript
-        run: npm install -g typescript
+        shell: bash
+        run: |
+          npm ci --prefix .github/tools --ignore-scripts
+          echo "$GITHUB_WORKSPACE/.github/tools/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Check TypeScript
+        run: tsc --version
+        working-directory: crates/mcp-cli
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -512,9 +553,17 @@ jobs:
         with:
           node-version: "26"
 
-      # The codegen and CLI tests hard-fail under CI when `tsc` is missing.
+      # The codegen and CLI tests hard-fail under CI when `tsc` is missing. TypeScript stays
+      # pinned here: this job tracks the newest runtimes, not the newest compiler.
       - name: Install TypeScript
-        run: npm install -g typescript
+        shell: bash
+        run: |
+          npm ci --prefix .github/tools --ignore-scripts
+          echo "$GITHUB_WORKSPACE/.github/tools/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Check TypeScript
+        run: tsc --version
+        working-directory: crates/mcp-cli
 
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -575,7 +624,7 @@ jobs:
   # All checks passed
   ci-success:
     name: CI Success
-    needs: [changes, check, security, build, test, coverage, msrv, benchmark, publish-dry-run, semver, node-latest]
+    needs: [changes, check, security, lockfile-age, build, test, coverage, msrv, benchmark, publish-dry-run, semver, node-latest]
     runs-on: ubuntu-latest
     if: always()
     permissions:

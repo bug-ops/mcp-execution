@@ -14,7 +14,6 @@ repository = "https://github.com/bug-ops/mcp-execution"
 [workspace.dependencies]
 anyhow = "1.0"
 axum = "0.8"
-chrono = "0.4"
 clap = "4.6"
 clap_complete = "4.6"
 colored = "3.1"
@@ -24,6 +23,7 @@ dirs = "7.0"
 futures-util = "0.3"
 handlebars = "6.4"
 http = "1"
+jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }
 libc = "0.2"
 mcp-execution-codegen = { path = "crates/mcp-codegen", version = "0.12.0" }
 mcp-execution-core = { path = "crates/mcp-core", version = "0.12.0" }
@@ -33,7 +33,7 @@ mcp-execution-skill = { path = "crates/mcp-skill", version = "0.12.0" }
 nix = { version = "0.32", default-features = false }
 rayon = "1.12"
 regex = "1.13"
-rmcp = "3.1"
+rmcp = { version = "3.12", default-features = false, features = ["base64", "macros"] }
 rustix = "1.1"
 schemars = "1.2"
 serde = "1.0"

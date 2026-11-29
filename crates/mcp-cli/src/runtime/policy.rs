@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::Result;
 use mcp_execution_core::annotations::Hint;
 use mcp_execution_core::metadata::ServerMetadata;
-use mcp_execution_core::{Error as CoreError, ServerId, ToolName};
+use mcp_execution_core::{BoundedBytes, Error as CoreError, ServerId, ToolName, read_bounded};
 use serde::Deserialize;
 
 use super::dirs::RuntimeDirs;
@@ -28,6 +28,40 @@ pub const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024;
 
 /// Most skipped writes listed in the dry-run report before "and N more".
 pub const MAX_REPORTED_WRITES: usize = 50;
+
+/// Why [`read_followed_file`] refused a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowedReadError {
+    Unreadable,
+    NotFile,
+    TooLarge,
+}
+
+/// Reads a file the user named, following links on purpose, to at most `limit` bytes.
+///
+/// Type and size are judged on the opened handle. Opening a FIFO blocks, so callers refuse a
+/// non-file by its path metadata first.
+pub(crate) async fn read_followed_file(
+    path: PathBuf,
+    limit: u64,
+) -> std::result::Result<Vec<u8>, FollowedReadError> {
+    let read = move || {
+        let file = std::fs::File::open(path).map_err(|_| FollowedReadError::Unreadable)?;
+        let meta = file.metadata().map_err(|_| FollowedReadError::Unreadable)?;
+        if !meta.is_file() {
+            return Err(FollowedReadError::NotFile);
+        }
+        match read_bounded(file, limit).map_err(|_| FollowedReadError::Unreadable)? {
+            BoundedBytes::Complete(bytes) => Ok(bytes),
+            BoundedBytes::Truncated(_) => Err(FollowedReadError::TooLarge),
+        }
+    };
+    match tokio::task::spawn_blocking(read).await {
+        Ok(outcome) => outcome,
+        Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+        Err(_) => Err(FollowedReadError::Unreadable),
+    }
+}
 
 /// How the policy classifies a call.
 ///
@@ -114,12 +148,18 @@ impl Policy {
             }
             Err(_) => return Err(invalid("cannot be read")),
         };
+        let refused = "is not a regular file within the size limit";
         if !meta.is_file() || meta.len() > MAX_POLICY_FILE_BYTES {
-            return Err(invalid("is not a regular file within the size limit"));
+            return Err(invalid(refused));
         }
-        let bytes = tokio::fs::read(&path)
+        let bytes = read_followed_file(path.clone(), MAX_POLICY_FILE_BYTES)
             .await
-            .map_err(|_| invalid("cannot be read"))?;
+            .map_err(|error| {
+                invalid(match error {
+                    FollowedReadError::Unreadable => "cannot be read",
+                    FollowedReadError::NotFile | FollowedReadError::TooLarge => refused,
+                })
+            })?;
         Self::parse(&bytes).map_err(invalid)
     }
 
@@ -415,6 +455,55 @@ mod tests {
         )
         .unwrap();
         assert!(Policy::load(Some(&big)).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_reports_a_file_it_cannot_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("locked.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root opens it anyway.
+        if std::fs::File::open(&path).is_ok() {
+            return;
+        }
+
+        let error = Policy::load(Some(&path)).await.unwrap_err();
+
+        assert!(error.to_string().ends_with("cannot be read"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_followed_read_judges_the_opened_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, b"abcd").unwrap();
+
+        assert_eq!(
+            read_followed_file(path.clone(), 4).await,
+            Ok(b"abcd".to_vec())
+        );
+        assert_eq!(
+            read_followed_file(path, 3).await,
+            Err(FollowedReadError::TooLarge)
+        );
+        assert_eq!(
+            read_followed_file(temp.path().join("none"), 4).await,
+            Err(FollowedReadError::Unreadable)
+        );
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(temp.path().join("file"), &link).unwrap();
+            assert_eq!(read_followed_file(link, 4).await, Ok(b"abcd".to_vec()));
+            assert_eq!(
+                read_followed_file(temp.path().to_path_buf(), 4).await,
+                Err(FollowedReadError::NotFile)
+            );
+        }
     }
 
     #[test]

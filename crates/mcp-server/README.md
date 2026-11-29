@@ -14,6 +14,8 @@ MCP server that generates a typed TypeScript SDK from MCP servers, leaning on th
 cargo install mcp-execution-server
 ```
 
+The install uses the `Cargo.lock` shipped with the release, so dependency fixes arrive with a new release.
+
 Or build from the workspace root:
 
 ```bash

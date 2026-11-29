@@ -58,9 +58,9 @@ pub use mcp_execution_skill::{GenerateSkillParams, GenerateSkillResult,
     SaveSkillParams, SaveSkillResult, SkillCategory, SkillDescription, SkillDescriptionError,
     SkillMetadata, SkillTool, ToolExample};
 
-pub trait Clock: Send + Sync + Debug { fn now(&self) -> DateTime<Utc>; }
+pub trait Clock: Send + Sync + Debug { fn now(&self) -> jiff::Timestamp; }
 pub struct SystemClock; // production
-#[cfg(test)] pub struct TestClock; // injectable fake, Arc<Mutex<DateTime<Utc>>>
+#[cfg(test)] pub struct TestClock; // injectable fake, Arc<Mutex<Timestamp>>
 
 pub struct GeneratorService {
     state: Arc<StateManager>,
@@ -93,7 +93,7 @@ pub const MAX_TOTAL_PENDING_BYTES: usize; // = 4 * per-session-estimate (see bel
 
 pub struct PendingGeneration {
     pub server_id: ServerId, pub server_info: ServerInfo, pub config: ServerConfig,
-    pub output_dir_override: Option<PathBuf>, pub created_at: DateTime<Utc>, pub expires_at: DateTime<Utc>,
+    pub output_dir_override: Option<PathBuf>, pub created_at: Timestamp, pub expires_at: Timestamp, // jiff::Timestamp
 }
 impl PendingGeneration {
     pub const DEFAULT_TIMEOUT_MINUTES: i64 = 30;
@@ -137,7 +137,12 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
 ### `introspect_server`
 
 `IntrospectServerParams { server_id, command, args, env, output_dir: Option<PathBuf>, connect_timeout_secs: Option<u64>, discover_timeout_secs: Option<u64> }`
-→ `IntrospectServerResult { server_id, server_name, tools_found, tools: Vec<IntrospectedToolSummary>, session_id: Uuid, expires_at }`.
+→ `IntrospectServerResult { server_id, server_name, tools_found, tools: Vec<IntrospectedToolSummary>, session_id: Uuid, expires_at: jiff::Timestamp }`.
+
+- `expires_at` is required, with schema `{type: string, format: date-time}`, and is serialized as RFC 3339 UTC with
+  `Z`, trailing zeros of the fraction dropped (`.5Z`, not `.500Z`; wire difference of #734). It is exactly
+  `DEFAULT_TIMEOUT_MINUTES` (30) after `created_at`. A `Clock::now()` within 30 minutes of `Timestamp::MAX` is
+  undefined (the addition panics).
 
 - **Always builds a stdio `ServerConfig`** (`build_stdio_server_config`) —
   `IntrospectServerParams` has **no** field capable of selecting HTTP/SSE
@@ -334,6 +339,10 @@ FR-032.10), and the subdirectory's mtime as `generated_at`. `_`-prefixed
 `_` (`_1st_tool.ts`), and the runtime files live under `_runtime/`, a directory,
 so they never reach this filter (issue #598).
 
+`GeneratedServerInfo::generated_at` is `Option<jiff::Timestamp>`, with schema
+`{type: [string, null], format: date-time}`, not required, in the same wire form as `expires_at`. It is `None` when
+the modification time cannot be read or lies outside `Timestamp`'s range (#734).
+
 Only directories whose name passes `ServerSlug::new` are listed (`My_Dir`, `.cache` or a reserved device name are
 skipped silently): generation only creates slug-named directories, and `GeneratedServerInfo::id` is a `ServerSlug`
 (#687). The JSON shape is unchanged.
@@ -458,7 +467,7 @@ required:
   exceeding any bound, rather than silently under-counting).
 
 `StateManager::store`/`take`/`get`/`take_if`/`restore`/`pending_count`/
-`cleanup_expired` all consult the **injected** `Clock`, not `Utc::now()`
+`cleanup_expired` all consult the **injected** `Clock`, not `jiff::Timestamp::now()`
 directly — verified by a dedicated test that jumps a shared `TestClock` far
 past the TTL and asserts every one of those methods observes the same jump.
 
@@ -896,8 +905,9 @@ root re-exports `resolve_output_dir`, `relative_subpath`, `OutputDirError` (modu
 
 ### Foreign types (`NFR-COM-044`)
 
-`impl rmcp::ServerHandler for GeneratorService` (OD-4 (c) accepts it for this crate only); `chrono::DateTime<Utc>`
-in public result types (and in the hidden `Clock` trait); `schemars::JsonSchema` and `serde` implementations on the
+`impl rmcp::ServerHandler for GeneratorService` (OD-4 (c) accepts it for this crate only); `jiff::Timestamp` (`jiff`
+1.x) in public result types and `PendingGeneration` (and in the hidden `Clock` trait), whose schema is declared by
+field attributes since `jiff` implements no `JsonSchema`; `schemars::JsonSchema` and `serde` implementations on the
 parameter and result types.
 
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)

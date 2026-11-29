@@ -521,8 +521,9 @@ policy suggestions) and `mcp-skill`'s scan all call it, so the rules below canno
 - **Open.** The sidecar is opened through `open_regular_file` (#719, [[#`confinement` module (`src/confinement.rs`)]]),
   and its `RegularFileError` maps 1:1 onto `NotFound`, `Link`, `NotRegularFile` and `Unreadable`. A Unix socket in the
   sidecar's place is `NotRegularFile` (before #719 it was `Unreadable`).
-- **Size.** The size is checked from the handle, and the read is bounded by `take(MAX_METADATA_FILE_BYTES + 1)`, so a file
-  that grows after the check still yields `TooLarge`.
+- **Size.** The size is checked from the handle, and the read goes through `read_bounded`
+  ([[#Bounded read and counted nouns (workspace-internal, #730, #731)]]), so a file that grows after the check still
+  yields `TooLarge`, with `size` reported as `MAX_METADATA_FILE_BYTES + 1`.
 - **Order.** Valid JSON is parsed to a `serde_json::Value`, `schema_version` is compared first (`SchemaMismatch`, so an
   older sidecar reports a version error rather than a shape error), and only then is the typed `ServerMetadata`
   deserialized (`Malformed` on failure).
@@ -620,7 +621,7 @@ hints (read-only with destructive) are stored as advertised.
 ### `provenance` module (`src/provenance.rs`)
 
 ```rust
-pub struct GenerationProvenance { generated_at: DateTime<Utc>, config_fingerprint: ConfigFingerprint, tool_digest: ToolDigest }
+pub struct GenerationProvenance { generated_at: jiff::Timestamp, config_fingerprint: ConfigFingerprint, tool_digest: ToolDigest }
 pub struct ConfigFingerprint(String); // 64 lowercase hex chars (SHA-256)
 pub struct ToolDigest(String);        // 64 lowercase hex chars (SHA-256)
 pub struct ToolEntryDigest(String);   // same form, one tool entry; derives Eq + Ord (#688)
@@ -632,6 +633,11 @@ impl ToolDigest { pub fn compute(entries: &[ToolDigestEntry<'_>]) -> Self; }
 impl ToolEntryDigest { pub fn compute(entry: &ToolDigestEntry<'_>) -> Self; pub fn as_str(&self) -> &str; }
 impl TryFrom<String> for ToolEntryDigest; // Error = DigestFormatError
 ```
+
+`generated_at` is serialized as RFC 3339 UTC with `Z`; the fraction drops trailing zeros (`.500Z` is written `.5Z`),
+a wire difference from the `chrono` form (#734). Existing `_meta.json` files keep loading, and any RFC 3339 input is
+accepted. `GenerationProvenance::new` takes the `jiff::Timestamp`. `jiff` also accepts a `[Zone]` suffix and omitted
+seconds, and rejects a five-digit year as a malformed sidecar.
 
 `ToolEntryDigest::compute` is the per-entry hash the aggregate is built from (same domain tag `tool-entry:v2`, so
 aggregate values are unchanged): it changes with the name, description, input or output schema or any hint, and not
@@ -695,7 +701,7 @@ is never hashed**, so a retitle is not drift (the title matters only through the
 existing). The entry domain tag is `mcp-execution:tool-entry:v2` (was `v1`): the preimage changed, so
 every digest recorded before this change differs, which the schema-version bump already makes moot.
 
-`GenerationProvenance::capture(config, tools)` stamps `Utc::now()` and computes both digests
+`GenerationProvenance::capture(config, tools)` stamps `jiff::Timestamp::now()` and computes both digests
 from the same `ServerConfig`/tool list a `generate` call is generating from, so the recorded
 digest can never drift from the emitted files — see [[../codegen/spec]].
 
@@ -1209,6 +1215,25 @@ to it. Each binary parses the result into a `Targets` filter and replaces the `t
 max level hint, and lowers every level of the parsed cap to that hint, so the cap does not raise the combined
 subscriber's max level hint at any base level (#713).
 
+### Bounded read and counted nouns (workspace-internal, #730, #731)
+
+Both helpers are `#[doc(hidden)]` and outside the semver promise; they exist so that crates share one rule.
+
+```rust
+#[must_use] pub enum BoundedBytes { Complete(Vec<u8>), Truncated(Vec<u8>) } // closed set
+pub fn read_bounded<R: std::io::Read>(reader: R, limit: u64) -> std::io::Result<BoundedBytes>;
+pub fn counted(count: usize, singular: &str, plural: &str) -> String;
+```
+
+| Item | Preconditions | Postconditions | Undefined behaviour |
+|---|---|---|---|
+| `read_bounded` | none; it blocks, so async callers use `spawn_blocking` | `Complete(b)` iff the stream holds at most `limit` bytes, `b` being all of it; `Truncated(b)` iff it is longer, `b` being exactly the first `limit` bytes. At most `limit.saturating_add(1)` bytes are read. `Err` only from the reader; `Interrupted` is retried | none |
+| `counted` | none | `"{count} {singular}"` iff `count == 1`, else `"{count} {plural}"` | none |
+
+`read_bounded` bounds the read only; opening the file and judging its type and link status stay with the caller. Its
+users are `read_server_metadata`, the `catalog` load-time excerpt, the `scripts` script read ([[../skill/spec]] §13),
+and the `run --save` script and dry-run policy reads ([[../cli/spec]]).
+
 ### Untrusted-text vectors (#624)
 
 `sanitize_untrusted_text` is pinned to hand-written vectors in `crates/mcp-core/tests/fixtures/untrusted_text_vectors.json`,
@@ -1220,12 +1245,12 @@ a capture of the function. The `untrusted_text` section of `mcp-codegen`'s `shar
 
 | Consumer | What it depends on from `mcp-core` |
 |---|---|
-| `mcp-introspector` | `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
-| `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::ToolDigestEntry` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
+| `mcp-introspector` | `counted` (workspace-internal), `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
+| `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` and `counted` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::ToolDigestEntry` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
 | `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::open_confined_write` directly (issue #504) |
-| `mcp-skill` | `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path}` |
+| `mcp-skill` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path}` |
 | `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LOG_FORMAT_ENV_VAR, RmcpLogCap}`, `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path, write_confined_file}` |
-| `mcp-cli` | `cli::{OutputFormat, ExitCode, LogFormat, LOG_FORMAT_ENV_VAR, RmcpLogCap}`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
+| `mcp-cli` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LOG_FORMAT_ENV_VAR, RmcpLogCap}`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
 
 ## 4. Defense in Depth
 
@@ -1364,8 +1389,8 @@ digest, so it is Ask First and lands only with a schema bump.
 
 ### Workspace-internal (`NFR-COM-032`)
 
-`cli::RmcpLogCap` (with `directive` and `cap_filter_directives`) and `is_reserved_device_name` (both
-`#[doc(hidden)]`), excluded from the semver promise.
+`cli::RmcpLogCap` (with `directive` and `cap_filter_directives`), `is_reserved_device_name`, `read_bounded`,
+`BoundedBytes` and `counted` (all `#[doc(hidden)]`), excluded from the semver promise.
 
 ### Removed before 1.0.0 (#687)
 
@@ -1376,7 +1401,7 @@ primitives, including the write primitives, stay public.
 
 ### Foreign types (`NFR-COM-044`, OD-4 (c))
 
-`chrono::DateTime<Utc>` (`GenerationProvenance::generated_at`), `serde_json::Value` (`ToolDigestEntry`),
+`jiff::Timestamp` (`jiff` 1.x; `GenerationProvenance::generated_at` and `new`), `serde_json::Value` (`ToolDigestEntry`),
 `serde_json::Error` (`MetadataReadError::Malformed`), `schemars::JsonSchema` (implemented by hand for `ServerSlug`;
 `schemars` is a dependency of this crate since #677) and the `serde` implementations. No `tracing-subscriber` type
 or dependency.

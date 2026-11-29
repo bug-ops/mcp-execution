@@ -1039,7 +1039,7 @@ impl FileSystem {
     /// attempt). This is defense-in-depth since `FilePath::new()` also validates.
     pub(crate) fn vfs_to_disk_path(vfs_path: &str, base: &Path) -> Result<PathBuf> {
         // Strip leading '/' from VFS path
-        let relative = vfs_path.strip_prefix('/').unwrap_or(vfs_path);
+        let relative = vfs_path.trim_prefix('/');
 
         // Defense-in-depth: reject path traversal attempts
         // Primary validation is in FilePath::new(), this is a safety net

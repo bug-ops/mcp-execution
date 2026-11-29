@@ -1,0 +1,8 @@
+{
+  "name": "ci-tools",
+  "private": true,
+  "description": "Tools CI installs with npm ci; Dependabot updates the versions.",
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

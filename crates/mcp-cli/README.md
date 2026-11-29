@@ -31,6 +31,8 @@ curl -L https://github.com/bug-ops/mcp-execution/releases/latest/download/mcp-ex
 cargo install mcp-execution-cli
 ```
 
+The install uses the `Cargo.lock` shipped with the release, so dependency fixes arrive with a new release.
+
 ### From source
 
 ```bash

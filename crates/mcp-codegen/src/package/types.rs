@@ -64,8 +64,8 @@ pub struct IndexContext {
     pub server_name: String,
     /// Server version
     pub server_version: String,
-    /// Total number of tools
-    pub tool_count: usize,
+    /// Total number of tools with its noun, e.g. `1 tool`
+    pub tool_count_text: String,
     /// List of tool summaries
     pub tools: Vec<ToolSummary>,
     /// Tools grouped by category (optional, for categorized generation)
@@ -302,13 +302,13 @@ mod tests {
         let context = IndexContext {
             server_name: "GitHub".to_string(),
             server_version: "1.0.0".to_string(),
-            tool_count: 5,
+            tool_count_text: "5 tools".to_string(),
             tools: vec![],
             categories: None,
         };
 
         assert_eq!(context.server_name, "GitHub");
-        assert_eq!(context.tool_count, 5);
+        assert_eq!(context.tool_count_text, "5 tools");
         assert!(context.categories.is_none());
     }
 

@@ -7,7 +7,6 @@
 //! optionally type-checks the script (`--typecheck`), narrows its permissions (`--restrict`)
 //! and saves it as a recipe after a successful run (`--save`).
 
-use std::convert::Infallible;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -43,7 +42,7 @@ use crate::runtime::import_hook::import_argument;
 use crate::runtime::journal::Journal;
 use crate::runtime::node::check_node;
 use crate::runtime::notice::RunToken;
-use crate::runtime::policy::Policy;
+use crate::runtime::policy::{FollowedReadError, Policy, read_followed_file};
 use crate::runtime::restrict::permission_args;
 use crate::runtime::signal::{RunnerSignal, Termination};
 use crate::runtime::spill::Spill;
@@ -78,7 +77,7 @@ pub enum ScriptSource {
 }
 
 impl FromStr for ScriptSource {
-    type Err = Infallible;
+    type Err = !;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         Ok(if raw == "-" {
@@ -325,6 +324,7 @@ async fn prepare_script(
     let prepared = match &args.script {
         ScriptSource::File(path) => {
             let shown = sanitize_path_for_error(path);
+            let too_large = || invalid(format!("script exceeds {MAX_SCRIPT_BYTES} bytes"));
             let meta = tokio::fs::metadata(path)
                 .await
                 .map_err(|_| invalid(format!("cannot read script file {shown}")))?;
@@ -332,18 +332,21 @@ async fn prepare_script(
                 return Err(invalid(format!("{shown} is not a file")));
             }
             if meta.len() > MAX_SCRIPT_BYTES {
-                return Err(invalid(format!("script exceeds {MAX_SCRIPT_BYTES} bytes")));
+                return Err(too_large());
             }
             let absolute = std::path::absolute(path)
                 .map_err(|_| invalid(format!("cannot resolve script path {shown}")))?;
             if args.save.is_some() {
                 // Run exactly the bytes that will be saved, not a second read of the file.
-                let bytes = tokio::fs::read(path)
+                let bytes = read_followed_file(path.clone(), MAX_SCRIPT_BYTES)
                     .await
-                    .map_err(|_| invalid(format!("cannot read script file {shown}")))?;
-                if bytes.len() as u64 > MAX_SCRIPT_BYTES {
-                    return Err(invalid(format!("script exceeds {MAX_SCRIPT_BYTES} bytes")));
-                }
+                    .map_err(|error| match error {
+                        FollowedReadError::Unreadable => {
+                            invalid(format!("cannot read script file {shown}"))
+                        }
+                        FollowedReadError::NotFile => invalid(format!("{shown} is not a file")),
+                        FollowedReadError::TooLarge => too_large(),
+                    })?;
                 let text = script_text(&bytes)?;
                 let snapshot = write_snapshot(&run_dir, &bytes).await?;
                 PreparedScript {
@@ -823,6 +826,72 @@ mod tests {
             stdout: Captured::default(),
             stderr: Captured::default(),
             drain_abandoned: false,
+        }
+    }
+
+    /// Prepares `script` for a run with the extra options `options`.
+    async fn prepare(script: &Path, options: &[&str]) -> Result<PreparedScript> {
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            run: RunArgs,
+        }
+        let command_line = [std::ffi::OsStr::new("run"), script.as_os_str()]
+            .into_iter()
+            .chain(options.iter().map(std::ffi::OsStr::new));
+        let args = <Harness as clap::Parser>::parse_from(command_line).run;
+        prepare_script(&args, &RuntimeDirs::resolve().unwrap(), &RunId::new()).await
+    }
+
+    /// Prepares a script file of `len` bytes for a run without `--save`.
+    async fn prepare_sized(len: u64) -> Result<PreparedScript> {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("script.ts");
+        std::fs::File::create(&script)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        prepare(&script, &[]).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_reports_a_script_it_cannot_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("locked.ts");
+        std::fs::write(&script, b"x").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root opens it anyway.
+        if std::fs::File::open(&script).is_ok() {
+            return;
+        }
+
+        let error = prepare(&script, &["--save", "recipe"]).await.err().unwrap();
+
+        assert!(
+            error.to_string().contains("cannot read script file"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_script_of_exactly_the_size_limit_is_accepted() {
+        let prepared = prepare_sized(MAX_SCRIPT_BYTES).await.unwrap();
+
+        assert!(!prepared.scratch);
+    }
+
+    #[tokio::test]
+    async fn a_larger_script_is_refused_without_save() {
+        for len in [MAX_SCRIPT_BYTES + 1, MAX_SCRIPT_BYTES + 2] {
+            let error = prepare_sized(len).await.err().unwrap();
+
+            assert!(
+                error.to_string().contains("script exceeds 1048576 bytes"),
+                "{len}: {error}"
+            );
         }
     }
 

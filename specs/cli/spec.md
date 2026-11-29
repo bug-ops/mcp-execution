@@ -888,7 +888,11 @@ itself.
   `{items|results, truncated}`. `MCP_EXECUTION_HELPER*` is removed from the child environment. Script stdin is the
   null device in wave 1.
 - Script source: a file runs in place by absolute path; missing, non-file or over `MAX_SCRIPT_BYTES` (1 MiB) files
-  are invalid input (exit 2, one stderr line, node not started). A stdin script is written to `runs/<id>/script.ts`
+  are invalid input (exit 2, one stderr line, node not started). With `--save` the file is read once: it is opened on a
+  blocking task, following links on purpose, its type is judged on the opened handle and at most `MAX_SCRIPT_BYTES + 1`
+  bytes are read ([[../core/spec#Bounded read and counted nouns (workspace-internal, #730, #731)]]), so a file swapped
+  or grown after the path check cannot exceed the bound (#730). The path-metadata check still precedes the open, so a
+  FIFO already in place is never opened. Messages are unchanged. A stdin script is written to `runs/<id>/script.ts`
   (0600 in a 0700 dir) and removed after the run.
 - Constants: `DRAIN_GRACE` 2 s; timeout 1..=600 s, default 60 s; the script runs through `ProcessTree` (below), which kills on timeout, cancel and drop.
 - Exit mapping: script exit 0 gives 0; non-zero exit or signal gives 6 (`SCRIPT_FAILED`); runner timeout 4; runner
@@ -1018,6 +1022,8 @@ itself.
   tool, bounded by `MAX_TOOL_COUNT`.
 - "All tool files" excludes `index.ts` and runtime files; "one tool file" is the mean, rounded down; the output-schema
   share counts `Declared` and `Degraded`.
+- The first line names the count with an agreeing noun (`(1 tool)`, `(2 tools)`). The `generate`, `introspect` and
+  `skill` log lines that report a tool count do the same (core `counted`, #731).
 
 ### `drift` (#580, `commands/drift.rs`)
 
@@ -1281,7 +1287,9 @@ tests. A missing config base is an error, never a silent temp-dir fallback.
   `ToolName`. `ToolName` cannot contain `/`, so an entry with more than one `/` is invalid, and a wildcard entry is
   invalid (rejected at load, not silently ignored). Matching
   is exact string match. Unknown fields and invalid JSON are rejected with a fixed message and the file path only,
-  64 KiB cap. An absent default file is an empty policy (every call is a write); a missing explicit `--policy` path
+  64 KiB cap (`MAX_POLICY_FILE_BYTES`). The file is judged by path metadata, then read like the `--save` script: opened
+  following links, type and size judged on the opened handle, at most the cap plus one byte read (#730); a symlinked
+  policy file is accepted. An absent default file is an empty policy (every call is a write); a missing explicit `--policy` path
   is invalid input (exit 2). `--policy` requires `--dry-run`. Annotations are never read: `_meta.json` annotations do
   not classify, so a hostile `readOnly` hint cannot make a write execute.
 - `DryRun`: the skip decision plus a bounded report that keeps the first `MAX_REPORTED_WRITES` 50 skipped writes

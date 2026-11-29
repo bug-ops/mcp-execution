@@ -66,7 +66,7 @@ fn pattern(text: &str) -> Regex {
 fn host_split(content: &str) -> (Option<&str>, &str) {
     static FRONTMATTER: LazyLock<Regex> =
         LazyLock::new(|| pattern(r"\A---{S}*\n((?s:.)*?)---{S}*\n?"));
-    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let content = content.trim_prefix('\u{FEFF}');
     if !content.get(3..).is_some_and(|rest| rest.contains("---")) {
         return (None, content);
     }

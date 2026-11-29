@@ -59,6 +59,8 @@ The scenario harness (`crates/mcp-cli/tests/context_cost_harness.rs`, offline, p
 cargo install mcp-execution-cli
 ```
 
+The install uses the `Cargo.lock` shipped with the release, so dependency fixes arrive with a new release.
+
 <details>
 <summary><h3>Pre-built binaries</h3></summary>
 

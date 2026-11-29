@@ -1,0 +1,4 @@
+# Versions exempted from the publish-age cooldown: <crate> <version> <reason>
+# Remove an entry once the version is older than the cooldown.
+rmcp 3.12.0 drops the unmaintained chrono dependency (RUSTSEC-2026-0543, #734)
+rmcp-macros 3.12.0 released together with rmcp 3.12.0 (#734)

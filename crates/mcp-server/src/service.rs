@@ -13,6 +13,7 @@ use crate::types::{
     IntrospectedToolSummary, ListGeneratedServersParams, ListGeneratedServersResult,
     PendingGeneration, SaveCategorizedToolsParams, SaveCategorizedToolsResult,
 };
+use jiff::Timestamp;
 use mcp_execution_codegen::package::PackageGenerator;
 use mcp_execution_core::metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME};
 use mcp_execution_core::untrusted::{
@@ -41,6 +42,7 @@ use rmcp::{ErrorData as McpError, tool, tool_handler, tool_router};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -797,7 +799,7 @@ impl GeneratorService {
                                 .metadata()
                                 .and_then(|m| m.modified())
                                 .ok()
-                                .map(chrono::DateTime::<chrono::Utc>::from);
+                                .and_then(mtime_timestamp);
 
                             servers.push(GeneratedServerInfo {
                                 id,
@@ -1184,6 +1186,11 @@ fn build_stdio_server_config(
     }
 
     config_builder.build()
+}
+
+/// Converts a directory modification time; `None` when it is outside [`Timestamp`]'s range.
+fn mtime_timestamp(mtime: SystemTime) -> Option<Timestamp> {
+    Timestamp::try_from(mtime).ok()
 }
 
 /// Maps a home-directory failure to the MCP error returned instead of writing under `./.claude`.
@@ -1716,12 +1723,24 @@ fn parse_keywords(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::{SignedDuration, Timestamp};
     use mcp_execution_core::{ServerSlug, ToolName};
     use mcp_execution_introspector::{ServerCapabilities, ToolInfo};
     use rmcp::model::ErrorCode;
     use std::assert_matches;
     use uuid::Uuid;
+
+    #[test]
+    fn mtime_outside_the_timestamp_range_is_dropped() {
+        // Past `Timestamp::MAX`, yet still representable by the Windows `SystemTime`.
+        let too_late = SystemTime::UNIX_EPOCH + std::time::Duration::from_mins(5_000_000_000);
+
+        assert_eq!(mtime_timestamp(too_late), None);
+        assert_eq!(
+            mtime_timestamp(SystemTime::UNIX_EPOCH),
+            Some(Timestamp::UNIX_EPOCH)
+        );
+    }
 
     #[test]
     fn home_dir_error_is_an_internal_error_naming_the_cause() {
@@ -3985,7 +4004,6 @@ mod tests {
     #[tokio::test]
     async fn test_save_categorized_tools_expired_session() {
         use crate::clock::TestClock;
-        use chrono::Duration;
 
         let service = GeneratorService::new();
 
@@ -4005,7 +4023,7 @@ mod tests {
 
         // Inject a clock fixed an hour in the past so `expires_at` is already
         // behind us, instead of rewinding `expires_at` after construction.
-        let past_clock = TestClock::new(Utc::now() - Duration::hours(1));
+        let past_clock = TestClock::new(Timestamp::now() - SignedDuration::from_hours(1));
         let pending = PendingGeneration::new(
             server_id,
             server_info,
@@ -4042,9 +4060,8 @@ mod tests {
     #[tokio::test]
     async fn test_shared_clock_drives_save_categorized_tools_expiry() {
         use crate::clock::TestClock;
-        use chrono::Duration;
 
-        let start = Utc::now();
+        let start = Timestamp::now();
         let clock = Arc::new(TestClock::new(start));
         let service = GeneratorService::with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
 
@@ -4076,7 +4093,8 @@ mod tests {
 
         // Advance the service's own shared clock, not the real wall clock, past the TTL.
         clock.advance(
-            Duration::minutes(PendingGeneration::DEFAULT_TIMEOUT_MINUTES) + Duration::seconds(1),
+            SignedDuration::from_mins(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
+                + SignedDuration::from_secs(1),
         );
 
         let params = SaveCategorizedToolsParams {

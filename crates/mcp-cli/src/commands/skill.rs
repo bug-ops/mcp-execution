@@ -10,8 +10,8 @@
 use super::common::{ServersDir, SkillsDir};
 use anyhow::{Context, Result, bail};
 use mcp_execution_core::Error as CoreError;
-use mcp_execution_core::ServerSlug;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
+use mcp_execution_core::{ServerSlug, counted};
 use mcp_execution_skill::{
     CatalogInsertion, GenerateSkillResult, ParsedToolFile, ScanResult, ServersDirText, SkillName,
     TemplateError, build_skill_context, render_skill_md, scan_tools_directory,
@@ -193,10 +193,10 @@ pub async fn run(
 
     let bytes_written = rendered.len();
     info!(
-        "SKILL.md written to {} ({} bytes, {} tools)",
+        "SKILL.md written to {} ({} bytes, {})",
         output_path.display(),
         bytes_written,
-        context.tool_count,
+        counted(context.tool_count, "tool", "tools"),
     );
 
     // Two independent, additive warning sources (issue #473): scan-time drift
