@@ -162,7 +162,7 @@ graph LR
 - OS: Linux, macOS, Windows (README lists pre-built binaries for all three;
   `setup`'s Unix-only executable-bit step degrades gracefully — always
   reports `files_made_executable: 0` — on non-Unix).
-- Rust: edition 2024, MSRV 1.98 (CI-enforced, rolling stable-minus-two policy).
+- Rust: edition 2024, MSRV 1.100 (CI-enforced, rolling stable-minus-two policy; one-time exception, `NFR-POR-012`).
 - Node.js: 22.18.0 (23.6.0 on the 23 line) or later required to execute generated output (not to build/run
   `mcp-execution` itself); generated tool files also run under Bun and Deno (#605), `run` needs Node.js.
 - Network: required only for HTTP/SSE-transport target servers and for

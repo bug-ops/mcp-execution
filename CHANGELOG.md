@@ -13,12 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-skill`**: **breaking** a skill description is validated by `SkillDescription`, which `GenerateSkillResult::server_description` now holds; issue #722 (#732)
 - **`mcp-execution-skill`**: **breaking** a custom servers directory survives serialization as a `servers_dir` key, also in the `generate_skill` result; issue #724 (#732)
 - **`mcp-execution-skill`**: a count of one takes the singular noun in generated skill text; issue #726 (#732)
+- **README**: the MSRV badge links to the MSRV Policy section; issue #643
 
 ### Changed
 
 - **`mcp-execution-skill`**: the crate README describes the current API and its examples compile as doctests; issue #723 (#732)
 - **`mcp-execution-skill`**: a servers directory holding an `@` a skill host would not read as a mention is accepted; issue #725 (#732)
 - **Release workflow**: waits for `CI Success` of the tagged `master` commit instead of re-running CI and publishes crates in dependency order; every `master` push runs all CI jobs (#729)
+- **Workspace**: **breaking** the MSRV is Rust 1.100 (one-time exception to stable minus two) and cargo skips dependency versions younger than 7 days; issue #650
 
 ## [0.12.0] - 2026-11-29
 

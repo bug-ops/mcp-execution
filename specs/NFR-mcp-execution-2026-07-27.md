@@ -239,10 +239,28 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 > (`security` job, `EmbarkStudios/cargo-deny-action`).
 > Dependabot version updates for `cargo` and `github-actions` carry a 7 day
 > `cooldown` (`.github/dependabot.yml`, #644); security updates are exempt.
-> Cargo's own `registry.global-min-publish-age` is deliberately **not** set
-> (user decision 2026-11-25): it blocks `cargo update --precise` on a fresh
-> release and makes cargo 1.98, the current MSRV, warn on every command.
-> Revisit when the MSRV reaches 1.100.
+> Cargo's own cooldown is set too: `.cargo/config.toml` has
+> `registry.global-min-publish-age = "7 days"` (#650; cargo honours it from
+> 1.100, the MSRV). It replaces the 2026-11-25 decision not to set it.
+> - When cargo resolves, it skips versions published less than 7 days ago and
+>   fails if only such a version meets a requirement; entries already in
+>   `Cargo.lock` build whatever their age.
+> - Urgent fix: `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` on that one
+>   `cargo update -p <crate> --precise <version>`. It lifts the check for every
+>   dependency the command resolves, so the lockfile diff is reviewed. Until the
+>   version is 7 days old, a plain `cargo update` downgrades it again.
+>   `CONTRIBUTING.md` ("Dependency Cooldown") documents this.
+> - The only override in CI and release files is on the upload of
+>   `publish-crates.sh` (section 12.6): without it a just-published sibling crate
+>   is rejected.
+> - **Dependabot caveat (predicted, not observed):** once Dependabot runs cargo
+>   1.100 or later, security updates may be delayed by the same key although they
+>   ignore the `cooldown` of `dependabot.yml`. A delayed update opens no pull
+>   request; the `cargo-deny` advisories check is the backstop (#738 tracks
+>   documenting the Dependabot alert as a second signal).
+> - Not covered: no CI check rejects a lockfile entry younger than the cooldown
+>   (#736); the documented `cargo install` commands omit `--locked` and the
+>   config file is not published (#735).
 
 ## 5. Usability
 
@@ -331,7 +349,7 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 |----|------------|---------|
 | NFR-POR-010 | Installation methods | `cargo install mcp-execution-cli` (crates.io, recommended); pre-built release binaries (GitHub Releases, per-platform archives); build from source (`cargo install --path crates/mcp-cli`); individual library crates via `cargo add` (all seven are stable libraries from 1.0.0, `NFR-COM-030`). Every channel carries the tagged version, and nothing is published unless the condition of `NFR-MNT-041` holds |
 | NFR-POR-011 | Configuration management | A single JSON file, `~/.claude/mcp.json`, read directly from the filesystem, plus one narrow environment-variable exception: `MCP_EXECUTION_LOG_FORMAT` (issue #399) selects diagnostic log format (`text`/`json`) for `mcp-execution-cli` and the `mcp-execution` server binary — an operational logging-output switch, not a secrets-manager-style configuration path, with no secret-shaped value ever accepted or echoed. No other environment-variable-based or secrets-manager-based configuration path exists for this project's *own* configuration (as opposed to the *target* MCP servers it introspects, whose env vars it explicitly validates — see [[#4.1 Confidentiality]]) |
-| NFR-POR-012 | MSRV policy | Rust 1.98 minimum, enforced by a dedicated CI job (`msrv`); rolling policy: MSRV = stable minus two, raised in a minor release (README states it). How a raise relates to semver for the library crates is an open decision (OD-3, `NFR-COM-070` to `NFR-COM-072`) |
+| NFR-POR-012 | MSRV policy | Rust 1.100 minimum, enforced by a dedicated CI job (`msrv`); rolling policy: MSRV = stable minus two, raised in a minor release (README states it). **One-time exception** (user decision 2026-11-29, #650): 1.100 is newer than stable minus two, so that cargo honours the dependency cooldown (section 4); it ends when Rust 1.102 is stable and the rolling rule applies again. APIs available since 1.100 are not yet adopted (#733). How a raise relates to semver for the library crates is an open decision (OD-3, `NFR-COM-070` to `NFR-COM-072`) |
 
 ## 9. Verification Matrix
 
@@ -343,7 +361,7 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 | NFR-SEC-021 (advisories/licenses/sources) | `cargo-deny` | CI (`security` job) | Every push/PR |
 | NFR-MNT-010–014 | `cargo nextest run`, `cargo test --doc` | CI | Every push/PR |
 | NFR-MNT-011 (coverage) | `cargo llvm-cov nextest` → Codecov upload | CI (`coverage` job, Linux only) | Every push/PR; **not gating** (`fail_ci_if_error: false`, no threshold check) |
-| NFR-POR-012 (MSRV) | `cargo check`/`build` pinned to Rust 1.98 | CI (`msrv` job) | Every push/PR |
+| NFR-POR-012 (MSRV) | `cargo check`/`build` pinned to Rust 1.100 | CI (`msrv` job) | Every push/PR |
 | NFR-PERF-030 to NFR-PERF-032, NFR-SEC-050 to NFR-SEC-055, NFR-MNT-030, NFR-COM-020, NFR-POR-020 | Planned, not yet implemented | Not applicable until the owning capability lands | Not applicable |
 | NFR-COM-030 to NFR-COM-072, NFR-MNT-040 to NFR-MNT-049 | Per-requirement methods in [[#12.8 Verification and traceability]]; target requirements binding from the 1.0.0 tag | CI and the release workflow | See that table |
 
@@ -500,7 +518,7 @@ Traces to: BRD FR-047, SRS FR-047, issue #670; extends `NFR-POR-012`.
 | ID | Requirement | Priority | Acceptance criteria |
 |----|-------------|----------|---------------------|
 | NFR-COM-070 | THE SYSTEM SHALL declare the MSRV once in `workspace.package.rust-version`, inherit it in every crate, enforce it by the CI `msrv` job, and SHALL NOT raise it in a patch release | must | Each crate manifest inherits `rust-version` from the workspace; the `msrv` job pins the declared version |
-| NFR-COM-071 | WHEN the MSRV is raised, THE SYSTEM SHALL change `rust-version`, the `msrv` job, the documentation and `CHANGELOG.md` in one pull request and SHALL NOT raise it to a version newer than stable minus two at that time (the rule of `NFR-POR-012`) | must | The PR diff touches all four; the new MSRV is at most stable minus two on the PR date |
+| NFR-COM-071 | WHEN the MSRV is raised, THE SYSTEM SHALL change `rust-version`, the `msrv` job, the documentation and `CHANGELOG.md` in one pull request and SHALL NOT raise it to a version newer than stable minus two at that time (the rule of `NFR-POR-012`), except for the one-time raise to 1.100 recorded there (#650) | must | The PR diff touches all four; the new MSRV is at most stable minus two on the PR date, the 1.100 raise excepted |
 | NFR-COM-072 | THE SYSTEM SHALL state whether an MSRV raise is a breaking change of the library crates. **Open decision (OD-3):** the constitution says the MSRV is raised "in a minor release"; semver for libraries from 1.0.0 may require a major release. Until it is decided the rules of `NFR-COM-070` and `NFR-COM-071` hold and the raise is recorded under `### Changed` | must | The ADR records the chosen reading; `NFR-POR-012` and [[constitution#II. Technology Stack]] quote it |
 
 ### 12.6 Release pipeline
@@ -559,16 +577,20 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > crates.io sparse index before the first upload: HTTP 404 means not published, a valid index file answers yes or no,
 > anything else is retried (5 attempts) and then fails the job. Published versions, yanked ones included, are skipped;
 > with nothing left the job succeeds. Each remaining crate is uploaded with `cargo publish --package <name> --locked` (with verification),
-> after each of its workspace dependencies is visible in the index (timeout 600 seconds per dependency). The first
+> after each of its workspace dependencies is visible in the index (timeout 600 seconds per dependency). Each upload,
+> and only it, runs with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`, because the dependency cooldown would reject
+> the just-published siblings. The first
 > failure stops the run. The script ends by listing the published, skipped and failed crates. `--order` and `--plan`
 > print the order or the plan without uploading. `.github/scripts/publish-crates.test.sh` checks the order of the real
-> workspace, and the order, skip and failure paths against stub `cargo` and `curl` commands.
+> workspace, and the order, skip and failure paths against stub `cargo` and `curl` commands; the stub rejects an
+> upload without the override, and the test unsets an inherited one.
 >
 > **CI.** Jobs: `check` (fmt, `cargo sort`, clippy, docs), `security`, `build`, `test` (Node.js 22.18.0; clippy also
 > on the macOS and Windows stable legs), `coverage`, `msrv`, `benchmark`, `publish-dry-run` ("Publish Dry Run": the
 > step "Test the release scripts" runs `wait-ci-success.test.sh` and `publish-crates.test.sh`, then the changelog
 > section, two license files per package and `cargo publish --workspace --dry-run --locked`), `semver`
-> (`cargo-semver-checks`, step non-blocking until the 1.0.0 baseline, #686) and `node-latest` (latest Node.js, Bun,
+> (`cargo-semver-checks` on a full-history checkout against a release tag, `NFR-MNT-046`; only that step is
+> non-blocking until the 1.0.0 baseline, #686, while a failed checkout or tag lookup fails the job) and `node-latest` (latest Node.js, Bun,
 > Deno; fails if the runtime tests skip). `CI Success` needs all of them. Warnings are errors through
 > `build.warnings = "deny"` in `.cargo/config.toml`.
 > - A push to `master` runs every job regardless of the changed paths, and `CI Success` fails there when a needed
@@ -593,7 +615,8 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > - No `ci.yml` push run on `master` exists for the tagged commit (not the head of its push, `[skip ci]`, deleted
 >   run): the release fails and there is no fallback trigger.
 >
-> Status: `NFR-MNT-040` to `NFR-MNT-044` and `NFR-MNT-048` are implemented; `NFR-MNT-046` has its job, non-blocking.
+> Status: `NFR-MNT-040` to `NFR-MNT-044` and `NFR-MNT-048` are implemented; `NFR-MNT-046` has its job, non-blocking;
+> its tag baseline (#650) has not run in GitHub Actions yet.
 > The graph and the publishing script of #728 have not run in GitHub Actions yet; their first real run is the next
 > release tag. `NFR-MNT-049` records the rehearsal.
 >
@@ -609,6 +632,12 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > `node-latest` restore only, the `check`, `build`, `test`, `coverage`, `msrv` and `benchmark` jobs save on the default
 > branch only, and the release workflow uses no build cache.
 
+> [!warning] Limits of the tag baseline (#686, to settle before the step blocks)
+> - A tag is not proof of publication: a tag whose publish failed or still waits for approval becomes the baseline.
+> - A crate added after the baseline tag does not exist at that revision, which fails the step.
+> - `cargo semver-checks` resolves without the workspace lockfile, so a requirement that only a version younger than
+>   7 days meets fails the step until that version is old enough.
+
 | ID | Requirement | Priority | Acceptance criteria |
 |----|-------------|----------|---------------------|
 | NFR-MNT-040 | WHEN a release tag `vX.Y.Z` is pushed, THE SYSTEM SHALL verify before any build or publish step that the tagged commit is reachable from `master`, that `X.Y.Z` equals the workspace version and every intra-workspace dependency version, and that `CHANGELOG.md` has a section `[X.Y.Z]` with no entry left under `[Unreleased]` | must | A tag whose commit is not reachable from `master`, whose version differs from the manifest, or with no changelog section, fails the first job; a run on a throwaway tag shows these failures |
@@ -617,8 +646,8 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 | NFR-MNT-043 | THE SYSTEM SHALL publish the seven crates in dependency order, counting `normal`, `build` and versioned `dev` dependencies (a path-only `dev` dependency adds no order), and SHALL be safe to re-run after a partial failure: a crate version already on crates.io, yanked or not, is skipped, and a crate version different from the tag is never published. WHEN the registry state of a version cannot be determined, THE SYSTEM SHALL fail and SHALL NOT treat it as unpublished. THE SYSTEM SHALL upload a crate only after the workspace versions it depends on are available in the index | must | Re-running the workflow on a tag where the first crates are already published completes the rest; the job log lists published, skipped and failed crates; a cycle or an incomplete order fails before the first upload; `publish-crates.test.sh` covers the order, the skips, a cycle, an unknown registry state and an index timeout; publishing verifies packages and uses `--locked` |
 | NFR-MNT-044 | THE SYSTEM SHALL take the GitHub Release body from the `[X.Y.Z]` section of `CHANGELOG.md` verbatim and SHALL fail when that section is missing or empty; it SHALL NOT use `git log` subjects or auto-generated notes as the body | must | The release body of a tag equals the changelog section byte for byte; a tag with an empty section fails before the release is created |
 | NFR-MNT-045 | THE SYSTEM SHALL list every change that is breaking per `NFR-COM-040` under `### Breaking` of the version's changelog section, one line ending with the PR link | must | The `semver-checks` result and the review are compared against the section before the tag; a breaking PR without the entry blocks the release |
-| NFR-MNT-046 | THE SYSTEM SHALL run `cargo semver-checks` in CI for each of the seven published crates against the last published version on crates.io, on every pull request and on every `master` push whose `CI Success` a release requires, with the action pinned to a full commit SHA | must (from the 1.0.0 baseline) | The job exists, covers all seven crates and fails on a major-level lint; before 1.0.0 is published there is no meaningful baseline, so the job is added with the 1.0.0 release (#679) and until then runs without failing the build |
-| NFR-MNT-047 | WHEN `cargo semver-checks` reports a lint on a change intended as compatible, THE SYSTEM SHALL fix the change or reclassify it as breaking with a major version; a suppression of a lint SHALL carry a comment naming the issue and the reason and is **Ask First** | must | No exclusion, lint allow or baseline override exists without that comment. `cargo semver-checks` cannot see MSRV, behavior, wire or CLI changes, so those stay covered by the `NFR-COM-040` review, the `NFR-COM-055` fixtures and the `NFR-COM-060` to `NFR-COM-062` tests |
+| NFR-MNT-046 | THE SYSTEM SHALL run `cargo semver-checks` in CI for each of the seven published crates against the newest final `vX.Y.Z` git tag merged into `HEAD` that does not contain `HEAD` (passed as `baseline-rev`), with no override of the dependency cooldown, on every pull request and on every `master` push whose `CI Success` a release requires, with the action pinned to a full commit SHA | must (from the 1.0.0 baseline) | The job exists, covers all seven crates and fails on a major-level lint; before 1.0.0 is published there is no meaningful baseline, so the job (#679) runs until then without its check step failing the build. A tagged release commit is compared with the previous release; pre-release tags are never baselines; the job fails when no release tag precedes `HEAD` |
+| NFR-MNT-047 | WHEN `cargo semver-checks` reports a lint on a change intended as compatible, THE SYSTEM SHALL fix the change or reclassify it as breaking with a major version; a suppression of a lint SHALL carry a comment naming the issue and the reason and is **Ask First** | must | No exclusion, lint allow or baseline override exists without that comment. The one baseline override is the release tag of `NFR-MNT-046` (user decision 2026-11-29; `ci.yml` comment naming #650: a registry baseline is rejected by the cooldown for 7 days after a release, and lifting the cooldown would lift it for every dependency the job compiles). `cargo semver-checks` cannot see MSRV, behavior, wire or CLI changes, so those stay covered by the `NFR-COM-040` review, the `NFR-COM-055` fixtures and the `NFR-COM-060` to `NFR-COM-062` tests |
 | NFR-MNT-048 | THE SYSTEM SHALL keep crates.io publication on trusted publishing (OIDC, no long-lived token) and every workflow action pinned to a full commit SHA with a trailing version comment | must | `.github/workflows/*.yml` contains no `uses:` with a tag or branch; the publish job holds no secret token |
 | NFR-MNT-049 | BEFORE the first 1.0.0 tag, THE SYSTEM SHALL complete one rehearsal release (a 0.12.0 trial as in #669) that passes every release check and leaves the latest version of all seven crates on crates.io. The `v0.12.0` release (#698) is that rehearsal; neither the job graph nor the publishing script of #728 requires a second one | must (one time) | Recorded: release run 46289408140, on the former graph, did not pass unaided. Attempt 1 failed while publishing `mcp-execution-skill`; `mcp-execution-codegen` 0.12.0 was then published manually, outside trusted publishing, and attempt 2 published the rest and created the GitHub Release; crates.io has 0.12.0 of the seven crates |
 

@@ -9,6 +9,8 @@ updates:
       time: "09:00"
       timezone: Etc/GMT-0
     # Cooldown applies to version updates only; Dependabot security updates ignore it.
+    # They may still honour global-min-publish-age in .cargo/config.toml once Dependabot runs
+    # cargo 1.100+; a delayed one opens no PR, see "Dependency Cooldown" in CONTRIBUTING.md.
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
