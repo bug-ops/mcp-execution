@@ -162,7 +162,8 @@ while IFS=$'\t' read -r name version deps <&3; do
       exit 1
     fi
   done
-  if ! cargo publish --package "$name" --locked; then
+  # The cooldown in .cargo/config.toml would reject the siblings published just before this crate.
+  if ! CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish --package "$name" --locked; then
     failed=" $name@$version"
     echo "::error::publishing $name $version failed"
     exit 1

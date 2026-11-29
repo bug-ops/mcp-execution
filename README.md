@@ -4,7 +4,7 @@
 [![docs.rs](https://img.shields.io/docsrs/mcp-execution-core)](https://docs.rs/mcp-execution-core)
 [![CI](https://github.com/bug-ops/mcp-execution/actions/workflows/ci.yml/badge.svg)](https://github.com/bug-ops/mcp-execution/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/bug-ops/mcp-execution/graph/badge.svg?token=2UEW36O9AN)](https://codecov.io/gh/bug-ops/mcp-execution)
-[![MSRV](https://img.shields.io/badge/MSRV-1.98-blue.svg)](https://blog.rust-lang.org/2025/01/23/Rust-1.91.0.html)
+[![MSRV](https://img.shields.io/badge/MSRV-1.100-blue.svg)](#msrv-policy)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 Turn any MCP server into a typed TypeScript SDK that a model programs against. Loops, joins and large results stay in code, and only the answer reaches the model's context.
@@ -110,7 +110,7 @@ cargo add mcp-execution-skill         # SKILL.md generation
 </details>
 
 > [!IMPORTANT]
-> Requires Rust 1.98 or later for building from source.
+> Requires Rust 1.100 or later for building from source.
 
 ## Usage
 
@@ -377,9 +377,11 @@ cargo +nightly fmt --workspace # Format
 
 ## MSRV Policy
 
-Minimum Supported Rust Version: **1.98**
+Minimum Supported Rust Version: **1.100**
 
 MSRV = stable minus two, raised in a minor release.
+
+1.100 is a one-time exception to this rule, taken so that cargo honours `registry.global-min-publish-age`, the dependency cooldown in `.cargo/config.toml`. The exception ends once stable minus two reaches 1.100 (when Rust 1.102 is stable); the normal rule applies again from then.
 
 ## License
 

@@ -12,6 +12,7 @@ Thank you for your interest in contributing to MCP Code Execution! This document
   - [Code Style](#code-style)
   - [Testing Requirements](#testing-requirements)
   - [Documentation Requirements](#documentation-requirements)
+  - [Dependency Cooldown](#dependency-cooldown)
 - [Submitting Changes](#submitting-changes)
   - [Commit Messages](#commit-messages)
   - [Pull Request Process](#pull-request-process)
@@ -32,7 +33,7 @@ This project adheres to a code of conduct that we expect all contributors to fol
 ### Prerequisites
 
 **Required:**
-- Rust 1.98 or higher (Edition 2024)
+- Rust 1.100 or higher (Edition 2024)
 - Cargo (comes with Rust)
 - Node.js 22.18.0+ (23.6.0+ on the 23 line; for testing generated TypeScript code)
 - Git
@@ -309,6 +310,20 @@ cargo doc --open
 cargo rustdoc -- -D missing_docs
 ```
 
+### Dependency Cooldown
+
+`.cargo/config.toml` sets `registry.global-min-publish-age = "7 days"`: when cargo resolves dependencies, it skips versions published less than 7 days ago. Builds from the existing `Cargo.lock` are unaffected. If only a too-new version meets a manifest requirement, cargo fails instead of skipping it. Cargo honours the key from 1.100 on.
+
+To take an urgent security fix before it is 7 days old, override the check for that one command:
+
+```bash
+CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise <version>
+```
+
+The override also lifts the age check for any other dependency that command has to resolve, so review the `Cargo.lock` diff. Until the fix is 7 days old, a plain `cargo update` downgrades it again; update other crates by name (`cargo update -p <other>`).
+
+Once Dependabot runs cargo 1.100 or later, the key may delay its security updates too. A delayed update opens no pull request; the `cargo deny` advisories check in CI (on pushes and weekly) is the backstop, so apply the override by hand.
+
 ---
 
 ## Submitting Changes
@@ -429,7 +444,7 @@ All PRs must pass:
 - Tests on Linux, macOS, Windows
 - Tests on stable and beta Rust
 - Code coverage upload to codecov
-- MSRV check (Rust 1.98)
+- MSRV check (Rust 1.100)
 - Security audit (cargo-deny)
 - Documentation build
 - Benchmark build

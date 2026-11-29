@@ -322,7 +322,7 @@ jobs:
 
   # MSRV check (Minimum Supported Rust Version)
   msrv:
-    name: Check MSRV (1.98)
+    name: Check MSRV (1.100)
     needs: [changes, check]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -334,10 +334,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust 1.98
+      - name: Install Rust 1.100
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: "1.98"
+          toolchain: "1.100"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -430,10 +430,11 @@ jobs:
       - name: Publish dry run (workspace)
         run: cargo publish --workspace --dry-run --locked
 
-  # Semver compatibility against the last published version. Only the semver-checks
-  # step is non-blocking (a failed checkout still fails the job): before 1.0 a breaking
-  # change is allowed against 0.x, so this only surfaces tool or baseline failures until
-  # the 1.0.0 baseline exists, when `continue-on-error` is removed.
+  # Semver compatibility against the latest release tag before HEAD. Only the
+  # semver-checks step is non-blocking (a failed checkout or tag lookup still fails the
+  # job): before 1.0 a breaking change is allowed against 0.x, so this only surfaces tool
+  # or baseline failures until the 1.0.0 baseline exists, when `continue-on-error` is
+  # removed.
   semver:
     name: Semver Check
     needs: [changes]
@@ -445,11 +446,31 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The baseline is a release tag.
+          fetch-depth: 0
           persist-credentials: false
 
+      # `--no-contains HEAD` skips a tag on HEAD itself, so a tagged release commit is
+      # compared with the previous release instead of with itself. Pre-release tags are
+      # not baselines.
+      - name: Find the baseline release tag
+        id: baseline
+        run: |
+          if ! tag="$(git tag --list 'v*' --merged HEAD --no-contains HEAD --sort=-v:refname |
+            grep -m 1 -E '^v[0-9]+\.[0-9]+\.[0-9]+$')"; then
+            echo "::error::no release tag precedes HEAD"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Baseline override (#650): a registry baseline is rejected by the cooldown in
+      # .cargo/config.toml for 7 days after a release, and lifting the cooldown would
+      # lift it for every dependency this job compiles.
       - name: Run cargo-semver-checks
         continue-on-error: true
         uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
+        with:
+          baseline-rev: ${{ steps.baseline.outputs.tag }}
 
   # Newest Node.js, Bun and Deno: the alternative-runtime tests must run here, so
   # MCP_EXECUTION_REQUIRE_ALT_RUNTIMES (the name defined by `REQUIRE_ALT_RUNTIMES_ENV` in

@@ -2,6 +2,8 @@
 # Tests publish-crates.sh without uploading: once against the real workspace metadata,
 # then with stub `cargo` and `curl` commands that simulate the registry.
 set -euo pipefail
+# An inherited override would hide a script that no longer sets it.
+unset CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE
 
 script="$(cd "$(dirname "$0")" && pwd)/publish-crates.sh"
 tmp="$(mktemp -d)"
@@ -35,6 +37,8 @@ if [[ "$1" == metadata ]]; then
 fi
 name="$3"
 [[ "$*" == "publish --package $name --locked" ]] || exit 64
+# A sibling published minutes ago is rejected by the cooldown in .cargo/config.toml.
+[[ "${CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE:-}" == allow ]] || exit 65
 echo "$name" >>"$STATE/calls"
 [[ -e "$STATE/fail-$name" ]] && exit 101
 [[ -e "$STATE/never-indexed-$name" ]] || touch "$STATE/index/$name"

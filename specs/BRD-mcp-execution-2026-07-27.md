@@ -789,7 +789,8 @@ evidenced. See [[NFR-mcp-execution-2026-07-27#5. Usability]].
 
 ### Technical Constraints
 
-- Rust, edition 2024, MSRV 1.98 (`Cargo.toml`, CI-enforced `msrv` job, rolling stable-minus-two policy).
+- Rust, edition 2024, MSRV 1.100 (`Cargo.toml`, CI-enforced `msrv` job, rolling stable-minus-two policy; one-time
+  exception, `NFR-POR-012`).
 - `tokio` async runtime throughout; `rmcp` as the sole MCP protocol
   implementation (client and server).
 - No `unsafe` code anywhere in the workspace (`#![deny(unsafe_code)]` in

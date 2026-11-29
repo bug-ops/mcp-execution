@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/mcp-execution-skill.svg)](https://crates.io/crates/mcp-execution-skill)
 [![docs.rs](https://img.shields.io/docsrs/mcp-execution-skill)](https://docs.rs/mcp-execution-skill)
 [![codecov](https://codecov.io/gh/bug-ops/mcp-execution/graph/badge.svg?token=2UEW36O9AN&flag=mcp-skill)](https://codecov.io/gh/bug-ops/mcp-execution)
-[![MSRV](https://img.shields.io/badge/MSRV-1.98-blue.svg)](https://github.com/bug-ops/mcp-execution)
+[![MSRV](https://img.shields.io/badge/MSRV-1.100-blue.svg)](https://github.com/bug-ops/mcp-execution)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 Skill generation for generated MCP tool SDKs. Builds Claude Code skill files (`SKILL.md`) from the
@@ -16,7 +16,7 @@ cargo add mcp-execution-skill mcp-execution-core
 cargo add tokio --features macros,rt,fs,io-util
 ```
 
-**Important:** Requires Rust 1.98 or later.
+**Important:** Requires Rust 1.100 or later.
 
 ## Usage
 
@@ -228,9 +228,9 @@ This crate is part of the [mcp-execution](https://github.com/bug-ops/mcp-executi
 
 ## MSRV Policy
 
-Minimum Supported Rust Version: **1.98**
+Minimum Supported Rust Version: **1.100**
 
-MSRV = stable minus two, raised in a minor release.
+MSRV = stable minus two, raised in a minor release. 1.100 is a [one-time exception](https://github.com/bug-ops/mcp-execution#msrv-policy).
 
 ## License
 
