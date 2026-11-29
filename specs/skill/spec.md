@@ -58,8 +58,8 @@ pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_
 pub use types::{GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH,
     MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH,
     MAX_USE_CASE_HINTS, SaveSkillParams, SaveSkillResult, ServersDirText, ServersDirTextError,
-    SkillCategory, SkillDirectoryMismatch, SkillMetadata, SkillName, SkillNameError,
-    SkillTool, ToolExample};
+    SkillCategory, SkillDescription, SkillDescriptionError, SkillDirectoryMismatch, SkillMetadata,
+    SkillName, SkillNameError, SkillTool, ToolExample};
 
 pub use mcp_execution_core::MAX_SERVER_ID_LENGTH; // = 64, re-exported (issue #401)
 // Server ids are `mcp_execution_core::ServerSlug` (`[a-z0-9-]{1,64}`, #677): `GenerateSkillParams`,
@@ -101,6 +101,13 @@ pub struct ScanResult { pub tools: Vec<ParsedToolFile>, pub warnings: Vec<String
 
 pub fn build_skill_context(server_id: &ServerSlug, tools: &[ParsedToolFile], use_case_hints: Option<&[String]>, custom_name: Option<&SkillName>, servers_dir: Option<&ServersDirText>) -> GenerateSkillResult;
 
+pub struct SkillDescription(String); // not blank, <= MAX_SKILL_DESCRIPTION_LENGTH chars, kept as given (#722)
+impl SkillDescription {
+    pub fn new(text: &str) -> Result<Self, SkillDescriptionError>;
+    pub fn as_str(&self) -> &str;
+}
+pub enum SkillDescriptionError { Empty, TooLong { len: usize, limit: usize } } // #[non_exhaustive], no text
+
 pub struct ServersDirText(String); // a custom servers directory a skill can name verbatim (#715), section 6
 impl ServersDirText {
     pub fn new(dir: &Path) -> Result<Self, ServersDirTextError>; // no filesystem access
@@ -125,6 +132,14 @@ Handlebars render context for both templates), `SkillCategory`/`SkillTool`/
 `GenerateSkillResult::use_case_hints: Vec<String>` (`#[serde(default)]`) holds the
 sanitized/capped `use_case_hints` that `render_skill_md` renders as SKILL.md's "Use
 Cases" section — see §4 and §6 (issue #473).
+
+`GenerateSkillResult::server_description` is `Option<SkillDescription>` (breaking, #722). `SkillDescription` and
+`ServersDirText` serialize as strings, and deserializing runs `new`, so an invalid string fails the whole value. A
+`SkillDescription` bounds the text only; whether it is inert is decided by the render check (§6).
+
+The crate README is compiled as doctests (a `#[cfg(doctest)]` item in `lib.rs`, #723): every code fence is Rust that
+compiles (`no_run` when it touches disk) or carries an explicit info string. The README and crate-level examples
+resolve the default directories through `mcp-execution-core` instead of passing a literal `~` path.
 
 ## 3. `scan_tools_directory` — Sidecar-Backed Scanning
 
@@ -192,9 +207,14 @@ categories in sorted order, so it is deterministic.
 `MAX_SKILL_DESCRIPTION_LENGTH` (1024) characters for every input. When all categories fit, the text is
 `MCP server for <a>, <b> operations (N tools)`. Otherwise as many whole categories as fit are listed and the rest are
 counted: `MCP server for <a>, <b> and K more categories of operations (N tools)`; with none listed,
-`MCP server for K categories of operations (N tools)`. In both counted forms a K of 1 reads `category`
-(`and 1 more category of operations`, `1 category of operations`). A category is never cut, since a cut could split an
-inert escape. A `server_description` that a caller assigns to `GenerateSkillResult` itself is not bounded by the render.
+`MCP server for K categories of operations (N tools)`. With no categories it is `MCP server with N tools`. A category
+is never cut, since a cut could split an inert escape. A caller that assigns `server_description` itself can only
+assign a `SkillDescription`, so the bound holds there too (#722).
+
+**Counted nouns (#726).** A count of one takes the singular (`1 tool`, `1 category`, `1 more category`) in the inferred
+description, the default description, the rendered body (intro line, tool total, category headings and the remaining
+categories line) and the category headings of the generation prompt. Output outside the generated skill text is not
+covered (#731).
 
 **Servers directory (#715).** The fifth parameter, `servers_dir: Option<&ServersDirText>`, names a custom servers
 directory in the prompt and in the render (section 6). `None` leaves both byte-identical to the default text.
@@ -418,25 +438,29 @@ reads the default directory only.
 
 `ServersDirText::new` accepts a path only when it can be written unchanged: absolute (else `NotAbsolute`), UTF-8,
 equal to its own `skill_field` form (section 4: at most 500 characters, no control characters or line ends, no host
-command form or placeholder, no run of three hyphens), and free of backtick, `'`, `@` and the quotation marks U+2018,
-U+2019, U+201A and U+201B (else `NotPlainText`). A path that would need rewriting is refused, never altered.
+command form or placeholder, no run of three hyphens), and free of backtick, `'` and the quotation marks U+2018,
+U+2019, U+201A and U+201B (else `NotPlainText`); an `@` a skill host would read as a mention is refused (#725). A path
+that would need rewriting is refused, never altered.
 
 Known limits:
 
 - The `run --servers-dir '<dir>'` line assumes POSIX single quoting (bash, zsh; the block is fenced as `bash`).
   U+2018 to U+201B are refused because PowerShell reads them as single quotes. fish treats `\\` and `\'` inside single
   quotes as escapes, so a path holding `\\` is read differently there.
-- Every `@` is refused, which is stricter than the host's mention rule: a path such as a cloud-storage folder named
-  after an e-mail address cannot be used.
-- `GenerateSkillResult` keeps the directory in a private `#[serde(skip)]` field (no wire or schema change). A result
-  that was serialized and deserialized renders the default `~/.claude/servers` text.
+- Whether a path is absolute depends on the platform, so a serialized result with a custom directory may fail to
+  deserialize on a different one.
+
+**Serialization (#724, breaking).** `GenerateSkillResult` keeps the directory in a private field that serializes as the
+`servers_dir` key. The key is present only for a custom directory; absent or `null` reads as `None`; a string that
+`ServersDirText::new` refuses fails the whole value. A result that was serialized and deserialized renders
+byte-identically, and `AtLoad` stays refused for a custom directory.
 
 Renders `GenerateSkillResult` through the embedded `skill-md.hbs` template
 with triple-stash interpolation (no HTML-escaping needed/wanted). The YAML
 frontmatter (`name`, `description`) is rendered separately from the rest of
 the template: a private `Frontmatter { name, description }` struct is built
 from `skill_name` and `server_description` (or the same default description
-string used previously when `server_description` is absent) and serialized
+string used previously when `server_description` is absent, with §4's counted noun) and serialized
 as a single unit via `Frontmatter::to_yaml_block`, which delegates to
 `serde-saphyr`'s own YAML emitter (`serde_saphyr::to_string_with_options`,
 `SerializerOptions` with `prefer_block_scalars = false`) instead of a hand-maintained escape table. Both fields
@@ -592,6 +616,9 @@ buffering `#[serde(deserialize_with)]`), a bomb under that field reopens
 the materialization path and is rejected as `FrontmatterTooComplex`
 instead — still bounded, never silently expanded.
 
+The `description` bound is checked through `SkillDescription::new` (#722), with the errors unchanged: blank is
+`MissingField { field: "description" }`, over the limit is `DescriptionTooLong`.
+
 **Host-meaning checks (FR-043.9, FR-043.13).** After the checks above (whose errors keep
 precedence), every caller of `extract_skill_metadata` gets two more:
 
@@ -703,6 +730,8 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 
 `ServersDirTextError`: `NotAbsolute`, `NotPlainText` (§6); neither message carries the path.
 
+`SkillDescriptionError`: `Empty`, `TooLong { len, limit }` (§2); neither carries the text.
+
 `TemplateError`: `AtLoadWithServersDir` (#715), `DelimiterInName`, `NotInert { line }` (§6), and `RenderFailed`, holding `#[source] Box<dyn Error + Send + Sync>`, so no `handlebars` type is public
 (#678). The never-constructed `RegistrationFailed` is removed (#691).
 
@@ -792,6 +821,12 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
   overwrite) or `rename` (Replace). Returns the logical path `<skill_dir>/scripts/<name>.ts`.
 - **`list` and `check`:** read at most 50 `*.ts` regular files (sorted), the whole file only up to 64 KiB, only the
   header parsed; the header name must equal the file stem. `list` skips invalid files, `check` reports each once.
+- **Script read (#721):** each file is opened through `open_regular_file`
+  ([[../core/spec#`confinement` module (`src/confinement.rs`)]]) on a blocking task. Type and size are judged on the
+  opened file and at most `MAX_SCRIPT_BYTES + 1` bytes are read, so an entry swapped after listing cannot redirect,
+  block or grow the read; a file over the bound is refused, not truncated. On Windows reparse points are refused, so a
+  cloud placeholder or deduplicated script is `unreadable` (the declared behaviour of the shared open). Sharing the
+  bounded read with the other readers is tracked in #730.
   A `*.ts` entry that is not a regular file (a directory, symlink, FIFO and the like; the entry type is taken without
   following links) is never opened: `list` and the `save` count ignore it, and `check` reports it as `unreadable`
   (#718). `check` takes at most 50 such entries in addition to the 50 regular files and reports both in file-name
@@ -958,7 +993,8 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 |------|------|-------|
 | `build_skill_context`, `render_skill_md`, `extract_skill_metadata`, `scan_tools_directory` | skill pipeline | `build_skill_context` takes `Option<&SkillName>` and `Option<&ServersDirText>` (breaking, #715); `render_skill_md` takes a `CatalogInsertion` (breaking, #615) |
 | `CatalogInsertion`, `to_inert_skill_text`, `ensure_no_delimiter` | inert-text and render options | §5a, §6 |
-| `ServersDirText`, `ServersDirTextError` | validated servers directory | §6 (#715) |
+| `ServersDirText`, `ServersDirTextError` | validated servers directory | §6 (#715); serde and `JsonSchema` as a string (#724) |
+| `SkillDescription`, `SkillDescriptionError` | validated description | §2 (#722); serde and `JsonSchema` as a string |
 | `SkillName`, `SkillNameError`, `SkillDirectoryMismatch` | validated names | Server ids are `mcp_execution_core::ServerSlug` in `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `build_skill_context`, `resolve_skill_output_path` and `skill_directory_name`; `ParsedToolFile::server_id` is a `ServerId` (its producer is `ServerMetadata::server_id`) |
 | `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `SaveSkillResult`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample` | tool parameter and result types | Also the schema of the `mcp-execution` server tools (`NFR-COM-066`) |
 | `resolve_skill_output_path`, `skill_directory_name`, `OutputPathError` | confinement | |
@@ -968,13 +1004,14 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 
 ### Foreign types (`NFR-COM-044`)
 
-`schemars::JsonSchema` and `serde` implementations on the parameter and result types. No `handlebars` type is public
+`schemars::JsonSchema` and `serde` implementations on the parameter and result types, `SkillDescription` and
+`ServersDirText`. No `handlebars` type is public
 (`TemplateError` boxes its source, #678).
 
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
-`#[non_exhaustive]`: the errors `OutputPathError`, `ScriptError`, `ServersDirTextError`, `SkillNameError`,
-`TemplateError`, `ScanError`, `SkillMetadataError`; the parameter types `GenerateSkillParams` and `SaveSkillParams` (built by deserialization);
+`#[non_exhaustive]`: the errors `OutputPathError`, `ScriptError`, `ServersDirTextError`, `SkillDescriptionError`,
+`SkillNameError`, `TemplateError`, `ScanError`, `SkillMetadataError`; the parameter types `GenerateSkillParams` and `SaveSkillParams` (built by deserialization);
 the results and records `GenerateSkillResult`, `SaveSkillResult`, `SkillCategory`, `SkillTool`, `ToolExample`,
 `SkillMetadata`, `ScanResult`, `ParsedToolFile`, `ParsedParameter`; the script types `ToolRef`, `ScriptParameter`,
 `ScriptHeader`, `ScriptListing`, `MissingTool`, `CheckReport`, `InvalidScript`; the enums

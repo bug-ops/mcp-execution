@@ -55,7 +55,8 @@ pub use types::{CategorizedTool, GeneratedServerInfo, IntrospectServerParams,
     SaveCategorizedToolsResult, ToolGenerationError};
 // re-exported from mcp_execution_skill for the generate_skill/save_skill tools:
 pub use mcp_execution_skill::{GenerateSkillParams, GenerateSkillResult,
-    SaveSkillParams, SaveSkillResult, SkillCategory, SkillMetadata, SkillTool, ToolExample};
+    SaveSkillParams, SaveSkillResult, SkillCategory, SkillDescription, SkillDescriptionError,
+    SkillMetadata, SkillTool, ToolExample};
 
 pub trait Clock: Send + Sync + Debug { fn now(&self) -> DateTime<Utc>; }
 pub struct SystemClock; // production
@@ -368,9 +369,15 @@ When `servers_dir` is given, the returned `generation_prompt` names it (the cata
 `run --servers-dir '<dir>' script.ts`, [[../skill/spec]] §6, #715) by its absolute path (`std::path::absolute` of the
 resolved directory: not canonicalized, symlinks unresolved). A directory that cannot be made absolute (such as an
 empty `servers_dir`) or cannot be written there verbatim (`ServersDirText`) is `invalid_params` with a text that does
-not carry the path; this check follows the server-directory check and precedes the scan. The prompt carries this absolute path, home directory included, to the
+not carry the path (an `@` a skill host would read as a mention is refused, #725); this check follows the
+server-directory check and precedes the scan. The prompt carries this absolute path, home directory included, to the
 client: it is an instruction the reader must be able to run, not error text (#653). Without `servers_dir` the prompt is
 unchanged.
+
+When `servers_dir` is given, the response also carries that absolute path in a `servers_dir` key (breaking, #724,
+[[../skill/spec]] §6); without it the key is absent. The result is returned as text content, with no published output
+schema. `server_description` is still a JSON string (its Rust type is `SkillDescription`, #722), and a count of one
+takes the singular in the description and the prompt's category headings (#726).
 
 Non-fatal drift warnings from the
 scan (`ScanResult::warnings`) are *extended* onto the structured
@@ -875,7 +882,8 @@ not part of this package: they are deferred to #589 under epic #559, depend on t
 at the root: `IntrospectServerParams`, `IntrospectServerResult`, `IntrospectedToolSummary`,
 `SaveCategorizedToolsParams`, `SaveCategorizedToolsResult`, `CategorizedTool`, `ToolGenerationError`,
 `ListGeneratedServersParams`, `ListGeneratedServersResult`, `GeneratedServerInfo`), plus the re-exported
-`GenerateSkill*`, `SaveSkill*`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample`. `PendingGeneration` is
+`GenerateSkill*`, `SaveSkill*`, `SkillCategory`, `SkillDescription`, `SkillDescriptionError`, `SkillMetadata`,
+`SkillTool`, `ToolExample`. `PendingGeneration` is
 public in `types` and re-exported. Parameter and result `server_id` fields and `GeneratedServerInfo::id` are
 `ServerSlug` (#677, #687). The binary contract (tool names, parameter and
 result schemas) is `NFR-COM-066`, [[#13. Skill Name Rules (as built)]] and the tool sections; the output schemas of

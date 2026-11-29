@@ -13,6 +13,7 @@
 //! `generate`/`skill` never touch the `scripts/` directory.
 
 use std::ffi::OsStr;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mcp_execution_core::metadata::ServerMetadata;
 use mcp_execution_core::{
     ConfinementError, ConfinementTarget, ServerId, ToolName, is_reserved_device_name,
-    resolve_confined_path,
+    open_regular_file, resolve_confined_path,
 };
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt as _;
@@ -699,6 +700,20 @@ async fn script_entries(dir: &Path, limit: usize) -> Result<ScriptEntries, Scrip
     Ok(found)
 }
 
+/// Reads at most [`MAX_SCRIPT_BYTES`] from a regular file; type and size are judged on the opened
+/// handle, so an entry swapped after listing cannot redirect, block or grow the read.
+fn read_script_bytes(path: &Path) -> Result<Vec<u8>, InvalidScriptReason> {
+    let file = open_regular_file(path).map_err(|_| InvalidScriptReason::Unreadable)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SCRIPT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| InvalidScriptReason::Unreadable)?;
+    if bytes.len() > MAX_SCRIPT_BYTES {
+        return Err(InvalidScriptReason::Unreadable);
+    }
+    Ok(bytes)
+}
+
 /// Reads the header of the script file `file_name` in `dir`. The file stem is validated before
 /// anything is read.
 async fn read_header(dir: &Path, file_name: &str) -> Result<ScriptHeader, InvalidScriptReason> {
@@ -708,15 +723,11 @@ async fn read_header(dir: &Path, file_name: &str) -> Result<ScriptHeader, Invali
         .and_then(|stem| RecipeName::new(stem).ok())
         .ok_or(InvalidScriptReason::InvalidName)?;
     let path = dir.join(file_name);
-    let meta = tokio::fs::symlink_metadata(&path)
-        .await
-        .map_err(|_| InvalidScriptReason::Unreadable)?;
-    if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES as u64 {
-        return Err(InvalidScriptReason::Unreadable);
-    }
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|_| InvalidScriptReason::Unreadable)?;
+    let bytes = match tokio::task::spawn_blocking(move || read_script_bytes(&path)).await {
+        Ok(outcome) => outcome?,
+        Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+        Err(_) => return Err(InvalidScriptReason::Unreadable),
+    };
     let header = parse_header(&String::from_utf8_lossy(&bytes))
         .map_err(|_| InvalidScriptReason::InvalidHeader)?;
     if header.name != name {
@@ -1092,6 +1103,44 @@ mod tests {
             publish_error(Overwrite::Refuse, &name, ErrorKind::AlreadyExists.into()),
             ScriptError::AlreadyExists { .. }
         );
+    }
+
+    #[test]
+    fn script_read_is_bounded_by_the_opened_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ts");
+
+        std::fs::write(&path, vec![b'a'; MAX_SCRIPT_BYTES]).unwrap();
+        assert_eq!(read_script_bytes(&path).unwrap().len(), MAX_SCRIPT_BYTES);
+
+        std::fs::write(&path, vec![b'a'; MAX_SCRIPT_BYTES + 1]).unwrap();
+        assert_eq!(
+            read_script_bytes(&path),
+            Err(InvalidScriptReason::Unreadable)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_read_refuses_a_link_and_a_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, header_text("")).unwrap();
+        let link = dir.path().join("link.ts");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let fifo = dir.path().join("fifo.ts");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+
+        for path in [link, fifo] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(read_script_bytes(&path)));
+            let outcome = receiver.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(outcome, Ok(Err(InvalidScriptReason::Unreadable)));
+        }
     }
 
     #[tokio::test]

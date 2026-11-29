@@ -8,7 +8,7 @@ use crate::parser::ParsedToolFile;
 use crate::template::WorkflowPaths;
 use crate::types::{
     GenerateSkillResult, MAX_SKILL_DESCRIPTION_LENGTH, MAX_USE_CASE_HINTS, ServersDirText,
-    SkillCategory, SkillName, SkillTool, ToolExample,
+    SkillCategory, SkillDescription, SkillName, SkillTool, ToolExample,
 };
 use mcp_execution_core::ServerSlug;
 use mcp_execution_core::untrusted::{
@@ -20,6 +20,12 @@ use std::collections::{BTreeSet, HashMap};
 /// bounded line that a loading host treats as text.
 pub fn skill_field(raw: &str) -> String {
     to_inert_skill_text(&sanitize_untrusted_text(raw, MAX_UNTRUSTED_FIELD_LEN))
+}
+
+/// `count` with the noun that agrees with it: the singular for one, the plural otherwise.
+pub fn counted(count: usize, singular: &str, plural: &str) -> String {
+    let noun = if count == 1 { singular } else { plural };
+    format!("{count} {noun}")
 }
 
 /// Build skill generation context from parsed tools.
@@ -42,6 +48,11 @@ pub fn skill_field(raw: &str) -> String {
 /// # Returns
 ///
 /// `GenerateSkillResult` with all context needed for skill generation.
+///
+/// # Panics
+///
+/// Does not panic in practice: the inferred description is never blank and never over
+/// [`MAX_SKILL_DESCRIPTION_LENGTH`] characters.
 ///
 /// # Examples
 ///
@@ -107,10 +118,18 @@ pub fn build_skill_context(
         &WorkflowPaths::new(server_id, servers_dir),
     );
 
+    let server_description = infer_server_description(tools).map(|text| {
+        #[expect(
+            clippy::expect_used,
+            reason = "describe_categories bounds the text and it is never blank"
+        )]
+        SkillDescription::new(&text).expect("an inferred description is valid")
+    });
+
     GenerateSkillResult {
         server_id: server_id.clone(),
         skill_name,
-        server_description: infer_server_description(tools),
+        server_description,
         categories,
         tool_count,
         example_tools,
@@ -531,7 +550,8 @@ fn infer_server_description(tools: &[ParsedToolFile]) -> Option<String> {
         .collect();
 
     if categories.is_empty() {
-        return Some(format!("MCP server with {} tools", tools.len()));
+        let tool_count = counted(tools.len(), "tool", "tools");
+        return Some(format!("MCP server with {tool_count}"));
     }
 
     let category_list: Vec<_> = categories.iter().map(String::as_str).collect();
@@ -554,13 +574,16 @@ fn describe_categories(categories: &[&str], tool_count: usize) -> String {
     let describe = |listed: usize| {
         let names = categories[..listed].join(", ");
         let rest = categories.len() - listed;
-        let noun = if rest == 1 { "category" } else { "categories" };
         let covered = match (listed, rest) {
             (_, 0) => names,
-            (0, _) => format!("{rest} {noun} of"),
-            _ => format!("{names} and {rest} more {noun} of"),
+            (0, _) => format!("{} of", counted(rest, "category", "categories")),
+            _ => format!(
+                "{names} and {} of",
+                counted(rest, "more category", "more categories")
+            ),
         };
-        format!("MCP server for {covered} operations ({tool_count} tools)")
+        let tools = counted(tool_count, "tool", "tools");
+        format!("MCP server for {covered} operations ({tools})")
     };
     (1..=candidates)
         .rev()
@@ -623,9 +646,9 @@ fn build_generation_prompt(
 
     for category in categories {
         untrusted_metadata.push_str(&format!(
-            "#### {} ({} tools)\n",
+            "#### {} ({})\n",
             category.display_name,
-            category.tools.len()
+            counted(category.tools.len(), "tool", "tools")
         ));
 
         for tool in &category.tools {

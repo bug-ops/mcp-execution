@@ -69,3 +69,33 @@ fn skill_refuses_a_servers_directory_it_cannot_name_before_writing() {
         "nothing may be written"
     );
 }
+
+#[test]
+fn skill_names_a_custom_servers_directory_with_an_at_inside_a_component() {
+    if !require_node("skill_names_a_custom_servers_directory_with_an_at_inside_a_component") {
+        return;
+    }
+    let sb = Sandbox::new();
+    let custom = sb.root.join("jdoe@corp.example.com").join("servers");
+    let argument = custom.display().to_string();
+    generate_into(&sb, &argument);
+
+    let out = sb.cli(&["skill", "--server", "fixture", "--servers-dir", &argument]);
+
+    assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
+    let text = std::fs::read_to_string(sb.skills.join("fixture").join("SKILL.md")).unwrap();
+    let catalog = custom.join("fixture").join("catalog.ts");
+    assert!(text.contains(&format!("`{}`", catalog.display())), "{text}");
+}
+
+#[test]
+fn skill_help_states_which_servers_directories_are_refused() {
+    let sb = Sandbox::new();
+
+    let out = sb.cli(&["skill", "--help"]);
+
+    assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
+    let help = out.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("single quote"), "{help}");
+    assert!(help.contains("mention"), "{help}");
+}

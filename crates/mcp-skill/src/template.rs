@@ -12,10 +12,10 @@ use mcp_execution_core::metadata::CATALOG_FILE_NAME;
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::context::skill_field;
+use crate::context::{counted, skill_field};
 use crate::inert::{first_command_form, first_mention_form, first_placeholder};
 use crate::parser::frontmatter_block;
-use crate::types::{GenerateSkillResult, ServersDirText};
+use crate::types::{GenerateSkillResult, ServersDirText, SkillDescription};
 
 /// Errors that can occur during template rendering.
 ///
@@ -250,14 +250,15 @@ impl Frontmatter<'_> {
 #[derive(Serialize)]
 struct Listing<'a> {
     categories: Vec<ListedCategory<'a>>,
-    more_categories: usize,
+    /// `None` when every category is listed.
+    more_categories: Option<String>,
 }
 
 /// One category line of the bounded listing.
 #[derive(Serialize)]
 struct ListedCategory<'a> {
     display_name: &'a str,
-    tool_count: usize,
+    tool_count_text: String,
     tools: Vec<ListedTool<'a>>,
     more_tools: usize,
 }
@@ -277,7 +278,7 @@ impl<'a> Listing<'a> {
             .take(MAX_LISTED_CATEGORIES)
             .map(|category| ListedCategory {
                 display_name: &category.display_name,
-                tool_count: category.tools.len(),
+                tool_count_text: counted(category.tools.len(), "tool", "tools"),
                 tools: category
                     .tools
                     .iter()
@@ -293,12 +294,14 @@ impl<'a> Listing<'a> {
                     .saturating_sub(MAX_LISTED_TOOLS_PER_CATEGORY),
             })
             .collect();
+        let unlisted = context
+            .categories
+            .len()
+            .saturating_sub(MAX_LISTED_CATEGORIES);
         Self {
             categories,
-            more_categories: context
-                .categories
-                .len()
-                .saturating_sub(MAX_LISTED_CATEGORIES),
+            more_categories: (unlisted > 0)
+                .then(|| counted(unlisted, "more category", "more categories")),
         }
     }
 }
@@ -341,9 +344,8 @@ impl<'a> Listing<'a> {
 /// # Panics
 ///
 /// Does not panic in practice: `serde_json::to_value` is infallible for
-/// `GenerateSkillResult` because all fields are standard Rust types with
-/// derived `Serialize` implementations, and `Frontmatter::to_yaml_block` is
-/// likewise infallible for the same reason.
+/// `GenerateSkillResult` because every field serializes to strings, numbers and
+/// lists of them, and `Frontmatter::to_yaml_block` is likewise infallible.
 ///
 /// # Errors
 ///
@@ -386,23 +388,22 @@ pub fn render_skill_md(
     };
     #[expect(
         clippy::expect_used,
-        reason = "GenerateSkillResult holds only primitive and std types, so to_value cannot fail"
+        reason = "GenerateSkillResult serializes to strings, numbers and lists, so it cannot fail"
     )]
     let mut value =
         serde_json::to_value(context).expect("GenerateSkillResult serialization is infallible");
 
-    let default_description = format!(
-        "{} MCP server tools ({} tools)",
-        context.server_id, context.tool_count
-    );
+    let tool_count_text = counted(context.tool_count, "tool", "tools");
+    let default_description = format!("{} MCP server tools ({tool_count_text})", context.server_id);
     let frontmatter = Frontmatter {
         name: &context.skill_name,
         description: context
             .server_description
-            .as_deref()
-            .unwrap_or(&default_description),
+            .as_ref()
+            .map_or(default_description.as_str(), SkillDescription::as_str),
         allowed_tools: load.as_ref().map(|load| load.allowed_tool.as_str()),
     };
+    value["tool_count_text"] = tool_count_text.into();
     value["load_line"] = load
         .as_ref()
         .map_or(serde_json::Value::Null, |load| load.line.as_str().into());
@@ -470,11 +471,15 @@ mod tests {
     use mcp_execution_core::{ServerId, ServerSlug};
     use std::assert_matches;
 
+    fn description(text: &str) -> SkillDescription {
+        SkillDescription::new(text).unwrap()
+    }
+
     fn create_test_context() -> GenerateSkillResult {
         GenerateSkillResult {
             server_id: ServerSlug::new("test").unwrap(),
             skill_name: "test-progressive".to_string(),
-            server_description: Some("Test server".to_string()),
+            server_description: Some(description("Test server")),
             categories: vec![SkillCategory {
                 name: "test".to_string(),
                 display_name: "Test".to_string(),
@@ -705,7 +710,7 @@ mod tests {
     fn test_render_skill_md_yaml_frontmatter_safe() {
         // S3: malicious server_description must not inject YAML keys or corrupt frontmatter.
         let mut context = create_test_context();
-        context.server_description = Some("GitHub: issues & CI\nname: injected".to_string());
+        context.server_description = Some(description("GitHub: issues & CI\nname: injected"));
 
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
@@ -723,7 +728,7 @@ mod tests {
         // double-quoted scalar must escape. Delegating to `serde-saphyr` must close
         // that gap.
         let mut context = create_test_context();
-        context.server_description = Some("NUL:\u{0} BEL:\u{7} ESC:\u{1b} desc".to_string());
+        context.server_description = Some(description("NUL:\u{0} BEL:\u{7} ESC:\u{1b} desc"));
 
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
@@ -742,14 +747,14 @@ mod tests {
         // terminator; naively stripping "the" trailing newline from the emitter's
         // output silently drops it instead.
         let mut context = create_test_context();
-        context.server_description = Some("ends with newline\n".to_string());
+        context.server_description = Some(description("ends with newline\n"));
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         assert_frontmatter_safe(&md, "test-progressive", "ends with newline\n");
 
         // Also covers "keep" chomping, where multiple trailing newlines are all
         // semantically significant.
         let mut context = create_test_context();
-        context.server_description = Some("multiple trailing\n\n\n".to_string());
+        context.server_description = Some(description("multiple trailing\n\n\n"));
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         assert_frontmatter_safe(&md, "test-progressive", "multiple trailing\n\n\n");
     }
@@ -1015,7 +1020,7 @@ mod tests {
     fn a_frontmatter_value_with_a_triple_hyphen_is_not_rendered() {
         for value in ["---", "a---!`id`", "x----y", "before\n---\nafter"] {
             let mut context = create_test_context();
-            context.server_description = Some(value.to_string());
+            context.server_description = Some(description(value));
 
             assert_matches!(
                 render_skill_md(&context, CatalogInsertion::Static),

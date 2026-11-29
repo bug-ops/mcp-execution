@@ -6,144 +6,225 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.98-blue.svg)](https://github.com/bug-ops/mcp-execution)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-Skill generation for generated MCP tool SDKs. Generates Claude Code skill files (SKILL.md) from TypeScript tool files.
+Skill generation for generated MCP tool SDKs. Builds Claude Code skill files (`SKILL.md`) from the
+`_meta.json` metadata file that `mcp-execution-codegen` writes next to a server's TypeScript tools.
 
 ## Installation
 
 ```bash
-cargo add mcp-execution-skill
+cargo add mcp-execution-skill mcp-execution-core
+cargo add tokio --features macros,rt,fs,io-util
 ```
 
-> [!IMPORTANT]
-> Requires Rust 1.98 or later.
+**Important:** Requires Rust 1.98 or later.
 
 ## Usage
 
-```rust
-use mcp_execution_core::ServerSlug;
-use mcp_execution_skill::{scan_tools_directory, build_skill_context};
-use std::path::Path;
+Scan a generated server directory, build the context and render the skill. Paths are used as given,
+so resolve the default `~/.claude` directories with `mcp-execution-core` rather than writing `~`
+yourself.
 
-#[tokio::main]
+```rust,no_run
+use mcp_execution_core::{ServerId, ServerSlug, ServersDir, SkillsDir};
+use mcp_execution_skill::{
+    CatalogInsertion, build_skill_context, render_skill_md, resolve_skill_output_path,
+    scan_tools_directory,
+};
+use tokio::io::AsyncWriteExt as _;
+
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Scan TypeScript tool files from generated server directory
-    let tools = scan_tools_directory(Path::new("~/.claude/servers/github")).await?;
+    let slug = ServerSlug::new("github")?;
+    let server_dir = ServersDir::resolve(None)?.server(&ServerId::from(slug.clone()));
+    let scan = scan_tools_directory(&server_dir).await?;
 
-    // Build skill generation context
-    let server_id = ServerSlug::new("github")?;
-    let context = build_skill_context(&server_id, &tools.tools, None, None, None);
+    let mut context = build_skill_context(&slug, &scan.tools, None, None, None);
+    context.warnings.extend(scan.warnings);
+    for warning in &context.warnings {
+        eprintln!("warning: {warning}");
+    }
 
-    // Use context.generation_prompt with LLM to generate SKILL.md
-    println!("Skill: {}", context.skill_name);
-    println!("Tools: {}", context.tool_count);
-    println!("Prompt:\n{}", context.generation_prompt);
-
+    let skill = render_skill_md(&context, CatalogInsertion::Static)?;
+    let path = resolve_skill_output_path(SkillsDir::resolve(None)?.as_path(), &slug, None).await?;
+    // Fails instead of replacing an existing skill.
+    let mut file = tokio::fs::File::create_new(&path).await?;
+    file.write_all(skill.as_bytes()).await?;
+    file.flush().await?;
+    println!("{} tools written to {}", context.tool_count, path.display());
     Ok(())
 }
 ```
 
-> [!TIP]
-> For optimal results, use the MCP server (`mcp-execution-server`) for skill generation. It leverages LLM capabilities to summarize tool descriptions, resulting in more concise skill files.
+`render_skill_md` needs no language model. For a hand-written or model-written skill, use
+`context.generation_prompt` instead.
 
 ## Features
 
-- **JSDoc Parsing** - Extract metadata (`@tool`, `@server`, `@category`, `@keywords`) from TypeScript files
-- **Context Building** - Structure tool information into categories for skill generation
-- **Template Rendering** - Generate prompts using pre-compiled Handlebars templates
-- **Async Directory Scanning** - Non-blocking file operations via `tokio::fs`
+- **Metadata scan** - `scan_tools_directory` reads `_meta.json` and checks that each listed tool has
+  its `.ts` file. A `.ts` file the metadata does not list is left out and reported as a warning
+- **Context building** - `build_skill_context` groups tools by category and picks examples
+- **Direct rendering** - `render_skill_md` produces the final `SKILL.md`
+- **Validation** - `extract_skill_metadata` checks a `SKILL.md` before it is saved
+- **Inert text** - server metadata and use-case hints are rewritten so that a host loading the skill
+  does not act on them. A caller-set description is not rewritten
+- **Saved scripts** - the `scripts` module validates, stores, lists and checks scripts kept next to a
+  skill. It never runs them
 
 ## Architecture
 
+```text
+_meta.json -> scan_tools_directory -> build_skill_context -> GenerateSkillResult
+GenerateSkillResult -> render_skill_md -> SKILL.md
+GenerateSkillResult.generation_prompt -> language model -> SKILL.md
 ```
-TypeScript Files → Parser → Context Builder → Template Renderer → SKILL.md Prompt
-```
-
-1. **Parser** (`parser.rs`) - Extracts JSDoc metadata using pre-compiled regexes
-2. **Context Builder** (`context.rs`) - Groups tools by category, generates examples
-3. **Template Renderer** (`template.rs`) - Renders Handlebars prompt template
 
 ## Examples
 
-### Parse a Single Tool File
+### Set the Description and Hints
+
+By default the description is inferred from the tools. A `SkillDescription` is not blank and holds
+at most `MAX_SKILL_DESCRIPTION_LENGTH` (1024) characters. A description you set is written as given,
+and `render_skill_md` returns `TemplateError::NotInert` when a host would act on it. Use-case hints
+beyond the limits are dropped or truncated, and `warnings` says so.
 
 ```rust
-use mcp_execution_skill::parse_tool_file;
+use mcp_execution_core::ServerSlug;
+use mcp_execution_skill::{
+    CatalogInsertion, SkillDescription, build_skill_context, extract_skill_metadata,
+    render_skill_md,
+};
 
-let content = r#"
-/**
- * @tool create_issue
- * @server github
- * @category issues
- * @keywords create,issue,new
- * @description Create a new GitHub issue
- */
-"#;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let slug = ServerSlug::new("github")?;
+    let hints = ["managing pull requests".to_string(), "code review".to_string()];
+    let mut context = build_skill_context(&slug, &[], Some(&hints), None, None);
+    context.server_description = Some(SkillDescription::new("Work with GitHub repositories")?);
 
-let parsed = parse_tool_file(content, "createIssue.ts")?;
-assert_eq!(parsed.name, "create_issue");
-assert_eq!(parsed.category, Some("issues".to_string()));
+    let skill = render_skill_md(&context, CatalogInsertion::Static)?;
+    let metadata = extract_skill_metadata(&skill)?;
+    assert_eq!(metadata.description, "Work with GitHub repositories");
+    Ok(())
+}
 ```
 
-### Build Context with Hints
+A custom skill name is a `SkillName`. It must follow the Agent Skills `name` rule and, to be saved,
+equal the name of the skill's directory (`SkillName::in_directory`).
+
+### Insert the Catalog at Load Time
+
+`CatalogInsertion::AtLoad` makes the skill ask the host to insert the tool catalog when it loads.
+Such a skill holds a load-time command, so `extract_skill_metadata` refuses it.
 
 ```rust
-use mcp_execution_skill::build_skill_context;
+use mcp_execution_core::ServerSlug;
+use mcp_execution_skill::{CatalogInsertion, build_skill_context, render_skill_md};
 
-// Add use-case hints for better context
-let hints = vec!["managing pull requests".to_string(), "code review".to_string()];
-let context = build_skill_context(&server_id, &tools.tools, Some(&hints), None, None);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let slug = ServerSlug::new("github")?;
+    let context = build_skill_context(&slug, &[], None, None, None);
 
-println!("Categories: {:?}", context.categories.len());
+    let skill = render_skill_md(&context, CatalogInsertion::AtLoad)?;
+    assert!(skill.contains("mcp-execution-cli catalog --server=github"));
+    Ok(())
+}
 ```
 
 ### Name a Custom Servers Directory
 
 By default the skill and prompt name `~/.claude/servers`. For another directory, pass it as a
-`ServersDirText`, which refuses a path that cannot be written verbatim:
+`ServersDirText`. The path is written verbatim, so one that cannot be is refused: it must be
+absolute, UTF-8, at most 500 characters, and free of control characters, backticks, single quotes
+(`'` or U+2018 to U+201B), `---` and host placeholders. An `@` a skill host would read as a mention
+is refused.
 
-```rust
-use mcp_execution_skill::ServersDirText;
+```rust,no_run
+use mcp_execution_core::ServerSlug;
+use mcp_execution_skill::{ServersDirText, build_skill_context, scan_tools_directory};
+use std::path::Path;
 
-let dir = ServersDirText::new(Path::new("/srv/mcp servers"))?;
-let context = build_skill_context(&server_id, &tools.tools, None, None, Some(&dir));
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Path::new("/srv/mcp servers");
+    let dir = ServersDirText::new(root)?;
+    let slug = ServerSlug::new("github")?;
+    let scan = scan_tools_directory(&root.join(slug.as_str())).await?;
+
+    let context = build_skill_context(&slug, &scan.tools, None, None, Some(&dir));
+    println!("{}", context.generation_prompt);
+    Ok(())
+}
 ```
+
+A custom directory cannot be combined with `CatalogInsertion::AtLoad`. It is kept when a
+`GenerateSkillResult` is serialized, as the `servers_dir` key, and checked again on deserialization.
+Whether a path is absolute depends on the platform, so a value with a custom directory may not
+deserialize on a different one.
 
 ## Types
 
 | Type | Description |
 |------|-------------|
-| `ParsedToolFile` | Metadata extracted from TypeScript file |
-| `ParsedParameter` | TypeScript parameter information |
+| `ScanResult` | Parsed tools and non-fatal scan warnings |
+| `ParsedToolFile` | Metadata of one tool |
+| `ParsedParameter` | Metadata of one tool parameter |
+| `GenerateSkillResult` | Context for rendering or prompting |
 | `SkillCategory` | Tools grouped by category |
-| `SkillTool` | Tool metadata for skill generation |
-| `GenerateSkillResult` | Complete context for SKILL.md generation |
+| `SkillTool` | Tool entry of a category |
+| `SkillName` | Validated skill name |
+| `SkillDescription` | Validated skill description |
+| `ServersDirText` | Servers directory that a skill can name verbatim |
+| `CatalogInsertion` | How the skill gives its reader the tool catalog |
+| `SkillMetadata` | Name, description and counts read from a `SKILL.md` |
 
 ## Error Handling
 
-```rust
-use mcp_execution_skill::{ParseError, ScanError};
+| Error | Returned by |
+|-------|-------------|
+| `ScanError` | `scan_tools_directory` |
+| `TemplateError` | `render_skill_md`, `ensure_no_delimiter` |
+| `SkillMetadataError` | `extract_skill_metadata` |
+| `SkillNameError` | `SkillName::new` |
+| `SkillDirectoryMismatch` | `SkillName::in_directory` |
+| `SkillDescriptionError` | `SkillDescription::new` |
+| `ServersDirTextError` | `ServersDirText::new` |
+| `OutputPathError` | `resolve_skill_output_path` |
+| `scripts::ScriptError` | `scripts::parse_header`, `scripts::save`, `scripts::list` |
 
-// ParseError - JSDoc parsing failures
-// ScanError - Directory scanning issues (permissions, limits)
+```rust,no_run
+use mcp_execution_skill::{ScanError, scan_tools_directory};
+use std::path::Path;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), ScanError> {
+    match scan_tools_directory(Path::new("/srv/servers/github")).await {
+        Ok(scan) => println!("{} tools", scan.tools.len()),
+        Err(ScanError::MissingMetadata { path }) => eprintln!("regenerate the server: {path}"),
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
 ```
 
 ## Security
 
-> [!NOTE]
-> Built-in DoS protection for untrusted input.
+Server metadata is treated as untrusted input.
 
-- **File Size Limit** - Max 1MB per file
-- **File Count Limit** - Max 500 files per directory
-- **Path Validation** - Only scans `.ts` files, excludes `_runtime/`
+- **Metadata size** - `_meta.json` is limited to `MAX_FILE_SIZE` (1 MiB)
+- **Tool count** - at most `MAX_TOOL_FILES` (1000) tools
+- **Regular files only** - a `_meta.json` that is a link, FIFO or directory is refused
+- **Frontmatter** - at most `MAX_FRONTMATTER_SIZE` (8 KiB); keys that change what a host may do are
+  refused
+- **Output confinement** - `resolve_skill_output_path` keeps a caller-supplied path inside the
+  server's skill directory
 
 ## Related Crates
 
 This crate is part of the [mcp-execution](https://github.com/bug-ops/mcp-execution) workspace:
 
-- [`mcp-execution-core`](../mcp-core) - Foundation types and traits
-- [`mcp-execution-codegen`](../mcp-codegen) - TypeScript code generation
-- [`mcp-execution-files`](../mcp-files) - Virtual filesystem
-- [`mcp-execution-cli`](../mcp-cli) - CLI with `skill` command
+- [`mcp-execution-core`](https://crates.io/crates/mcp-execution-core) - Foundation types and traits
+- [`mcp-execution-codegen`](https://crates.io/crates/mcp-execution-codegen) - TypeScript code generation
+- [`mcp-execution-files`](https://crates.io/crates/mcp-execution-files) - Virtual filesystem
+- [`mcp-execution-cli`](https://crates.io/crates/mcp-execution-cli) - CLI with the `skill` command
 
 ## MSRV Policy
 

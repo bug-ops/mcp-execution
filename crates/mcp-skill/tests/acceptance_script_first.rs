@@ -167,7 +167,6 @@ fn servers_dir_text_accepts_only_paths_that_can_be_written_verbatim() {
         "a\u{2019}b",
         "a\u{201A}b",
         "a\u{201B}b",
-        "@scope",
         "$1",
         "a---b",
         "a !`id`",

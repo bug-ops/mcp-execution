@@ -493,7 +493,8 @@ output file unless `--overwrite`.
 `run --servers-dir '<dir>' script.ts` ([[../skill/spec]] §6). The written form is the resolved directory (a leading `~`
 expanded) made absolute with `std::path::absolute`; symlinks are not resolved, and the path is not canonicalized
 (which would give a `\\?\` form on Windows). A directory that cannot be written verbatim (`ServersDirText`) is
-`CoreError::InvalidArgument` (exit 2) before anything is written. Without the option the output is unchanged.
+`CoreError::InvalidArgument` (exit 2) before anything is written; an `@` a skill host would read as a mention is
+refused (#725), and the `--servers-dir` help says so. Without the option the output is unchanged.
 
 `prepare_skill_context` validates a custom `skill_name` (if any) via
 `SkillName::new` up front, then passes it straight into
@@ -1197,6 +1198,8 @@ it.
   reads `<servers-dir>/<server>/_meta.json`, default `~/.claude/servers`, through `read_generated_metadata_async`: a missing
   sidecar is exit 1, a schema-version mismatch exit 2, a symlinked sidecar refused. `--skills-dir` and `--servers-dir` expand
   a leading `~` (section 3).
+- Both judge a script on the opened file with a bounded read (#721, [[../skill/spec]] §13). On Windows reparse points
+  are refused, so a cloud placeholder or deduplicated script is `unreadable`.
 
 ### Run marker, pipe descriptor and Windows binary resolution (D25)
 

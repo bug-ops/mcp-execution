@@ -7,12 +7,13 @@
     reason = "test, bench and example code may panic on failure"
 )]
 
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use mcp_execution_core::{ServerId, ServerSlug};
 use mcp_execution_skill::{
-    CatalogInsertion, ParsedParameter, ParsedToolFile, build_skill_context, extract_skill_metadata,
-    render_skill_md, to_inert_skill_text,
+    CatalogInsertion, ParsedParameter, ParsedToolFile, ServersDirText, build_skill_context,
+    extract_skill_metadata, render_skill_md, to_inert_skill_text,
 };
 use regex::Regex;
 
@@ -637,4 +638,93 @@ fn a_render_holds_no_document_mention() {
         }
     }
     assert_none(&failures);
+}
+
+/// A servers directory that is absolute on the host running the test.
+fn servers_dir(name: &str) -> PathBuf {
+    let root = if cfg!(windows) { r"C:\srv" } else { "/srv" };
+    PathBuf::from(root).join(name)
+}
+
+/// The static render naming the directory `name`, or `None` when the directory is refused.
+fn render_naming(name: &str) -> Option<String> {
+    let text = ServersDirText::new(&servers_dir(name)).ok()?;
+    let context = build_skill_context(
+        &ServerSlug::new("acme").unwrap(),
+        &[tool("thing")],
+        None,
+        None,
+        Some(&text),
+    );
+    Some(render_skill_md(&context, CatalogInsertion::Static).unwrap())
+}
+
+#[test]
+fn a_servers_directory_is_refused_only_for_an_at_that_is_a_mention() {
+    for name in [
+        "jdoe@corp.example.com/servers",
+        "@scope",
+        "a/@b",
+        "a.@b",
+        "(@b)",
+    ] {
+        let Some(rendered) = render_naming(name) else {
+            panic!("{name:?} is refused");
+        };
+
+        let dir = servers_dir(name).display().to_string();
+        assert!(rendered.contains(&dir), "{name:?}: {rendered}");
+        let body = host_split(&rendered).1;
+        assert_eq!(host_references(body), Vec::<&str>::new(), "{name:?}");
+        assert!(!has_document_mention(body), "{name:?}");
+        extract_skill_metadata(&rendered).unwrap();
+    }
+    for name in [
+        "a @b",
+        "a\u{3000}@b",
+        "a\u{3002}@b",
+        "a\u{3001}@b",
+        "a\u{FF1F}@b",
+        "a\u{FF01}@b",
+        "a@[b](claude-ref:a \"t\")",
+        "@[x]",
+    ] {
+        assert!(render_naming(name).is_none(), "{name:?} is accepted");
+    }
+}
+
+#[test]
+fn no_accepted_servers_directory_names_anything_the_host_would_attach() {
+    const PARTS: &[&str] = &[
+        "@", "a", " ", "/", ".", "(", "[", "]", "\"", "\u{3002}", "\u{FF01}",
+    ];
+    let mut accepted_with_at = 0_usize;
+    let mut failures = Vec::new();
+    for first in PARTS {
+        for second in PARTS {
+            for third in PARTS {
+                let name = format!("x{first}{second}{third}y");
+                let Some(rendered) = render_naming(&name) else {
+                    continue;
+                };
+                accepted_with_at += usize::from(name.contains('@'));
+                let body = host_split(&rendered).1;
+                if !host_references(body).is_empty() || has_document_mention(body) {
+                    failures.push(name);
+                }
+            }
+        }
+    }
+    assert!(accepted_with_at > 0, "no path holding '@' is accepted");
+    assert_none(&failures);
+}
+
+#[test]
+fn the_refusal_names_what_is_refused() {
+    let message = ServersDirText::new(&servers_dir("it's"))
+        .unwrap_err()
+        .to_string();
+
+    assert!(message.contains("single quote"), "{message}");
+    assert!(message.contains("mention"), "{message}");
 }
