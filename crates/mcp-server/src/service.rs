@@ -27,8 +27,8 @@ use mcp_execution_files::FilesBuilder;
 use mcp_execution_introspector::{Introspector, ToolInfo};
 use mcp_execution_skill::{
     GenerateSkillParams, MAX_TOOL_FILES, OutputPathError, SaveSkillParams, SaveSkillResult,
-    ScanError, SkillName, build_skill_context, extract_skill_metadata, resolve_skill_output_path,
-    scan_tools_directory, skill_directory_name,
+    ScanError, SkillName, build_skill_context, ensure_no_delimiter, extract_skill_metadata,
+    resolve_skill_output_path, scan_tools_directory, skill_directory_name,
 };
 use rmcp::handler::server::ServerHandler;
 use rmcp::handler::server::tool::ToolRouter;
@@ -858,6 +858,11 @@ impl GeneratorService {
         ct: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         tracing::Span::current().record("server_id", tracing::field::display(&params.server_id));
+
+        // `save_skill` accepts no `---` in the frontmatter, so no skill for such an id can be
+        // saved. A custom skill name must equal the id, which covers it too.
+        ensure_no_delimiter(params.server_id.as_str())
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
 
         let servers_dir =
             ServersDir::resolve(params.servers_dir).map_err(|error| home_dir_error(&error))?;
@@ -4578,6 +4583,27 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn test_generate_skill_refuses_a_server_id_with_a_triple_hyphen() {
+        let service = GeneratorService::new();
+        let params = serde_json::from_value::<GenerateSkillParams>(serde_json::json!({
+            "server_id": ServerSlug::new("a---b").unwrap(),
+            "servers_dir": Some(PathBuf::from("/nonexistent/path")),
+        }))
+        .unwrap();
+
+        let err = service
+            .generate_skill(Parameters(params), CancellationToken::new())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            err.message,
+            mcp_execution_skill::TemplateError::DelimiterInName.to_string()
+        );
     }
 
     /// A pre-cancelled token must short-circuit `scan_tools_directory` rather

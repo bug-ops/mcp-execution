@@ -1183,7 +1183,7 @@ impl RmcpLogCap {
 
 The one statement of the `rmcp` log cap policy, free of `tracing` types, so `mcp-core` does not depend on
 `tracing-subscriber`. It is workspace-internal (`NFR-COM-032`): not part of the documented 1.0 API. `mcp-cli` uses
-`Info`, or `Warn` for the quiet profile of `call`, `run` and `helper`; `mcp-server` uses `Info`. The former
+`Info`, or `Warn` for the quiet profile of `call`, `run`, `catalog` and `helper`; `mcp-server` uses `Info`. The former
 `log_filter` module (`cap_rmcp_log_level`) and the `tracing-filter` feature were removed (#678).
 
 The cap is a second filter combined with the base filter by logical AND, so it only lowers verbosity.
@@ -1191,7 +1191,8 @@ The cap is a second filter combined with the base filter by logical AND, so it o
 `base_filter` that starts with `rmcp::` and has no span or field part, comma-joined. Those repeated directives keep
 their targets exempt from the cap; an `rmcp::` directive with a span or field part is not repeated, so the cap applies
 to it. Each binary parses the result into a `Targets` filter and replaces the `trace` default with the base filter's
-max level hint, so the cap does not raise the subscriber's max level for targets outside `rmcp`.
+max level hint, and lowers every level of the parsed cap to that hint, so the cap does not raise the combined
+subscriber's max level hint at any base level (#713).
 
 ### Untrusted-text vectors (#624)
 

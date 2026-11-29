@@ -131,11 +131,13 @@ fn log_filter(env: Option<EnvFilter>) -> Result<(EnvFilter, Targets)> {
     let cap = RmcpLogCap::Info
         .cap_filter_directives(&base.to_string())
         .parse::<Targets>()?;
-    // Rebuilt because replacing the `trace` default in place would keep the max level at `trace`.
+    // Rebuilt and clamped: any cap level above the base's would raise the combined max level hint.
+    let hint = base.max_level_hint().unwrap_or(LevelFilter::TRACE);
     let cap = cap
         .into_iter()
+        .map(|(target, level)| (target, level.min(hint)))
         .collect::<Targets>()
-        .with_default(base.max_level_hint().unwrap_or(LevelFilter::TRACE));
+        .with_default(hint);
     Ok((base, cap))
 }
 
@@ -1888,7 +1890,12 @@ mod tests {
         use tracing::Subscriber as _;
         use tracing::level_filters::LevelFilter;
 
-        for (env, expected) in [("info", LevelFilter::INFO), ("debug", LevelFilter::DEBUG)] {
+        for (env, expected) in [
+            ("error", LevelFilter::ERROR),
+            ("warn", LevelFilter::WARN),
+            ("info", LevelFilter::INFO),
+            ("debug", LevelFilter::DEBUG),
+        ] {
             let env = tracing_subscriber::EnvFilter::new(env);
             let (filter, rmcp_cap) = super::log_filter(Some(env)).unwrap();
             let subscriber = tracing_subscriber::registry().with(filter).with(rmcp_cap);

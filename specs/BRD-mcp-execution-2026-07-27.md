@@ -37,7 +37,7 @@ related:
 > Sections marked **Planned** or **Direction (adopted 2026-11-24)** record a
 > maintainer-accepted direction and its tracking issues; FR-030 to FR-046 were
 > implemented in the script-first work (see the SRS and the block specs for the
-> deferrals: load-time catalog insertion, `--restrict` on Windows, the host
+> deferrals: `--restrict` on Windows with Node.js 25 or later, the host
 > code-mode investigation). Requirements FR-001 to FR-029 describe the
 > pre-existing system.
 

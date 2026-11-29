@@ -13,8 +13,8 @@ use mcp_execution_core::Error as CoreError;
 use mcp_execution_core::ServerSlug;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_skill::{
-    GenerateSkillResult, ParsedToolFile, ScanResult, SkillName, build_skill_context,
-    render_skill_md, scan_tools_directory, skill_directory_name,
+    CatalogInsertion, GenerateSkillResult, ParsedToolFile, ScanResult, SkillName, TemplateError,
+    build_skill_context, render_skill_md, scan_tools_directory, skill_directory_name,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -54,29 +54,37 @@ struct SkillWriteResult {
 /// * `skill_name` - Custom skill name (default: {server})
 /// * `hints` - Use case hints for skill generation
 /// * `overwrite` - Whether to overwrite existing SKILL.md file
+/// * `catalog` - How the skill gives its reader the tool catalog
 /// * `output_format` - Output format (json, text, pretty)
 ///
 /// # Errors
 ///
 /// Returns an error if:
 /// - Server ID format is invalid
+/// - `catalog` is [`CatalogInsertion::AtLoad`] together with a custom `servers_dir`, which the
+///   inserted command would not read
 /// - Servers directory does not exist
 /// - Server subdirectory does not exist
 /// - Path traversal detected
 /// - TypeScript files cannot be scanned
+/// - The server id or skill name holds `---`, or the skill cannot be rendered
 ///
 /// # Side Effects
 ///
-/// When no custom `--output` is given, resolving the confined default path creates and
-/// confines the `{server}/` segment directory under the skills directory *before* the
-/// `--overwrite` check and before rendering - unavoidably, since that resolution is what the
-/// `--overwrite` check itself runs against. A refused (existing file, no `--overwrite`) or
-/// otherwise failed run can therefore leave an empty `{server}/` directory behind - the same
-/// side effect `save_skill`'s own default-path resolution has. A custom `--output` path has no
-/// such side effect: its parent directory is created only after the `--overwrite` gate and
-/// rendering succeed, matching this command's behavior before issue #501.
+/// The skill is rendered first, so a server id or skill name holding `---`, or a failed render,
+/// leaves nothing behind. When no custom `--output` is given, resolving the confined default path
+/// then creates and confines the `{server}/` segment directory under the skills directory *before*
+/// the `--overwrite` check - unavoidably, since that resolution is what the check runs against. A
+/// run refused there (existing file, no `--overwrite`) or failing later can therefore leave an
+/// empty `{server}/` directory behind - the same side effect `save_skill`'s own default-path
+/// resolution has. A custom `--output` path has no such side effect: its parent directory is
+/// created only after the `--overwrite` gate passes.
 // One argument per CLI flag; clap already destructures flags for us, and grouping them into a
 // struct would only benefit this function, not caller ergonomics.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per CLI flag of the command"
+)]
 pub async fn run(
     server: String,
     servers_dir: Option<PathBuf>,
@@ -84,6 +92,7 @@ pub async fn run(
     skill_name: Option<String>,
     hints: Vec<String>,
     overwrite: bool,
+    catalog: CatalogInsertion,
     output_format: OutputFormat,
 ) -> Result<ExitCode> {
     debug!("Generating skill for server: {}", server);
@@ -92,7 +101,17 @@ pub async fn run(
     debug!("Skill name: {:?}", skill_name);
     debug!("Hints: {:?}", hints);
     debug!("Overwrite: {}", overwrite);
+    debug!("Catalog: {:?}", catalog);
     debug!("Output format: {}", output_format);
+
+    // Refused before anything is resolved or written: the load-time command takes no directory,
+    // so it would silently show the catalog of the default one.
+    if catalog == CatalogInsertion::AtLoad && servers_dir.is_some() {
+        return Err(CoreError::InvalidArgument(
+            "--catalog at-load cannot be combined with --servers-dir".to_string(),
+        )
+        .into());
+    }
 
     // Step 1: Validate server ID
     // A malformed `server` id is a CLI-argument mistake, so this is wrapped
@@ -113,6 +132,14 @@ pub async fn run(
         skill_name.as_deref(),
         output_path,
     )?;
+
+    // Rendered before any directory is created, so a refused server id or name writes nothing.
+    let rendered = render_skill_md(&context, catalog).map_err(|error| match error {
+        TemplateError::DelimiterInName => {
+            anyhow::Error::from(CoreError::InvalidArgument(error.to_string()))
+        }
+        other => anyhow::Error::from(other).context("failed to render SKILL.md template"),
+    })?;
 
     // See this function's own doc comment (`# Side Effects`) for why the default branch below
     // creates `{server}/` this early, and why the custom branch's own directory creation is
@@ -146,11 +173,8 @@ pub async fn run(
         );
     }
 
-    // Step 7: Render SKILL.md and write atomically.
-    let rendered = render_skill_md(&context).context("failed to render SKILL.md template")?;
-
-    // A custom `--output` path's parent directory is created only now, after the `--overwrite`
-    // gate and rendering above - matching this branch's pre-#501 behavior, where directory
+    // A custom `--output` path's parent directory is created only now, after the rendering and the
+    // `--overwrite` gate above - matching this branch's pre-#501 behavior, where directory
     // creation lived inside `write_skill_md` and so ran after both. Unlike the default branch,
     // nothing here needs to run earlier: `validate_output_path` already ran in
     // `prepare_skill_context`, and `output_path.exists()` above returns `false` regardless of
@@ -622,12 +646,44 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("path traversal"));
+    }
+
+    #[tokio::test]
+    async fn a_server_id_with_a_triple_hyphen_is_an_invalid_argument_and_writes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let server_dir = temp.path().join("a---b");
+        std::fs::create_dir(&server_dir).unwrap();
+        write_meta_sidecar(&server_dir, "a---b", "test");
+        let output = temp.path().join("out").join("SKILL.md");
+
+        let error = run(
+            "a---b".to_string(),
+            Some(temp.path().to_path_buf()),
+            Some(output.clone()),
+            None,
+            vec![],
+            false,
+            CatalogInsertion::Static,
+            OutputFormat::Json,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                error.downcast_ref::<CoreError>(),
+                Some(CoreError::InvalidArgument(_))
+            ),
+            "{error:?}"
+        );
+        assert!(!output.parent().unwrap().exists());
     }
 
     #[tokio::test]
@@ -639,6 +695,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -665,6 +722,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -693,6 +751,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -722,6 +781,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -759,6 +819,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -791,6 +852,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -849,6 +911,7 @@ mod tests {
             Some("github-advanced".to_string()),
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -974,6 +1037,7 @@ mod tests {
             Some(oversized_name),
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -1006,6 +1070,7 @@ mod tests {
             None,
             vec!["code review".to_string(), "CI/CD".to_string()],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -1044,6 +1109,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -1079,6 +1145,7 @@ mod tests {
             None,
             vec![],
             false, // no overwrite
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -1105,6 +1172,7 @@ mod tests {
             None,
             vec![],
             true, // overwrite
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -1132,6 +1200,7 @@ mod tests {
                 None,
                 vec![],
                 false,
+                CatalogInsertion::Static,
                 format,
             )
             .await;
@@ -1218,6 +1287,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;
@@ -1252,6 +1322,7 @@ mod tests {
             None,
             vec![],
             false,
+            CatalogInsertion::Static,
             OutputFormat::Json,
         )
         .await;

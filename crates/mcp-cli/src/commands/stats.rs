@@ -17,7 +17,7 @@ use super::common::{ServersDir, read_generated_metadata};
 use crate::cli::parse_server_id;
 
 /// Divisor of the token estimator: one token per four bytes (ADR-562, option A).
-const BYTES_PER_TOKEN_ESTIMATE: u64 = 4;
+pub(super) const BYTES_PER_TOKEN_ESTIMATE: u64 = 4;
 
 /// Options of the `stats` command.
 #[derive(Debug, Clone, Args)]

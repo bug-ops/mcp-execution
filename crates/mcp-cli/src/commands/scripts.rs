@@ -136,9 +136,15 @@ struct MissingToolOutput {
 }
 
 #[derive(Serialize)]
+struct InvalidScriptOutput {
+    file: String,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
 struct CheckOutput {
     missing_tools: Vec<MissingToolOutput>,
-    invalid_scripts: Vec<String>,
+    invalid_scripts: Vec<InvalidScriptOutput>,
 }
 
 impl From<&CheckReport> for CheckOutput {
@@ -155,7 +161,10 @@ impl From<&CheckReport> for CheckOutput {
             invalid_scripts: report
                 .invalid_scripts
                 .iter()
-                .map(|name| sanitize_untrusted_inline(name))
+                .map(|invalid| InvalidScriptOutput {
+                    file: sanitize_untrusted_inline(&invalid.file_name),
+                    reason: invalid.reason.code(),
+                })
                 .collect(),
         }
     }
@@ -179,8 +188,8 @@ async fn check(check_args: &CheckArgs, format: OutputFormat) -> Result<ExitCode>
     for missing in &output.missing_tools {
         println!("{}: missing tool {}", missing.script, missing.tool);
     }
-    for name in &output.invalid_scripts {
-        println!("{name}: invalid header");
+    for (shown, invalid) in output.invalid_scripts.iter().zip(&report.invalid_scripts) {
+        println!("{}: {}", shown.file, invalid.reason);
     }
     if report.is_clean() {
         println!("All saved scripts of '{}' are sound", args.server);

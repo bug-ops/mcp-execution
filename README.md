@@ -139,6 +139,20 @@ cat ~/.claude/servers/github/createIssue.ts
 
 `catalog.ts` is the cheap level to read first: one type-only signature per tool. Open a tool file only for a tool you need in full.
 
+### Generate a Skill
+
+```bash
+# Write ~/.claude/skills/github/SKILL.md from the generated package
+mcp-execution-cli skill --server github
+
+# Also insert the catalog each time the skill is loaded (default: --catalog static)
+mcp-execution-cli skill --server github --catalog at-load --overwrite
+```
+
+Text reported by the server stays data in the generated skill: nothing in it runs, is substituted or attaches a file when a host loads it. A server id or skill name containing `---` is refused.
+
+With `--catalog at-load` the skill asks the host to run `mcp-execution-cli catalog --server=github` on load and pre-approves exactly that command. The output is escaped and bounded, and a long catalog is cut between entries. The `mcp-execution-cli` on the host's `PATH` must be a version that has the `catalog` command: with an older install the command fails and the skill does not load. The option cannot be combined with `--servers-dir`. A host that refuses the command refuses to load the skill.
+
 ### Call One Tool
 
 ```bash
@@ -194,7 +208,7 @@ Optional checks and limits:
 | `--typecheck` | Runs `tsc --noEmit` first and exits 2 before node starts on a type error. Skipped with a note, and the script runs, when `tsc` is missing, when Node type definitions are not installed, or when the dependencies of the generated SDK are not installed (run `npm install` in the server directory to enable the check). Real type errors in your script still exit 2. |
 | `--dry-run` | Executes only the tools listed under `reads` in the policy file and skips every other call, rejecting it with `write_skipped`; the report lists the skipped writes and says the result is incomplete. |
 | `--policy FILE` | Policy file for `--dry-run`: JSON `{"reads":["github/list_issues"]}`. Default: `mcp-execution/policy.json` in the per-user config directory. The default policy is empty, so every call counts as a write. |
-| `--restrict` | Unix only. Limits file reads to the script, the servers directory and the run directory, and grants no file writes, child processes or workers. Network access is narrowed only on Node.js 25 and later. Windows refuses the flag with exit 2. |
+| `--restrict` | Limits file reads to the script, the servers directory and the run directory, and grants no file writes, child processes or workers. Network access is narrowed only on Node.js 25 and later. On Windows the flag needs Node.js below 25 (exit 2 otherwise), so network access is not narrowed there. |
 | `--save NAME` | Saves the script as a named recipe after it exits 0 (see below). `--overwrite` replaces an existing recipe. |
 
 > [!WARNING]
@@ -221,7 +235,7 @@ mcp-execution-cli scripts list --server github
 mcp-execution-cli scripts check --server github
 ```
 
-`scripts check` exits 5 when a saved script references a tool the server no longer has or has an invalid header, and changes nothing. `generate` and `skill` never touch the `scripts/` directory, and no command runs a saved script on its own. A skill holds at most 50 scripts of up to 64 KiB each.
+`scripts check` exits 5 when a saved script references a tool the server no longer has or is invalid (its name, its header or the file itself; `--format json` gives each one a `reason` of `invalid_name`, `invalid_header` or `unreadable`), and changes nothing. `generate` and `skill` never touch the `scripts/` directory, and no command runs a saved script on its own. A skill holds at most 50 scripts of up to 64 KiB each.
 
 ### Check for Drift
 

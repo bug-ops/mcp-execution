@@ -129,7 +129,7 @@ mcp-execution-cli run ~/scripts/triage.mts
 # 4. Optional checks before a run that changes things
 mcp-execution-cli run ~/scripts/triage.mts --typecheck
 mcp-execution-cli run ~/scripts/triage.mts --dry-run --policy ~/policy.json
-mcp-execution-cli run ~/scripts/triage.mts --restrict          # Unix only
+mcp-execution-cli run ~/scripts/triage.mts --restrict          # on Windows: Node.js below 25
 
 # 5. Keep a script that worked (it needs an `mcp-script` header), then find it again
 mcp-execution-cli run ~/scripts/triage.mts --save triage

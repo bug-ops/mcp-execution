@@ -6,10 +6,13 @@
 use std::sync::LazyLock;
 
 use handlebars::Handlebars;
-use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
+use mcp_execution_core::ServerSlug;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::context::skill_field;
+use crate::inert::{first_command_form, first_mention_form, first_placeholder};
+use crate::parser::frontmatter_block;
 use crate::types::GenerateSkillResult;
 
 /// Errors that can occur during template rendering.
@@ -22,6 +25,87 @@ pub enum TemplateError {
     /// Template rendering failed.
     #[error("template rendering failed: {0}")]
     RenderFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// The server id or skill name holds `---`, which would end the frontmatter early.
+    #[error("the server id and skill name must not contain '---'")]
+    DelimiterInName,
+
+    /// The rendered text still held something a host would act on.
+    #[error("rendered skill is not inert at line {line}")]
+    NotInert {
+        /// 1-based line of the first offending form.
+        line: usize,
+    },
+}
+
+/// Refuses a server id or skill name that holds `---`.
+///
+/// The host ends the frontmatter at the first `---`, so a skill carrying such a name can neither
+/// be rendered nor saved.
+///
+/// # Errors
+///
+/// Returns [`TemplateError::DelimiterInName`] when `name` holds `---`.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::ensure_no_delimiter;
+///
+/// assert!(ensure_no_delimiter("my-server").is_ok());
+/// assert!(ensure_no_delimiter("my---server").is_err());
+/// ```
+pub fn ensure_no_delimiter(name: &str) -> Result<(), TemplateError> {
+    if name.contains("---") {
+        return Err(TemplateError::DelimiterInName);
+    }
+    Ok(())
+}
+
+/// How a rendered `SKILL.md` gives its reader the tool catalog.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::ServerSlug;
+/// use mcp_execution_skill::{CatalogInsertion, build_skill_context, render_skill_md};
+///
+/// let server_id = ServerSlug::new("github").unwrap();
+/// let context = build_skill_context(&server_id, &[], None, None);
+///
+/// let at_load = render_skill_md(&context, CatalogInsertion::AtLoad).unwrap();
+/// assert!(at_load.contains("mcp-execution-cli catalog --server=github"));
+/// let fixed = render_skill_md(&context, CatalogInsertion::Static).unwrap();
+/// assert!(!fixed.contains("allowed-tools"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatalogInsertion {
+    /// Static text only: the skill points at the catalog file.
+    Static,
+    /// The skill also asks the host to insert the catalog when it loads.
+    ///
+    /// The result holds a load-time command, so it is not valid
+    /// [`extract_skill_metadata`](crate::extract_skill_metadata) content and cannot be saved
+    /// through `save_skill`.
+    AtLoad,
+}
+
+/// The one command an [`CatalogInsertion::AtLoad`] skill runs and the rule that pre-approves
+/// exactly it, both built from the validated server slug alone.
+struct LoadTimeCatalog {
+    line: String,
+    allowed_tool: String,
+}
+
+impl LoadTimeCatalog {
+    fn new(server_id: &ServerSlug) -> Self {
+        let command = format!("mcp-execution-cli catalog --server={server_id}");
+        Self {
+            line: format!("!`{command}`"),
+            allowed_tool: format!("Bash({command})"),
+        }
+    }
 }
 
 /// Embedded Handlebars template that renders SKILL.md directly (no LLM required).
@@ -62,7 +146,7 @@ static HANDLEBARS: LazyLock<Handlebars<'static>> = LazyLock::new(|| {
     hb
 });
 
-/// Whole shape of `SKILL.md`'s YAML frontmatter, serialized as a single unit so both
+/// Whole shape of `SKILL.md`'s YAML frontmatter, serialized as a single unit so all
 /// fields go through one `serde-saphyr` emitter pass (see [`render_skill_md`]).
 ///
 /// Field declaration order is emission order — `serde`'s struct serialization streams
@@ -73,6 +157,8 @@ static HANDLEBARS: LazyLock<Handlebars<'static>> = LazyLock::new(|| {
 struct Frontmatter<'a> {
     name: &'a str,
     description: &'a str,
+    #[serde(rename = "allowed-tools", skip_serializing_if = "Option::is_none")]
+    allowed_tools: Option<&'a str>,
 }
 
 impl Frontmatter<'_> {
@@ -105,7 +191,7 @@ impl Frontmatter<'_> {
         reason = "Frontmatter YAML serialization is infallible"
     )]
     fn to_yaml_block(&self) -> String {
-        // PANIC: serializing two `&str` fields to YAML has no fallible step (no
+        // PANIC: serializing `&str` fields to YAML has no fallible step (no
         // recursion, no I/O) — this cannot fail. `serde-saphyr`'s only
         // `Error::custom` call site in the serializer (`ser/serializer.rs:766`) is
         // caught locally with a quoting fallback (`:877`); its remaining
@@ -182,6 +268,10 @@ impl<'a> Listing<'a> {
 /// Tool descriptions are rendered with triple-stash (`{{{...}}}`) to avoid
 /// HTML-escaping characters such as `<`, `>`, and `&`.
 ///
+/// The output is checked as a whole: apart from the one trusted line of
+/// [`CatalogInsertion::AtLoad`], a loading host finds no command, placeholder or mention
+/// in it, and reads as frontmatter exactly the block written here.
+///
 /// The YAML frontmatter (`name`, `description`) is rendered separately from the rest
 /// of the template as one `Frontmatter` block via `Frontmatter::to_yaml_block`, so
 /// that special characters in either field — both are attacker-controlled MCP server
@@ -193,12 +283,13 @@ impl<'a> Listing<'a> {
 /// YAML-safe for the frontmatter above does not make a value safe as a single Markdown
 /// heading line: a value containing a newline could still open a new heading, fenced
 /// code block, or list item in the body. So the copy used for that heading is separately
-/// flattened with [`sanitize_untrusted_text`], the same defense already applied to tool
-/// names/descriptions/categories in [`crate::build_skill_context`] (issue #410).
+/// flattened and made inert, the same defense [`crate::build_skill_context`] applies to tool
+/// names, descriptions and categories (issue #410).
 ///
 /// # Arguments
 ///
 /// * `context` - Skill generation context from [`crate::build_skill_context`]
+/// * `catalog` - Whether the skill also inserts the catalog when it loads
 ///
 /// # Returns
 ///
@@ -218,18 +309,32 @@ impl<'a> Listing<'a> {
 /// mode is enabled, so a missing variable hard-fails instead of silently
 /// rendering an empty string.
 ///
+/// Returns [`TemplateError::DelimiterInName`] if the server id or skill name holds `---`.
+///
+/// Returns [`TemplateError::NotInert`] if `context` holds text a host would act on, which
+/// [`crate::build_skill_context`] never produces.
+///
 /// # Examples
 ///
 /// ```no_run
 /// use mcp_execution_core::ServerSlug;
-/// use mcp_execution_skill::{build_skill_context, render_skill_md};
+/// use mcp_execution_skill::{CatalogInsertion, build_skill_context, render_skill_md};
 ///
 /// let server_id = ServerSlug::new("github").unwrap();
 /// let context = build_skill_context(&server_id, &[], None, None);
-/// let md = render_skill_md(&context).unwrap();
+/// let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 /// assert!(md.starts_with("---\n"));
 /// ```
-pub fn render_skill_md(context: &GenerateSkillResult) -> Result<String, TemplateError> {
+pub fn render_skill_md(
+    context: &GenerateSkillResult,
+    catalog: CatalogInsertion,
+) -> Result<String, TemplateError> {
+    ensure_no_delimiter(context.server_id.as_str())?;
+    ensure_no_delimiter(&context.skill_name)?;
+    let load = match catalog {
+        CatalogInsertion::Static => None,
+        CatalogInsertion::AtLoad => Some(LoadTimeCatalog::new(&context.server_id)),
+    };
     #[expect(
         clippy::expect_used,
         reason = "GenerateSkillResult holds only primitive and std types, so to_value cannot fail"
@@ -247,8 +352,13 @@ pub fn render_skill_md(context: &GenerateSkillResult) -> Result<String, Template
             .server_description
             .as_deref()
             .unwrap_or(&default_description),
+        allowed_tools: load.as_ref().map(|load| load.allowed_tool.as_str()),
     };
-    value["frontmatter_yaml"] = serde_json::Value::String(frontmatter.to_yaml_block());
+    value["load_line"] = load
+        .as_ref()
+        .map_or(serde_json::Value::Null, |load| load.line.as_str().into());
+    let frontmatter_yaml = frontmatter.to_yaml_block();
+    value["frontmatter_yaml"] = serde_json::Value::String(frontmatter_yaml.clone());
     #[expect(
         clippy::expect_used,
         reason = "Listing holds only strings and counts, so to_value cannot fail"
@@ -263,16 +373,41 @@ pub fn render_skill_md(context: &GenerateSkillResult) -> Result<String, Template
     // (issue #410). Overriding just this key in `value` leaves the frontmatter's own
     // `context.skill_name` reference (built above from the original, unflattened string)
     // unaffected.
-    value["skill_name"] = serde_json::Value::String(sanitize_untrusted_text(
-        &context.skill_name,
-        MAX_UNTRUSTED_FIELD_LEN,
-    ));
+    value["skill_name"] = serde_json::Value::String(skill_field(&context.skill_name));
 
     let rendered = HANDLEBARS
         .render("skill-md", &value)
         .map_err(|error| TemplateError::RenderFailed(Box::new(error)))?;
     // Normalize CRLF → LF so output is consistent across platforms (Windows CI).
-    Ok(rendered.replace("\r\n", "\n"))
+    let rendered = rendered.replace("\r\n", "\n");
+    check_inert(&rendered, &frontmatter_yaml, load.as_ref())?;
+    Ok(rendered)
+}
+
+/// Refuses a render whose frontmatter a host would cut elsewhere, or in which it would find a
+/// command, placeholder or mention other than the trusted load-time line.
+fn check_inert(
+    rendered: &str,
+    frontmatter_yaml: &str,
+    load: Option<&LoadTimeCatalog>,
+) -> Result<(), TemplateError> {
+    let emitted = frontmatter_yaml
+        .strip_suffix('\n')
+        .unwrap_or(frontmatter_yaml);
+    if frontmatter_block(rendered).ok() != Some(emitted) {
+        return Err(TemplateError::NotInert { line: 1 });
+    }
+    // Only the last such line is the template's own; it is blanked so line numbers stay.
+    let others = load
+        .and_then(|load| rendered.rsplit_once(&format!("\n{}\n", load.line)))
+        .map(|(head, tail)| format!("{head}\n\n{tail}"));
+    let checked = others.as_deref().unwrap_or(rendered);
+    first_command_form(checked)
+        .into_iter()
+        .chain(first_placeholder(checked))
+        .chain(first_mention_form(checked))
+        .min()
+        .map_or(Ok(()), |line| Err(TemplateError::NotInert { line }))
 }
 
 #[cfg(test)]
@@ -280,6 +415,7 @@ mod tests {
     use super::*;
     use crate::types::{SkillCategory, SkillTool, ToolExample};
     use mcp_execution_core::{ServerId, ServerSlug};
+    use std::assert_matches;
 
     fn create_test_context() -> GenerateSkillResult {
         GenerateSkillResult {
@@ -318,7 +454,7 @@ mod tests {
     fn test_built_generation_prompt_names_the_commands_of_the_render() {
         let context =
             crate::build_skill_context(&ServerSlug::new("test").unwrap(), &[], None, None);
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         for command in [
             "mcp-execution-cli call --from-config test -- ",
@@ -332,7 +468,7 @@ mod tests {
     #[test]
     fn test_render_skill_md() {
         let context = create_test_context();
-        let result = render_skill_md(&context);
+        let result = render_skill_md(&context, CatalogInsertion::Static);
 
         match result {
             Ok(md) => {
@@ -354,7 +490,7 @@ mod tests {
         let mut context = create_test_context();
         context.use_case_hints = vec!["code review".to_string(), "CI/CD automation".to_string()];
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert!(md.contains("## Use Cases"), "{md}");
         assert!(md.contains("- code review"), "{md}");
@@ -368,7 +504,7 @@ mod tests {
     fn test_render_skill_md_without_hints_omits_use_cases_section() {
         let context = create_test_context();
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert!(!md.contains("## Use Cases"), "{md}");
     }
@@ -393,7 +529,7 @@ mod tests {
             None,
         );
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert!(md.contains("## Use Cases"), "{md}");
         // With no tools/categories, only the static H1 title, "## Use Cases", "## Workflow",
@@ -433,7 +569,7 @@ mod tests {
             None,
         );
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert!(!md.contains("## Use Cases"), "{md}");
     }
@@ -454,7 +590,7 @@ mod tests {
             }],
         }];
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         // Triple-stash in template must prevent HTML escaping.
         assert!(md.contains('&'), "& must not be HTML-escaped");
         assert!(md.contains('<'), "< must not be HTML-escaped");
@@ -515,7 +651,7 @@ mod tests {
         let mut context = create_test_context();
         context.server_description = Some("GitHub: issues & CI\nname: injected".to_string());
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert_frontmatter_safe(
             &md,
@@ -533,7 +669,7 @@ mod tests {
         let mut context = create_test_context();
         context.server_description = Some("NUL:\u{0} BEL:\u{7} ESC:\u{1b} desc".to_string());
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         assert_frontmatter_safe(
             &md,
@@ -551,14 +687,14 @@ mod tests {
         // output silently drops it instead.
         let mut context = create_test_context();
         context.server_description = Some("ends with newline\n".to_string());
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         assert_frontmatter_safe(&md, "test-progressive", "ends with newline\n");
 
         // Also covers "keep" chomping, where multiple trailing newlines are all
         // semantically significant.
         let mut context = create_test_context();
         context.server_description = Some("multiple trailing\n\n\n".to_string());
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         assert_frontmatter_safe(&md, "test-progressive", "multiple trailing\n\n\n");
     }
 
@@ -568,17 +704,12 @@ mod tests {
         // (it comes from the CLI's `--skill-name` flag / an MCP tool call argument) but
         // was not encoded at all before this fix — the old `yaml_quote` covered only
         // `server_description`, leaving `name:` fully injectable.
-        let attacks = [
-            "evil\ninjected: true",
-            "evil: value",
-            "x\n---\nbody",
-            "-leading dash",
-        ];
+        let attacks = ["evil\ninjected: true", "evil: value", "-leading dash"];
 
         for attack in attacks {
             let mut context = create_test_context();
             context.skill_name = attack.to_string();
-            let md = render_skill_md(&context).unwrap();
+            let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
             assert_frontmatter_encodes_raw_name(&md, attack, "Test server");
         }
     }
@@ -614,7 +745,7 @@ mod tests {
             None,
             None,
         );
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         // The hostile description must be flattened to a single line before reaching
         // the template: no new heading line (only the one legitimate "### Test"
@@ -666,7 +797,7 @@ mod tests {
             None,
             None,
         );
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         // Only the one legitimate category heading may start a line; the injected
         // "### Injected Heading" must have been flattened into that same line.
@@ -696,7 +827,7 @@ mod tests {
                         - fake list item";
         context.skill_name = hostile.to_string();
 
-        let md = render_skill_md(&context).unwrap();
+        let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
         // Everything up to the frontmatter's closing "---" is YAML, not Markdown — a
         // "```"-shaped line inside `name`'s YAML block-literal scalar is inert there, so
@@ -778,7 +909,6 @@ mod tests {
             "has\u{0}nul has\u{7}bel has\u{1b}esc",
             "trailing newline\n",
             "multiple trailing\n\n\n",
-            "before\n---\nafter",
             // U+2028/U+2029 net improvement: the previous emitter rendered these as a
             // literal line break with a 2-space fold indent (a YAML-1.1 regression for
             // strict YAML-1.2 external consumers); `serde-saphyr` emits `\L`/`\P`
@@ -794,6 +924,7 @@ mod tests {
             let frontmatter = Frontmatter {
                 name: "test-progressive",
                 description,
+                allowed_tools: None,
             };
             let block = frontmatter.to_yaml_block();
             // S1 pin: no trailing-newline compensation is applied (see
@@ -820,5 +951,97 @@ mod tests {
                 "round-trip mismatch for {description:?}, rendered: {md}"
             );
         }
+    }
+
+    #[test]
+    fn a_frontmatter_value_with_a_triple_hyphen_is_not_rendered() {
+        for value in ["---", "a---!`id`", "x----y", "before\n---\nafter"] {
+            let mut context = create_test_context();
+            context.server_description = Some(value.to_string());
+
+            assert_matches!(
+                render_skill_md(&context, CatalogInsertion::Static),
+                Err(TemplateError::NotInert { .. }),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_or_id_with_a_triple_hyphen_is_refused_before_rendering() {
+        let slug = ServerSlug::new("a---b").unwrap();
+        let by_id = crate::build_skill_context(&slug, &[], None, None);
+        let mut by_name = create_test_context();
+        by_name.skill_name = "x\n---\nbody".to_string();
+
+        for context in [by_id, by_name] {
+            for mode in [CatalogInsertion::Static, CatalogInsertion::AtLoad] {
+                assert_matches!(
+                    render_skill_md(&context, mode),
+                    Err(TemplateError::DelimiterInName)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_at_load_render_refuses_a_context_that_was_changed_after_building() {
+        for text in ["!`id`", "$ARGUMENTS", "see @notes"] {
+            let mut context = create_test_context();
+            context.categories[0].tools[0].description = text.to_string();
+
+            assert_matches!(
+                render_skill_md(&context, CatalogInsertion::AtLoad),
+                Err(TemplateError::NotInert { .. }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_text_with_a_triple_hyphen_or_reference_renders_inert() {
+        let text = "a---!`id` @notes";
+        let tool = crate::ParsedToolFile::new(
+            text.to_string(),
+            text.to_string(),
+            ServerId::new("test").unwrap(),
+            vec![text.to_string()],
+            vec![],
+        );
+        let mut tool = tool;
+        tool.category = Some(text.to_string());
+        tool.description = Some(text.to_string());
+        let context = crate::build_skill_context(
+            &ServerSlug::new("test").unwrap(),
+            &[tool],
+            Some(&[text.to_string()]),
+            None,
+        );
+
+        let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
+
+        assert!(
+            crate::extract_skill_metadata(&rendered).is_ok(),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(" @notes"), "{rendered}");
+    }
+
+    #[test]
+    fn a_non_identifier_tool_name_is_shown_unescaped_in_its_code_span() {
+        let tool = crate::ParsedToolFile::new(
+            "t".to_string(),
+            "a b".to_string(),
+            ServerId::new("test").unwrap(),
+            vec![],
+            vec![],
+        );
+        let context =
+            crate::build_skill_context(&ServerSlug::new("test").unwrap(), &[tool], None, None);
+
+        let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
+
+        assert!(rendered.contains("- `\"a b\"` — "), "{rendered}");
+        assert!(!rendered.contains("&quot;"), "{rendered}");
     }
 }

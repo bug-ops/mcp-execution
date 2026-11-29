@@ -55,6 +55,11 @@ const HEADER_VERSION: u8 = 1;
 const SCRIPTS_DIR: &str = "scripts";
 const SCRIPT_EXTENSION: &str = "ts";
 
+/// What [`RecipeName::new`] accepts, as stated to a user whose name it refused.
+const NAME_RULE: &str = "script names are 1 to 64 lowercase letters, digits and hyphens, \
+                         not starting with a hyphen and not a Windows reserved device name \
+                         (con, prn, aux, nul, com0-com9, lpt0-lpt9)";
+
 /// Validated name of a saved script, equal to its file stem.
 ///
 /// # Examples
@@ -285,7 +290,7 @@ impl ScriptHeader {
 #[non_exhaustive]
 pub enum ScriptError {
     /// The script name is not a valid [`RecipeName`].
-    #[error("invalid script name")]
+    #[error("invalid script name: {}", NAME_RULE)]
     InvalidName,
     /// The header is missing, malformed, out of bounds, or names a different script.
     #[error("invalid script header: {reason}")]
@@ -406,6 +411,78 @@ pub struct MissingTool {
     pub tool: ToolRef,
 }
 
+/// Why [`check`] reports a script as invalid.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::scripts::InvalidScriptReason;
+///
+/// assert_eq!(InvalidScriptReason::Unreadable.to_string(), "unreadable");
+/// assert_eq!(InvalidScriptReason::InvalidHeader.code(), "invalid_header");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidScriptReason {
+    /// The file stem is not a valid [`RecipeName`].
+    InvalidName,
+    /// The header cannot be parsed, or names another script.
+    InvalidHeader,
+    /// The entry cannot be read as a script file within [`MAX_SCRIPT_BYTES`], or the
+    /// `scripts` directory cannot be inspected.
+    Unreadable,
+}
+
+impl InvalidScriptReason {
+    /// Stable machine-readable code of the reason, as `scripts check` prints it in JSON.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::scripts::InvalidScriptReason;
+    ///
+    /// assert_eq!(InvalidScriptReason::InvalidName.code(), "invalid_name");
+    /// ```
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidName => "invalid_name",
+            Self::InvalidHeader => "invalid_header",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+impl std::fmt::Display for InvalidScriptReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName => write!(f, "invalid script name: {NAME_RULE}"),
+            Self::InvalidHeader => f.write_str("invalid header"),
+            Self::Unreadable => f.write_str("unreadable"),
+        }
+    }
+}
+
+/// One entry [`check`] could not accept.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::scripts::InvalidScript;
+///
+/// fn line(invalid: &InvalidScript) -> String {
+///     format!("{}: {}", invalid.file_name, invalid.reason)
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvalidScript {
+    /// File name, or `scripts` when the directory itself cannot be inspected.
+    pub file_name: String,
+    /// Why the entry is invalid.
+    pub reason: InvalidScriptReason,
+}
+
 /// Outcome of [`check`].
 ///
 /// # Examples
@@ -421,8 +498,8 @@ pub struct MissingTool {
 pub struct CheckReport {
     /// Scripts referencing tools missing from the server metadata.
     pub missing_tools: Vec<MissingTool>,
-    /// File names whose header could not be read or validated.
-    pub invalid_scripts: Vec<String>,
+    /// Files that could not be read or validated.
+    pub invalid_scripts: Vec<InvalidScript>,
 }
 
 impl CheckReport {
@@ -596,28 +673,28 @@ async fn script_file_names(dir: &Path, limit: usize) -> Result<Vec<String>, Scri
     Ok(names)
 }
 
-/// Reads the header of the script file `file_name` in `dir`; a file larger than
-/// [`MAX_SCRIPT_BYTES`], an unreadable one or a header whose name differs from the file stem is
-/// invalid.
-async fn read_header(dir: &Path, file_name: &str) -> Result<ScriptHeader, ScriptError> {
+/// Reads the header of the script file `file_name` in `dir`. The file stem is validated before
+/// anything is read.
+async fn read_header(dir: &Path, file_name: &str) -> Result<ScriptHeader, InvalidScriptReason> {
+    let name = Path::new(file_name)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .and_then(|stem| RecipeName::new(stem).ok())
+        .ok_or(InvalidScriptReason::InvalidName)?;
     let path = dir.join(file_name);
     let meta = tokio::fs::symlink_metadata(&path)
         .await
-        .map_err(ScriptError::Io)?;
+        .map_err(|_| InvalidScriptReason::Unreadable)?;
     if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES as u64 {
-        return Err(invalid(
-            "the script is not a regular file within its size bound",
-        ));
+        return Err(InvalidScriptReason::Unreadable);
     }
-    let bytes = tokio::fs::read(&path).await.map_err(ScriptError::Io)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let header = parse_header(&text)?;
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    if header.name.as_str() != stem {
-        return Err(invalid("the header name differs from the file name"));
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| InvalidScriptReason::Unreadable)?;
+    let header = parse_header(&String::from_utf8_lossy(&bytes))
+        .map_err(|_| InvalidScriptReason::InvalidHeader)?;
+    if header.name != name {
+        return Err(InvalidScriptReason::InvalidHeader);
     }
     Ok(header)
 }
@@ -821,8 +898,9 @@ pub async fn list(skill_dir: &Path) -> Result<Vec<ScriptListing>, ScriptError> {
 /// Checks saved scripts against the server's current tools.
 ///
 /// Never modifies anything; reports scripts that reference tools missing from `metadata` (a
-/// tool of another server counts as missing) and scripts whose header is invalid. A `scripts/`
-/// directory that cannot be inspected is reported as one invalid entry.
+/// tool of another server counts as missing) and every invalid script once, with its
+/// [`InvalidScriptReason`]. A `scripts/` directory that cannot be inspected is reported as one
+/// unreadable entry named `scripts`.
 ///
 /// # Examples
 ///
@@ -838,16 +916,20 @@ pub async fn list(skill_dir: &Path) -> Result<Vec<ScriptListing>, ScriptError> {
 /// ```
 pub async fn check(skill_dir: &Path, metadata: &ServerMetadata) -> CheckReport {
     let mut report = CheckReport::default();
+    let uninspectable_dir = || InvalidScript {
+        file_name: SCRIPTS_DIR.to_owned(),
+        reason: InvalidScriptReason::Unreadable,
+    };
     let dir = match existing_scripts_dir(skill_dir).await {
         Ok(Some(dir)) => dir,
         Ok(None) => return report,
         Err(_) => {
-            report.invalid_scripts.push(SCRIPTS_DIR.to_owned());
+            report.invalid_scripts.push(uninspectable_dir());
             return report;
         }
     };
     let Ok(file_names) = script_file_names(&dir, MAX_SCRIPTS_PER_SKILL).await else {
-        report.invalid_scripts.push(SCRIPTS_DIR.to_owned());
+        report.invalid_scripts.push(uninspectable_dir());
         return report;
     };
     for file_name in file_names {
@@ -864,7 +946,9 @@ pub async fn check(skill_dir: &Path, metadata: &ServerMetadata) -> CheckReport {
                     }
                 }
             }
-            Err(_) => report.invalid_scripts.push(file_name),
+            Err(reason) => report
+                .invalid_scripts
+                .push(InvalidScript { file_name, reason }),
         }
     }
     report

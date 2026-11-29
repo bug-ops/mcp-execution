@@ -1,3 +1,6 @@
+# Older releases report false LEAK flags on macOS through inherited capture pipes (#704).
+nextest-version = { recommended = "0.9.148" }
+
 # LEAK flags of the terminal and helper acceptance binaries (#666).
 #
 # On macOS a test spawned in parallel can inherit another test's stdout or stderr pipe, and it and

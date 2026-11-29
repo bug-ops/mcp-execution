@@ -89,11 +89,13 @@ fn log_filter(
     let cap = cap
         .cap_filter_directives(&base.to_string())
         .parse::<Targets>()?;
-    // Rebuilt because replacing the `trace` default in place would keep the max level at `trace`.
+    // Rebuilt and clamped: any cap level above the base's would raise the combined max level hint.
+    let hint = base.max_level_hint().unwrap_or(LevelFilter::TRACE);
     let cap = cap
         .into_iter()
+        .map(|(target, level)| (target, level.min(hint)))
         .collect::<Targets>()
-        .with_default(base.max_level_hint().unwrap_or(LevelFilter::TRACE));
+        .with_default(hint);
     Ok((base, cap))
 }
 
@@ -204,6 +206,7 @@ async fn dispatch(command: Commands, output_format: OutputFormat) -> Result<Exit
             skill_name,
             hints,
             overwrite,
+            catalog,
         } => {
             commands::skill::run(
                 server,
@@ -212,6 +215,7 @@ async fn dispatch(command: Commands, output_format: OutputFormat) -> Result<Exit
                 skill_name,
                 hints,
                 overwrite,
+                catalog.into(),
                 output_format,
             )
             .await
@@ -241,6 +245,7 @@ async fn dispatch(command: Commands, output_format: OutputFormat) -> Result<Exit
         Commands::Call(args) => commands::call::run(args, output_format).await,
         Commands::Scripts { action } => commands::scripts::run(action, output_format).await,
         Commands::Stats(args) => commands::stats::run(args, output_format).await,
+        Commands::Catalog(args) => Ok(commands::catalog::run(args)),
         Commands::Drift(args) => commands::drift::run(args, output_format).await,
         Commands::Helper => commands::helper::run().await,
     }
@@ -1057,11 +1062,17 @@ mod tests {
         use tracing::Subscriber as _;
         use tracing::level_filters::LevelFilter;
 
-        for (env, expected) in [("info", LevelFilter::INFO), ("debug", LevelFilter::DEBUG)] {
-            let (filter, rmcp_cap) =
-                log_filter(false, LogProfile::Standard, Some(EnvFilter::new(env))).unwrap();
+        let cases = [
+            (LogProfile::Standard, Some("error"), LevelFilter::ERROR),
+            (LogProfile::Standard, Some("warn"), LevelFilter::WARN),
+            (LogProfile::Standard, Some("info"), LevelFilter::INFO),
+            (LogProfile::Standard, Some("debug"), LevelFilter::DEBUG),
+            (LogProfile::Quiet, None, LevelFilter::WARN),
+        ];
+        for (profile, env, expected) in cases {
+            let (filter, rmcp_cap) = log_filter(false, profile, env.map(EnvFilter::new)).unwrap();
             let subscriber = tracing_subscriber::registry().with(filter).with(rmcp_cap);
-            assert_eq!(subscriber.max_level_hint(), Some(expected), "{env}");
+            assert_eq!(subscriber.max_level_hint(), Some(expected), "{env:?}");
         }
     }
 

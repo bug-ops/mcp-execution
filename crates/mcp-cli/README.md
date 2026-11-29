@@ -170,7 +170,7 @@ The script imports `mcp:<server-id>` (a server's tools) and `mcp:helpers` (`pagi
 - `--typecheck`: Run `tsc --noEmit` first; a type error exits 2 before node starts. Skipped with a note, and the script runs, when `tsc` is missing or when Node type definitions or the generated SDK's dependencies are not installed (run `npm install` in the server directory to enable the check); real type errors in the script still exit 2
 - `--dry-run`: Execute only the tools listed under `reads` in the policy file; skip and report every other call
 - `--policy <FILE>`: Policy for `--dry-run`, JSON `{"reads":["github/list_issues"]}` (default: `mcp-execution/policy.json` in the per-user config directory)
-- `--restrict`: Unix only. Narrow file reads to the script, the servers directory and the run directory; no file writes, child processes or workers. Network is narrowed on Node.js 25 and later only; Windows refuses the flag (exit 2)
+- `--restrict`: Narrow file reads to the script, the servers directory and the run directory; no file writes, child processes or workers. Network is narrowed on Node.js 25 and later only. On Windows the flag needs Node.js below 25 (exit 2 otherwise), so network is not narrowed there
 - `--save <NAME>`: Save the script as a recipe in `~/.claude/skills/<server>/scripts/` after it exits 0; `--overwrite` replaces an existing one
 
 **Output**: the first stdout line is `[mcp-execution <token>] run started`, every runner line carries the same token, and the last is `[mcp-execution <token>] script_status exit 0` (`exit N`, `signal N`, `timed out`). A cut stream is saved to a file and a notice names it. After a failed run a call summary lists the calls made and their state, never values. `--format json` prints one envelope.
@@ -288,6 +288,9 @@ mcp-execution-cli skill --server <SERVER_ID> [OPTIONS]
 - `--skill-name <NAME>`: Custom skill name
 - `--hint <HINT>`: Use case hints (repeatable)
 - `--overwrite`: Overwrite existing SKILL.md
+- `--catalog <static|at-load>`: How the skill gives its reader the tool catalog (default `static`, a pointer to `catalog.ts`). `at-load` also asks the host to run `mcp-execution-cli catalog --server=<id>` each time it loads the skill and pre-approves exactly that command; it cannot be combined with `--servers-dir`
+
+A server id or skill name containing `---` is refused with exit 2. Text reported by the server stays data in the generated skill: nothing in it runs, is substituted or attaches a file when a host loads it.
 
 **Examples**:
 
@@ -303,12 +306,25 @@ mcp-execution-cli skill --server github \
 
 # Overwrite existing skill
 mcp-execution-cli skill --server github --overwrite
+
+# Insert the catalog each time the skill is loaded
+mcp-execution-cli skill --server github --catalog at-load --overwrite
 ```
 
 > [!TIP]
 > For optimal results, prefer using the MCP server (`mcp-execution-server`) for skill generation.
 > The MCP server can leverage LLM capabilities to summarize tool descriptions and reduce
 > context size, resulting in more concise and effective skill files.
+
+### `catalog`
+
+Print a generated server's `catalog.ts` for a skill generated with `--catalog at-load`:
+
+```bash
+mcp-execution-cli catalog --server <SERVER_ID> [--servers-dir <PATH>]
+```
+
+The output is escaped and bounded text for every `--format`, and a long catalog is cut between entries. The command exits 0 and names the file to read when it has no catalog to show. The `mcp-execution-cli` on the host's `PATH` must have this command: with an older install an at-load skill does not load.
 
 ### `server`
 

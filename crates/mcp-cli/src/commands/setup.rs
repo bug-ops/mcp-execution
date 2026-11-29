@@ -87,7 +87,7 @@ pub struct SetupResult {
 /// mcp-execution-cli setup
 ///
 /// # Output:
-/// # ✓ Node.js v20.10.0 detected
+/// # ✓ Node.js v22.18.0 detected
 /// # ✓ Runtime setup complete
 /// # Claude Code can now execute MCP tools via:
 /// #   node ~/.claude/servers/<server>/<tool>.ts '{"param":"value"}'

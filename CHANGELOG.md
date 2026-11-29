@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-core`, `mcp-execution-cli`**: `_meta.json` records a digest per tool and `drift` names the changed tools (`changed_on_server`); issue #688 (#708)
 - **`mcp-execution-cli`**: `setup` accepts Bun or Deno when no suitable Node.js is installed and states that `run` needs Node.js; issue #685 (#708)
 - **`mcp-execution-cli`**: `drift` lists saved scripts that use a changed tool (`scripts_using_changed_tools`); issue #707 (#714)
+- **`mcp-execution-cli`, `mcp-execution-skill`**: opt-in `skill --catalog at-load` includes a bounded catalog when the host loads the skill, through the new `catalog` command; issue #615 (#720)
+- **`mcp-execution-cli`**: `run --restrict` works on Windows with Node.js below 25; issue #616 (#720)
 
 ### Breaking
 
@@ -84,6 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-cli`**: `setup` JSON output replaces `node_version` with `runtime {name, version}` and `caveat`; issue #685 (#708)
 - **`mcp-execution-skill`**: `RecipeName` rejects Windows device names; a saved `nul.ts` is no longer listed and `scripts check` reports it; issue #701 (#714)
 - **`mcp-execution-codegen`**: a tool named like a Windows device gets a suffixed file and export name such as `nul_2`; issue #701 (#714)
+- **`mcp-execution-skill`, `mcp-execution-cli`**: `CheckReport` and the `scripts check` output give a typed reason per invalid script; issue #712 (#720)
+- **`mcp-execution-skill`**: `render_skill_md` takes a catalog insertion mode, and `TemplateError` and `SkillMetadataError` gain variants; issue #615 (#720)
+- **`mcp-execution-skill`, `mcp-execution-server`**: saving a skill refuses load-time commands, `---` inside the frontmatter and frontmatter keys that change what the host does; issue #615 (#720)
+- **`mcp-execution-cli`**: `skill` exits 2 for a server id or skill name containing `---`; issue #615 (#720)
 
 ### Changed
 
@@ -147,6 +153,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-cli`**: `generate` rejects a bad `mcp.json` key or servers directory before starting the server, also for a server without tools; issue #703 (#714)
 - **`mcp-execution-cli`**: a hanging `node` no longer blocks `setup` or `run` and is killed on cancel; issue #705 (#714)
 - **`mcp-execution-cli`, `mcp-execution-server`**: the `rmcp` log cap no longer raises verbosity above `RUST_LOG`; issue #702 (#714)
+- **`mcp-execution-cli`, `mcp-execution-server`**: the log level hint follows a `RUST_LOG` stricter than the `rmcp` cap; issue #713 (#720)
+- **`mcp-execution-cli`, `mcp-execution-skill`**: a rejected saved script name states the name rule, Windows device names included; issue #712 (#720)
+- **Workspace**: the default-feature check of all targets passes, the CI binary size step is lint-clean and the `setup` doc example shows a supported Node.js version; issues #709, #710, #711 (#720)
 
 ### Security
 
@@ -154,6 +163,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated `url` to 2.5.9 to resolve RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs) (#596).
 - **CI**: every workflow action is pinned to a full commit SHA with the version in a comment (#614)
 - **Workspace**: the crates.io publish job requires the `release` environment and release jobs do not persist checkout credentials; issue #697 (#708)
+- **`mcp-execution-skill`, `mcp-execution-server`**: server text stays inert data in a rendered skill and in the inserted catalog; issue #615 (#720)
 
 ## [0.11.0] - 2026-11-19
 

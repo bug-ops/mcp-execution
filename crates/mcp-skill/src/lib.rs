@@ -27,6 +27,7 @@
 #![warn(missing_docs, missing_debug_implementations)]
 
 mod context;
+mod inert;
 mod output_path;
 mod parser;
 pub mod scripts;
@@ -34,12 +35,13 @@ mod template;
 pub mod types;
 
 pub use context::build_skill_context;
+pub use inert::to_inert_skill_text;
 pub use output_path::{OutputPathError, resolve_skill_output_path, skill_directory_name};
 pub use parser::{
     MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES, ParsedParameter, ParsedToolFile,
     ScanError, ScanResult, SkillMetadataError, extract_skill_metadata, scan_tools_directory,
 };
-pub use template::{TemplateError, render_skill_md};
+pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md};
 pub use types::{
     GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH, MAX_SKILL_DESCRIPTION_LENGTH,
     MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH, MAX_USE_CASE_HINTS, SaveSkillParams,

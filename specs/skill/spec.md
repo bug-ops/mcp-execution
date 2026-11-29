@@ -50,10 +50,11 @@ related:
 // crate root re-exports
 pub use context::build_skill_context;
 pub use output_path::{OutputPathError, resolve_skill_output_path, skill_directory_name};
+pub use inert::to_inert_skill_text; // section 5a
 pub use parser::{MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES,
     ParsedParameter, ParsedToolFile, ScanError, ScanResult, SkillMetadataError,
     extract_skill_metadata, scan_tools_directory};
-pub use template::{TemplateError, render_skill_md};
+pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md};
 pub use types::{GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH,
     MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH,
     MAX_USE_CASE_HINTS, SaveSkillParams, SaveSkillResult, SkillCategory,
@@ -100,7 +101,10 @@ pub struct ScanResult { pub tools: Vec<ParsedToolFile>, pub warnings: Vec<String
 
 pub fn build_skill_context(server_id: &ServerSlug, tools: &[ParsedToolFile], use_case_hints: Option<&[String]>, custom_name: Option<&SkillName>) -> GenerateSkillResult;
 
-pub fn render_skill_md(context: &GenerateSkillResult) -> Result<String, TemplateError>;
+pub fn render_skill_md(context: &GenerateSkillResult, catalog: CatalogInsertion) -> Result<String, TemplateError>;
+pub enum CatalogInsertion { Static, AtLoad } // #[non_exhaustive], section 6
+pub fn ensure_no_delimiter(name: &str) -> Result<(), TemplateError>; // DelimiterInName when `name` holds `---`
+pub fn to_inert_skill_text(text: &str) -> String;
 
 pub fn extract_skill_metadata(content: &str) -> Result<SkillMetadata, SkillMetadataError>;
 
@@ -164,32 +168,38 @@ never recover parameter descriptions). Now:
 
 `group_by_category` treats every field on `ParsedToolFile` as **untrusted**
 (it originates from the introspected MCP server, stored raw in `_meta.json`
-by `mcp_execution_codegen::create_tool_metadata`) and sanitizes each via
-`mcp_core::untrusted::sanitize_untrusted_text(_, MAX_UNTRUSTED_FIELD_LEN)`
+by `mcp_execution_codegen::create_tool_metadata`) and routes each through one
+private `skill_field(raw)`, which is
+`to_inert_skill_text(&sanitize_untrusted_text(raw, MAX_UNTRUSTED_FIELD_LEN))` (section 5a),
 **before** it can reach either the SKILL.md body (rendered with
 triple-stash `{{{...}}}`, so HTML-escaping doesn't help) or the LLM-facing
-prompt: `name`, `description`, `category` (sanitized *before*
-`humanize_category` derives `display_name`, so the heading can't
-reintroduce a control character), `keywords`, parameter names. Tools
+prompt: `name`, `description`, `category` (before `humanize_category` derives
+`display_name`, which is made inert again because humanizing changes the spacing),
+`keywords`, parameter display names, `typescript_name`, `ToolExample::tool_name` and
+`description`, use-case hints and the body copy of `skill_name`. Tools
 without a category are grouped under `"uncategorized"`, sorted last.
+The frontmatter `description` (`infer_server_description`) is built from the processed
+categories in sorted order, so it is deterministic.
 
 `select_example_tools` prioritizes tools whose name starts with `create`,
 `list`, `get`, `search`, `update` (in that order), one per not-yet-seen
 category, then fills remaining slots.
 
 **Raw parameter keys (#584).** `_meta.json` `parameters[].name` holds the raw schema key, so the
-skill never shows a renamed parameter. `display_param_name` renders a key that is an ASCII
-identifier (`^[A-Za-z_$][A-Za-z0-9_$]*$`, at most `MAX_UNTRUSTED_FIELD_LEN` chars) verbatim; any
-other key is shown as a double-quoted JSON string literal of its `sanitize_untrusted_text`-ed text,
-with every backtick written as the six-character escape ```, so the result contains no
-backtick and cannot close a Markdown code span early. `build_tool_example` **omits** every
-non-identifier key from the example command (the example is a shell command with the arguments in
-single quotes).
+skill never shows a renamed parameter. `display_identifier` (used for parameter keys and for
+`typescript_name`) renders verbatim an ASCII identifier
+(`^[A-Za-z_$][A-Za-z0-9_$]*$`) that `skill_field` leaves unchanged; anything else is shown as a
+double-quoted JSON string literal of its `skill_field` text, with every backtick written as the
+six-character escape `\u0060`, so the result contains no backtick and cannot close a Markdown code
+span early. `build_tool_example` includes a required key in `params_json`/`cli_command` only when
+it is such a plain identifier; any other key is **omitted**, never rewritten (the example is a shell
+command with the arguments in single quotes). `cli_command` names the requested `ServerSlug`, not
+the `server_id` recorded in `_meta.json`.
 
 **Example values.** The example command carries compact JSON built with `serde_json`, one value per
 required identifier-named parameter, derived from the parameter's stored type text
 (`example_value`): a union uses its first member other than `null`/`undefined`; a string-literal
-type is its own value when it is unchanged by sanitization and contains no quote, backslash or
+type is its own value when `skill_field` leaves it unchanged and it contains no quote, backslash or
 empty string; `T[]`/`Array<T>` is a one-element array; an object type is `{}`; `string`, `number`,
 `boolean` map to `"example"`, `42`, `true`; anything not understood falls back to the placeholder
 `"..."`. The derivation is bounded: a type text over 1024 bytes (`MAX_EXAMPLE_TYPE_BYTES`, the cap
@@ -330,7 +340,52 @@ template that no production caller used, was removed together with that template
 the only prompt is `context.generation_prompt`, built by `build_generation_prompt` above (the earlier
 unsanitised `skill_name` placement in that template, issue #411 S3, went with it).
 
+## 5a. Inert Server Text (`inert.rs`, FR-043.9)
+
+The goal: server text stays inert data in a rendered skill, so the host that loads the skill treats
+it as text only. A host gives some skill text a meaning of its own: a `!` followed by a backtick
+at a line start or after whitespace, a code fence continued by `!`, the placeholders `$N`,
+`$ARGUMENTS` and `${CLAUDE_*}`, an `@` mention, and the first `---` after the opening line, which
+ends the frontmatter.
+
+`to_inert_skill_text(text)` is applied after `sanitize_untrusted_text` to every server- and
+caller-derived field (section 4), to the prompt fields and to each line the CLI `catalog` command
+prints ([[../cli/spec]]). It only inserts characters, is idempotent, and works in this order:
+
+1. a backslash before an `@` at text start or after host whitespace or one of `。`, `、`, `？`, `！`;
+2. a backslash between `@` and a directly following `[`;
+3. a backslash before a `!` followed by a backtick, at text start or after host whitespace;
+4. a backslash before the last two characters of a run of three or more backticks or tildes that
+   continues, after host whitespace (other than LF), backslashes or both, with `!` or one of its
+   character references (`&excl;`, `&#33;`, `&#x21;`);
+5. a space after a `$` that starts a host placeholder: a digit, `ARGUMENTS` or `{CLAUDE_`;
+6. spaces inside a run of three or more hyphens, so that no run longer than two remains.
+
+"Host whitespace" is `char::is_whitespace` plus U+FEFF. "Host line ends" are LF, CR, NEL, U+2028
+and U+2029. `core::untrusted::sanitize_untrusted_text` is unchanged.
+
+The crate-private detectors `first_command_form`, `first_placeholder` and `first_mention_form` use
+the same rules to check whole documents. The command and mention detectors also check the text as
+it reads after argument placeholders vanish, and the command detector flags a `!` that a placeholder
+can join into a load-time command.
+
 ## 6. `render_skill_md` — Direct Rendering (No LLM)
+
+**Catalog insertion (FR-043.8).** The second parameter, `CatalogInsertion`, selects `Static` (the
+body points at `catalog.ts`) or `AtLoad`. With `AtLoad` the body ends with the section
+"## Catalog at load", holding the one line `` !`mcp-execution-cli catalog --server=<id>` `` and a
+static pointer to `~/.claude/servers/<id>/catalog.ts`, and the frontmatter gains
+`allowed-tools: Bash(mcp-execution-cli catalog --server=<id>)`. Both are built from the validated
+`ServerSlug` only. The section is last, so a host that shortens a long skill drops it first, and the
+body is complete and correct when nothing is inserted. `AtLoad` output is not valid `save_skill`
+content. The size bound of the inserted text belongs to the `catalog` command ([[../cli/spec]]).
+
+**Checks.** Before rendering, a server id or skill name holding `---` is refused with
+`TemplateError::DelimiterInName` (`ensure_no_delimiter`, also used by `generate_skill`). After
+rendering, the whole output is checked: the frontmatter must pass the delimiter rules of section 7
+and come back as exactly the emitted block, and no command form, placeholder or mention trigger may
+remain, the one exception being the trusted `AtLoad` line. Otherwise the result is
+`TemplateError::NotInert { line }`.
 
 Renders `GenerateSkillResult` through the embedded `skill-md.hbs` template
 with triple-stash interpolation (no HTML-escaping needed/wanted). The YAML
@@ -373,8 +428,8 @@ would still open a new heading, fenced code block, or list item once it
 lands in the body. `render_skill_md` overrides just the `skill_name` key of
 the Handlebars render context (not `context.skill_name` itself, which the
 `Frontmatter` block above is built from separately) with the output of
-`sanitize_untrusted_text`, so the frontmatter keeps the original value and
-the body gets a flattened one (issue #410).
+`skill_field` (section 4), so the frontmatter keeps the original value and
+the body gets a flattened, inert one (issue #410).
 
 The rendered block is spliced into the template unmodified: no
 trailing-newline compensation is applied when `description` itself ends in
@@ -405,8 +460,11 @@ observable effect on the CLI's directly-rendered SKILL.md.
 
 ## 7. `extract_skill_metadata` — Frontmatter Parsing
 
-Extracts the `---`-delimited YAML block via a pre-compiled regex, then
-parses it with **`serde-saphyr`** (a real, pure-Rust YAML parser — block/
+Extracts the `---`-delimited YAML block (`frontmatter_block`, built on a pre-compiled regex): the
+opening and closing delimiters must each be a line of exactly `---` (trailing blanks and CRLF
+allowed) and the block may hold no other `---`, after any host line end (section 5a). Content that
+does not open this way is `MissingFrontmatter`; any other `---` or a near-delimiter is
+`AmbiguousFrontmatterDelimiter`. The block is then parsed with **`serde-saphyr`** (a real, pure-Rust YAML parser — block/
 folded scalars, quoted scalars all handled correctly, unlike a naive
 single-line regex capture that an earlier version used). The extracted
 block is size-capped at `MAX_FRONTMATTER_SIZE` (8 KiB) **before** parsing;
@@ -490,6 +548,29 @@ buffering `#[serde(deserialize_with)]`), a bomb under that field reopens
 the materialization path and is rejected as `FrontmatterTooComplex`
 instead — still bounded, never silently expanded.
 
+**Host-meaning checks (FR-043.9, FR-043.13).** After the checks above (whose errors keep
+precedence), every caller of `extract_skill_metadata` gets two more:
+
+- `LoadTimeCommand { line }`: the content holds, anywhere, an inline or fence form of a load-time
+  command, including one that appears only once the host substitutes a placeholder (such as `!`
+  directly before a live placeholder).
+- `RestrictedFrontmatterKey`: a top-level key that changes what a host may do, or a merge key
+  `<<`. The denylist, compared after trimming, lowercasing and dropping `-` and `_`, is `agent`,
+  `allowed-tools`, `arguments`, `background`, `context`, `disallowed-tools`, `effort`, `hooks`,
+  `model`, `paths`, `shell`. A key is compared by its text; a key that cannot be read as text, and
+  any error of this key pass, also refuses. The block is read both as written and with every host
+  line end turned into LF. Values are skipped, not buffered, under the same budget. `arguments` is
+  listed because a declared name becomes a placeholder the host substitutes; `argument-hint` and
+  other extra keys stay accepted.
+
+Neither error echoes the content. Argument placeholders and `@` mentions are accepted: a saved
+skill may contain host references (placeholders, `@` file references) written by its author, and
+they keep their host meaning.
+
+`GENERATION_INSTRUCTIONS` asks for the same: only `name` and `description` in the frontmatter, no
+load-time command syntax, and no three hyphens inside the frontmatter. The instructions pass the
+detectors.
+
 ## 8. `resolve_skill_output_path` — Path Confinement
 
 Confines `save_skill`'s optional `output_path` to `base_dir/server_id`
@@ -564,7 +645,9 @@ server" guidance, matching its sibling `StaleMetadata` (issue #468).
 
 `SkillMetadataError`: `MissingFrontmatter`, `FrontmatterTooLarge`,
 `InvalidYaml`, `MissingField`, `NameTooLong { len, limit }` (issue #419 — `name` exceeded
-`MAX_SKILL_NAME_LENGTH`; see §7), `NameInvalidCharacters` (#582).
+`MAX_SKILL_NAME_LENGTH`; see §7), `NameInvalidCharacters` (#582), `DescriptionTooLong`,
+`FrontmatterTooComplex`, `LoadTimeCommand { line }`, `RestrictedFrontmatterKey`,
+`AmbiguousFrontmatterDelimiter` (see §7).
 
 `OutputPathError`: `resolve_skill_output_path` takes a `&ServerSlug` (#677), so there is no server-id variant
 (`InvalidServerId` removed, #691; a `ConfinementError::InvalidSegment` from any other source maps to `Io`).
@@ -574,7 +657,7 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 `InvalidPath`, `ServerIdIsSymlink`, `Escape`, `NotADirectory`, `NotAFile`,
 `CreateDir`, `Io`.
 
-`TemplateError`: `RenderFailed`, holding `#[source] Box<dyn Error + Send + Sync>`, so no `handlebars` type is public
+`TemplateError`: `DelimiterInName`, `NotInert { line }` (§6), and `RenderFailed`, holding `#[source] Box<dyn Error + Send + Sync>`, so no `handlebars` type is public
 (#678). The never-constructed `RegistrationFailed` is removed (#691).
 
 ## 10. Cross-Crate Contracts
@@ -661,13 +744,20 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
   `NotConfined`); staged through an exclusively created, unpredictable temporary file (0600) via `write_confined_file`, then `hard_link` (Refuse; atomic, no
   overwrite) or `rename` (Replace). Returns the logical path `<skill_dir>/scripts/<name>.ts`.
 - **`list` and `check`:** read at most 50 `*.ts` regular files (sorted), the whole file only up to 64 KiB, only the
-  header parsed; the header name must equal the file stem. `list` skips invalid files, `check` reports them; an
-  uninspectable `scripts/` is reported as one invalid entry `scripts`. A previously saved script with a device name
+  header parsed; the header name must equal the file stem. `list` skips invalid files, `check` reports each once; a
+  symlink or directory named `*.ts` is not listed and not reported. A previously saved script with a device name
   (for example `nul.ts`) is therefore skipped by `list` and reported by `check`; `run --save nul` is rejected. `check`
   counts a tool of another server than the recorded one as missing. Nothing is ever executed.
+- **Invalid-script reasons (#712):** `CheckReport::invalid_scripts` is `Vec<InvalidScript { file_name, reason }>`;
+  `InvalidScript` is `#[non_exhaustive]` with no public constructor. `InvalidScriptReason` has `code()` and `Display`:
+  - `InvalidName` (`invalid_name`): the file stem fails the `RecipeName` rule; checked before anything is read.
+  - `InvalidHeader` (`invalid_header`): the header does not parse, or its name differs from the stem.
+  - `Unreadable` (`unreadable`): a listed file that is not a regular file when read, a file over `MAX_SCRIPT_BYTES`,
+    an I/O error, or a `scripts/` directory that cannot be inspected (one entry, `file_name` `scripts`).
+  The `InvalidName` text and `ScriptError::InvalidName` state the same name rule, Windows device names included.
 - **Server:** `save_skill` is unchanged: it writes `SKILL.md` only and never touches `scripts/` (FR-043.14).
 - **Open:** `scripts check` has no `--servers-dir`; the sidecar readers are duplicated in `stats` and `drift`
-  (follow-ups). The report of a device-named script does not say why it is rejected (#712).
+  (follow-ups).
 
 ## 14. Script-First Requirements
 
@@ -708,13 +798,20 @@ tool count or a category list (`context.rs:362-380`), which gives a host nothing
 | FR-043.5 | THE SYSTEM SHALL default the skill name to the server id, without the `-progressive` suffix | must |
 | FR-043.6 | WHEN a custom name is supplied (`--skill-name`, `skill_name`) THE SYSTEM SHALL reject, before anything is written, a name that does not satisfy the Agent Skills naming rule or that differs from the name of the directory the file is written to; the name SHALL be carried by a validated type, not a free-form string | must |
 | FR-043.7 | THE SYSTEM SHALL generate a description that says what the skill covers and when to use it, within the Agent Skills description limit, from sanitised fields only | should |
-| FR-043.8 | WHERE the host supports it THE SYSTEM MAY include the catalog when the skill loads, bounded by the named catalog byte bound owned by [[../codegen/spec]], wrapped in the untrusted-data boundary with escaping, with a static fallback; the body SHALL be complete and correct when nothing is included | may |
+| FR-043.8 | WHERE the host supports it THE SYSTEM MAY include the catalog when the skill loads: opt-in (`skill --catalog at-load`, default `static`), bounded by `MAX_LOAD_TIME_CATALOG_BYTES` (derived from the host's retained per-skill token budget less room for a typical body, and below the codegen catalog bound of [[../codegen/spec]]), cut at an entry boundary, wrapped in the untrusted-data boundary with escaping, with a static fallback; the body SHALL be complete and correct when nothing is included | may |
 | FR-043.9 | THE SYSTEM SHALL ensure that text originating from an MCP server (names, descriptions, categories, keywords, hints, catalog content) stays inert data in a rendered skill, so that the host loading the skill treats none of it as anything but text, in the deterministic render and in the prompt-then-save path, and SHALL pin each path with regression tests that use hostile fixtures | must |
 
 **Landed (#582).** FR-043.5 and FR-043.6 are implemented: the default name is the server id, and the validated
 `SkillName` type enforces 1-64 lowercase letters, digits and hyphens (also applied to a saved skill's frontmatter
 `name`); `SkillName::in_directory` rejects a custom name that differs from its directory, and `build_skill_context`
 takes `Option<&SkillName>` (section 12). `validate_skill_name` no longer exists.
+
+**Landed (#615).** FR-043.8 is built as `CatalogInsertion::AtLoad` (§6) with the `catalog` command
+([[../cli/spec]]). FR-043.9 is built as `to_inert_skill_text` on every server- and caller-derived
+field (§4, §5a), the render check (§6) and the save-path checks (§7). Verification: the hostile-fixture
+tests of the render, prompt and save paths, a property test of the rules, and the differential host
+oracle `tests/acceptance_host_parity.rs`, which is pinned to host version 2.1.332; re-extract the
+host rules after a host update.
 
 **Constraints.**
 
@@ -732,12 +829,12 @@ takes `Option<&SkillName>` (section 12). `validate_skill_name` no longer exists.
 **Resolved and open decisions.**
 
 - Resolved: a custom skill name that differs from its directory is rejected (`SkillName::in_directory`); with `--output` the parent directory name must equal the skill name; `render_generation_prompt` and `skill-generation.hbs` were removed; one shared partial `templates/workflow.hbs` serves the template and the prompt; the body is bounded by a listing of 12 categories times 3 tools (section 12).
-- Deferred (follow-up, user-approved): load-time catalog insertion with a static fallback (FR-043.8).
+- Resolved (#615, user-approved): load-time catalog insertion ships, opt-in, with a static fallback (FR-043.8).
 - Resolved (#677): the slug rule is `[a-z0-9-]{1,64}`, frozen, with no restriction on leading, trailing or consecutive hyphens. `-`, `--a` and `a-` are valid ids; a SKILL.md `name` of that shape may be refused by a host that applies the Agent Skills hyphen rule; `--a` as a CLI positional must follow `--`. Windows reserved device names are not valid server ids (#696, [[../core/spec]]).
 - [NEEDS CLARIFICATION: whether the skill mentions the host's own code mode in one line or leaves that to the documentation (#560); see [[../decisions/ADR-581-code-mode-interoperability]].]
 
 Ask first: removing the exported prompt renderer; raising any body or catalog bound above its derived value;
-anything that changes where existing skills are written; whether the optional load-time inclusion ships at all.
+anything that changes where existing skills are written.
 
 **Depends on / blocks.** Landed in the script-first pull request; no blocker remains.
 
@@ -812,12 +909,13 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 
 | Item | Kind | Notes |
 |------|------|-------|
-| `build_skill_context`, `render_skill_md`, `extract_skill_metadata`, `scan_tools_directory` | skill pipeline | `build_skill_context` takes `Option<&SkillName>` |
+| `build_skill_context`, `render_skill_md`, `extract_skill_metadata`, `scan_tools_directory` | skill pipeline | `build_skill_context` takes `Option<&SkillName>`; `render_skill_md` takes a `CatalogInsertion` (breaking, #615) |
+| `CatalogInsertion`, `to_inert_skill_text`, `ensure_no_delimiter` | inert-text and render options | §5a, §6 |
 | `SkillName`, `SkillNameError`, `SkillDirectoryMismatch` | validated names | Server ids are `mcp_execution_core::ServerSlug` in `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `build_skill_context`, `resolve_skill_output_path` and `skill_directory_name`; `ParsedToolFile::server_id` is a `ServerId` (its producer is `ServerMetadata::server_id`) |
 | `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `SaveSkillResult`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample` | tool parameter and result types | Also the schema of the `mcp-execution` server tools (`NFR-COM-066`) |
 | `resolve_skill_output_path`, `skill_directory_name`, `OutputPathError` | confinement | |
 | `ParsedParameter`, `ParsedToolFile`, `ScanError`, `ScanResult`, `SkillMetadataError`, `TemplateError` | parser and template types | |
-| module `scripts` | saved scripts | `RecipeName`, `ToolRef`, `WriteIntent`, `Overwrite`, `ScriptParameter`, `ScriptHeader`, `ScriptError`, `ScriptListing`, `MissingTool`, `CheckReport`, `parse_header`, bounds; the header is a persisted format (`NFR-COM-050`, unversioned today, OD-2) |
+| module `scripts` | saved scripts | `RecipeName`, `ToolRef`, `WriteIntent`, `Overwrite`, `ScriptParameter`, `ScriptHeader`, `ScriptError`, `ScriptListing`, `MissingTool`, `CheckReport`, `InvalidScript`, `InvalidScriptReason`, `parse_header`, bounds; the header is a persisted format (`NFR-COM-050`, unversioned today, OD-2) |
 | bounds | constants | `MAX_SKILL_NAME_LENGTH`, `MAX_SKILL_DESCRIPTION_LENGTH`, `MAX_USE_CASE_HINT_LENGTH`, `MAX_USE_CASE_HINTS`, `MAX_FILE_SIZE`, `MAX_FRONTMATTER_SIZE`, `MAX_TOOL_FILES`, `MAX_SERVER_ID_LENGTH` |
 
 ### Foreign types (`NFR-COM-044`)
@@ -831,7 +929,8 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 `SkillMetadataError`; the parameter types `GenerateSkillParams` and `SaveSkillParams` (built by deserialization);
 the results and records `GenerateSkillResult`, `SaveSkillResult`, `SkillCategory`, `SkillTool`, `ToolExample`,
 `SkillMetadata`, `ScanResult`, `ParsedToolFile`, `ParsedParameter`; the script types `ToolRef`, `ScriptParameter`,
-`ScriptHeader`, `ScriptListing`, `MissingTool`, `CheckReport`.
+`ScriptHeader`, `ScriptListing`, `MissingTool`, `CheckReport`, `InvalidScript`; the enums
+`CatalogInsertion` and `InvalidScriptReason`.
 
 Closed sets (adding a variant is a major change): `WriteIntent`, `Overwrite`.
 
