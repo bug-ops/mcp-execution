@@ -48,7 +48,7 @@ use mcp_execution_core::metadata::{
     METADATA_SCHEMA_VERSION, ServerMetadata, ToolMetadata,
 };
 use mcp_execution_core::provenance::{GenerationProvenance, ToolDigestEntry, ToolEntryDigest};
-use mcp_execution_core::{Error, Result, ServerConfig, is_reserved_device_name};
+use mcp_execution_core::{Error, Result, ServerConfig, counted, is_reserved_device_name};
 use mcp_execution_introspector::{
     MAX_SERVER_NAME_LEN, MAX_SERVER_VERSION_LEN, ServerInfo, ToolInfo,
 };
@@ -908,7 +908,7 @@ impl PackageGenerator<'_> {
         IndexContext {
             server_name: sanitize_jsdoc(&server_info.name, MAX_SERVER_NAME_LEN),
             server_version: sanitize_jsdoc(&server_info.version, MAX_SERVER_VERSION_LEN),
-            tool_count: server_info.tools.len(),
+            tool_count_text: counted(server_info.tools.len(), "tool", "tools"),
             tools,
             categories: category_groups,
         }
@@ -1964,7 +1964,7 @@ mod tests {
 
         assert_eq!(context.server_name, "Test Server");
         assert_eq!(context.server_version, "1.0.0");
-        assert_eq!(context.tool_count, 2);
+        assert_eq!(context.tool_count_text, "2 tools");
         assert_eq!(context.tools.len(), 2);
         assert_eq!(context.tools[0].typescript_name, "createIssue");
         assert!(context.categories.is_none());

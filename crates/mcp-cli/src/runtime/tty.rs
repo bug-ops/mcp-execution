@@ -50,7 +50,6 @@ pub use other::ForegroundGroup;
 
 #[cfg(unix)]
 mod unix {
-    use std::convert::Infallible;
     use std::fs::{File, OpenOptions};
     use std::time::Duration;
 
@@ -126,7 +125,7 @@ mod unix {
         /// still freezes the group, and `SIGCONT` to a running process is harmless. The price is
         /// that a member stopped on purpose is resumed within one tick. Meant to be raced against
         /// the wait for the script.
-        pub async fn keep_running(&self) -> Infallible {
+        pub async fn keep_running(&self) -> ! {
             let mut tick = tokio::time::interval(STOP_POLL);
             loop {
                 tick.tick().await;
@@ -348,7 +347,6 @@ mod unix {
 
 #[cfg(not(unix))]
 mod other {
-    use std::convert::Infallible;
 
     /// No terminal job control outside Unix: nothing is handed over.
     #[derive(Debug)]
@@ -359,7 +357,7 @@ mod other {
             None
         }
 
-        pub async fn keep_running(&self) -> Infallible {
+        pub async fn keep_running(&self) -> ! {
             std::future::pending().await
         }
     }

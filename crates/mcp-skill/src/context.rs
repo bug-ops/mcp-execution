@@ -10,22 +10,16 @@ use crate::types::{
     GenerateSkillResult, MAX_SKILL_DESCRIPTION_LENGTH, MAX_USE_CASE_HINTS, ServersDirText,
     SkillCategory, SkillDescription, SkillName, SkillTool, ToolExample,
 };
-use mcp_execution_core::ServerSlug;
 use mcp_execution_core::untrusted::{
     MAX_UNTRUSTED_FIELD_LEN, is_bare_identifier, sanitize_untrusted_text, wrap_untrusted_block,
 };
+use mcp_execution_core::{ServerSlug, counted};
 use std::collections::{BTreeSet, HashMap};
 
 /// The one route by which a server- or caller-supplied field enters a skill or its prompt: one
 /// bounded line that a loading host treats as text.
 pub fn skill_field(raw: &str) -> String {
     to_inert_skill_text(&sanitize_untrusted_text(raw, MAX_UNTRUSTED_FIELD_LEN))
-}
-
-/// `count` with the noun that agrees with it: the singular for one, the plural otherwise.
-pub fn counted(count: usize, singular: &str, plural: &str) -> String {
-    let noun = if count == 1 { singular } else { plural };
-    format!("{count} {noun}")
 }
 
 /// Build skill generation context from parsed tools.

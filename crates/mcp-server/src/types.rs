@@ -6,7 +6,7 @@
 //! - `list_generated_servers`: List all servers with generated files
 
 use crate::clock::Clock;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use mcp_execution_core::{ServerConfig, ServerId, ServerSlug};
 use mcp_execution_introspector::ServerInfo;
 use schemars::JsonSchema;
@@ -129,8 +129,9 @@ pub struct IntrospectServerResult {
     /// Session ID for `save_categorized_tools` call
     pub session_id: Uuid,
 
-    /// Session expiration time (ISO 8601)
-    pub expires_at: DateTime<Utc>,
+    /// Session expiration time (RFC 3339, UTC)
+    #[schemars(with = "String", extend("format" = "date-time"))]
+    pub expires_at: Timestamp,
 }
 
 /// Summary of an introspected tool, returned to Claude for categorization.
@@ -378,7 +379,8 @@ pub struct GeneratedServerInfo {
     pub tool_count: usize,
 
     /// Last generation timestamp
-    pub generated_at: Option<DateTime<Utc>>,
+    #[schemars(with = "Option<String>", extend("format" = "date-time"))]
+    pub generated_at: Option<Timestamp>,
 
     /// Directory path
     pub output_dir: String,
@@ -436,10 +438,10 @@ pub struct PendingGeneration {
     pub output_dir_override: Option<PathBuf>,
 
     /// Session creation time
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 
     /// Session expiration time (30 minutes default)
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 impl PendingGeneration {
@@ -493,7 +495,7 @@ impl PendingGeneration {
             config,
             output_dir_override,
             created_at: now,
-            expires_at: now + chrono::Duration::minutes(Self::DEFAULT_TIMEOUT_MINUTES),
+            expires_at: now + SignedDuration::from_mins(Self::DEFAULT_TIMEOUT_MINUTES),
         }
     }
 
@@ -531,6 +533,16 @@ mod tests {
     use crate::clock::{SystemClock, TestClock};
 
     #[test]
+    fn test_pending_generation_expires_exactly_thirty_minutes_after_creation() {
+        let pending = create_test_pending_with_clock(&TestClock::new(Timestamp::now()));
+
+        assert_eq!(
+            pending.expires_at.duration_since(pending.created_at),
+            SignedDuration::from_mins(30)
+        );
+    }
+
+    #[test]
     fn test_pending_generation_not_expired() {
         let pending = create_test_pending();
         assert!(!pending.is_expired(&SystemClock));
@@ -538,11 +550,11 @@ mod tests {
 
     #[test]
     fn test_pending_generation_not_expired_at_exact_boundary() {
-        let clock = TestClock::new(Utc::now());
+        let clock = TestClock::new(Timestamp::now());
         let pending = create_test_pending_with_clock(&clock);
 
         // `is_expired` uses strict `>`, so the exact expiry instant is not expired.
-        clock.advance(chrono::Duration::minutes(
+        clock.advance(SignedDuration::from_mins(
             PendingGeneration::DEFAULT_TIMEOUT_MINUTES,
         ));
         assert!(!pending.is_expired(&clock));
@@ -550,24 +562,24 @@ mod tests {
 
     #[test]
     fn test_pending_generation_not_expired_one_second_before_boundary() {
-        let clock = TestClock::new(Utc::now());
+        let clock = TestClock::new(Timestamp::now());
         let pending = create_test_pending_with_clock(&clock);
 
         clock.advance(
-            chrono::Duration::minutes(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
-                - chrono::Duration::seconds(1),
+            SignedDuration::from_mins(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
+                - SignedDuration::from_secs(1),
         );
         assert!(!pending.is_expired(&clock));
     }
 
     #[test]
     fn test_pending_generation_expired_one_second_after_boundary() {
-        let clock = TestClock::new(Utc::now());
+        let clock = TestClock::new(Timestamp::now());
         let pending = create_test_pending_with_clock(&clock);
 
         clock.advance(
-            chrono::Duration::minutes(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
-                + chrono::Duration::seconds(1),
+            SignedDuration::from_mins(PendingGeneration::DEFAULT_TIMEOUT_MINUTES)
+                + SignedDuration::from_secs(1),
         );
         assert!(pending.is_expired(&clock));
     }

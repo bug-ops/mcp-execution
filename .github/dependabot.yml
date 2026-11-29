@@ -45,3 +45,19 @@ updates:
       - "github-actions"
     commit-message:
       prefix: "ci"
+
+  # Tools CI installs with `npm ci` (TypeScript)
+  - package-ecosystem: "npm"
+    directory: "/.github/tools"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "11:00"
+      timezone: Etc/GMT-0
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "ci"

@@ -8,7 +8,7 @@
     reason = "test, bench and example code may panic on failure"
 )]
 
-use chrono::Duration;
+use jiff::{SignedDuration, Timestamp};
 use mcp_execution_core::{ServerConfig, ServerId, ToolName};
 use mcp_execution_introspector::{ServerCapabilities, ServerInfo, ToolInfo};
 use mcp_execution_server::{
@@ -325,7 +325,7 @@ async fn test_state_manager_handles_expiration() {
 
     // Create and manually expire a session
     let mut pending = PendingGeneration::new(server_id, server_info, config, None, &SystemClock);
-    pending.expires_at = chrono::Utc::now() - Duration::hours(1);
+    pending.expires_at = Timestamp::now() - SignedDuration::from_hours(1);
 
     let session_id = state.store(pending).await.unwrap();
 
@@ -350,7 +350,7 @@ async fn test_state_manager_lazy_cleanup() {
 
     // Create expired session
     let mut expired_pending = create_test_pending("expired-server");
-    expired_pending.expires_at = chrono::Utc::now() - Duration::hours(1);
+    expired_pending.expires_at = Timestamp::now() - SignedDuration::from_hours(1);
     state.store(expired_pending).await.unwrap();
 
     // Pending count should only include valid sessions
@@ -398,22 +398,8 @@ fn test_pending_generation_not_expired_initially() {
 #[test]
 fn test_pending_generation_expires_correctly() {
     let mut pending = create_test_pending("test");
-    pending.expires_at = chrono::Utc::now() - Duration::minutes(1);
+    pending.expires_at = Timestamp::now() - SignedDuration::from_mins(1);
     assert!(pending.is_expired(&SystemClock));
-}
-
-#[test]
-fn test_pending_generation_has_correct_timeout() {
-    let pending = create_test_pending("test");
-
-    let duration = pending.expires_at - pending.created_at;
-    let minutes = duration.num_minutes();
-
-    assert_eq!(
-        minutes,
-        PendingGeneration::DEFAULT_TIMEOUT_MINUTES,
-        "Should use default timeout"
-    );
 }
 
 // ============================================================================

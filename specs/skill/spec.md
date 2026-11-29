@@ -213,8 +213,9 @@ assign a `SkillDescription`, so the bound holds there too (#722).
 
 **Counted nouns (#726).** A count of one takes the singular (`1 tool`, `1 category`, `1 more category`) in the inferred
 description, the default description, the rendered body (intro line, tool total, category headings and the remaining
-categories line) and the category headings of the generation prompt. Output outside the generated skill text is not
-covered (#731).
+categories line) and the category headings of the generation prompt. The helper is the workspace-internal
+`mcp_execution_core::counted`, shared since #731 with the `index.ts` header, the `stats` first line and the discovery
+logs.
 
 **Servers directory (#715).** The fifth parameter, `servers_dir: Option<&ServersDirText>`, names a custom servers
 directory in the prompt and in the render (section 6). `None` leaves both byte-identical to the default text.
@@ -825,8 +826,8 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
   ([[../core/spec#`confinement` module (`src/confinement.rs`)]]) on a blocking task. Type and size are judged on the
   opened file and at most `MAX_SCRIPT_BYTES + 1` bytes are read, so an entry swapped after listing cannot redirect,
   block or grow the read; a file over the bound is refused, not truncated. On Windows reparse points are refused, so a
-  cloud placeholder or deduplicated script is `unreadable` (the declared behaviour of the shared open). Sharing the
-  bounded read with the other readers is tracked in #730.
+  cloud placeholder or deduplicated script is `unreadable` (the declared behaviour of the shared open). The bounded read
+  is the shared core `read_bounded` (#730).
   A `*.ts` entry that is not a regular file (a directory, symlink, FIFO and the like; the entry type is taken without
   following links) is never opened: `list` and the `save` count ignore it, and `check` reports it as `unreadable`
   (#718). `check` takes at most 50 such entries in addition to the 50 regular files and reports both in file-name

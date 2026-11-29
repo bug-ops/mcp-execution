@@ -292,7 +292,7 @@ impl FilesBuilder {
 
         for path in vfs.all_paths() {
             let content = vfs.read_file(path)?;
-            let relative = path.as_str().strip_prefix('/').unwrap_or(path.as_str());
+            let relative = path.as_str().trim_prefix('/');
 
             match relative.split_once('/') {
                 Some((root, rest)) => {

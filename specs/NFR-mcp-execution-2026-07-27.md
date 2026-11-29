@@ -236,7 +236,9 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 > CDLA-Permissive-2.0, Unicode-3.0, Zlib, BSL-1.0, MPL-2.0), unknown
 > registries/git sources denied, only `crates.io` allowed as a dependency
 > source, and security advisories scanned (RUSTSEC/CVE) — enforced in CI
-> (`security` job, `EmbarkStudios/cargo-deny-action`).
+> (`security` job, `EmbarkStudios/cargo-deny-action`). `deny.toml` ignores no
+> advisory for `chrono`: it is no longer in the dependency tree (#734; `rmcp` 3.12
+> with `default-features = false`).
 > Dependabot version updates for `cargo` and `github-actions` carry a 7 day
 > `cooldown` (`.github/dependabot.yml`, #644); security updates are exempt.
 > Cargo's own cooldown is set too: `.cargo/config.toml` has
@@ -256,11 +258,74 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 > - **Dependabot caveat (predicted, not observed):** once Dependabot runs cargo
 >   1.100 or later, security updates may be delayed by the same key although they
 >   ignore the `cooldown` of `dependabot.yml`. A delayed update opens no pull
->   request; the `cargo-deny` advisories check is the backstop (#738 tracks
->   documenting the Dependabot alert as a second signal).
-> - Not covered: no CI check rejects a lockfile entry younger than the cooldown
->   (#736); the documented `cargo install` commands omit `--locked` and the
->   config file is not published (#735).
+>   request. Two signals show it: the open Dependabot alert with the error
+>   Dependabot records on it, and the `cargo-deny` advisories check (#738).
+> - The config file is not published (#735). The documented `cargo install`
+>   commands deliberately omit `--locked` (user-approved 2026-11-29): cargo 1.100
+>   installs from the `Cargo.lock` packaged with the release by default, so a
+>   dependency fix reaches installed binaries with a new release. The READMEs say
+>   so.
+>
+> **Lockfile age check (#736).** Cargo applies the cooldown only while resolving,
+> so the CI job `lockfile-age` ("Lockfile Publish Age") checks what is already
+> written to `Cargo.lock` with `.github/scripts/check-lock-publish-age.py
+> (--base REV | --since-release) [HEAD_LOCK]`, exactly one mode (Python 3.11+,
+> standard library; its tests are `check-lock-publish-age.test.sh`, run first in
+> the same job).
+> - It runs on pull requests and pushes with changes that need checks, not on the
+>   schedule; `CI Success` needs it, so on a `master` push a failure also blocks a
+>   release.
+> - Baseline in CI: pull requests and pushes make the same call,
+>   `--since-release`. The baseline is the nearest release tag
+>   (`v[0-9]*.[0-9]*.[0-9]*`) strictly before `HEAD`, so a tag on `HEAD` is not
+>   used. With no such tag, or no parent commit, every crates.io entry is checked
+>   (notice). A young version added since the last release therefore keeps pushes
+>   red until it ages or is exempted.
+> - A pull request run checks the merge commit (the checkout sets no `ref:`, full
+>   history and tags), whose first parent is the base tip, so it predicts the
+>   merge push: removing an exemption early or raising the cooldown fails in the
+>   pull request itself, and while `master` is red for a young unexempted version
+>   every pull request is red too. A re-run reuses the same merge commit. `master`
+>   moving between that run and the merge can still change the result.
+> - `--base REV` is for local runs only (`--base origin/master`): the revision's
+>   `Cargo.lock` must be readable; an unreadable or all-zero revision is exit 2.
+> - Checked: crates.io `(name, version)` entries of the head lockfile that the
+>   baseline lacks. Path, git and other-registry entries are skipped.
+> - A version is too new iff `now - pubtime < cooldown`, with `pubtime` from the
+>   sparse index. A missing `pubtime` passes with a warning.
+> - Cooldown: the larger of the baseline's and the working tree's value, each from
+>   its own `.cargo/config.toml` (`PUBLISH_AGE_CONFIG`, repository-relative; a
+>   `registries.crates-io` value overrides the global one). An absent file or key,
+>   `"0"`, or no baseline counts as zero. A change that lowers or removes the
+>   cooldown is still checked under the old value (notice); the new value applies
+>   from the next baseline on. Both zero passes with a notice.
+> - Exemption file `.github/publish-age-exemptions.txt` (read from the head;
+>   absent means none): each line is blank, a `#` comment, or
+>   `<crate> <version> <reason>` with an exact version. An exempted young version
+>   passes with a notice; an entry whose version is not in the lockfile or is old
+>   enough only warns. Because pushes re-check everything since the last release,
+>   an entry must stay, also after the merge, until its version is older than the
+>   cooldown.
+> - Exit codes:
+>
+> | Exit | Meaning |
+> |---|---|
+> | 0 | pass |
+> | 1 | policy failure: young unexempted added version, malformed exemption line, invalid cooldown value or TOML in the head config |
+> | 2 | the check could not run: usage (mode flags, absolute `PUBLISH_AGE_CONFIG`), Python older than 3.11, unreadable or all-zero `--base`, invalid baseline config, git error, index failure after retries, version not in the index, any unforeseen error |
+>
+> - Known limit: a Dependabot security pull request with a young version fails the
+>   job until an exemption is committed on that branch.
+> - Known limit: any matching release tag counts as the baseline, even if that
+>   release failed, so tagging a red commit makes its young versions count as
+>   released.
+>
+> **Deviation from the original plan (user-approved 2026-11-29, review finding
+> SEC-3).** The plan read the cooldown from the head config only, compared a push
+> with its previous head and passed an all-zero base. That let a change relax the
+> rule it was checked by, and let a later push turn a red check green. The
+> stricter-cooldown rule, the release-tag baseline in CI, the two explicit
+> modes and exit 2 for an all-zero base replace those three behaviours.
 
 ## 5. Usability
 
@@ -347,9 +412,9 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 
 | ID | Requirement | Details |
 |----|------------|---------|
-| NFR-POR-010 | Installation methods | `cargo install mcp-execution-cli` (crates.io, recommended); pre-built release binaries (GitHub Releases, per-platform archives); build from source (`cargo install --path crates/mcp-cli`); individual library crates via `cargo add` (all seven are stable libraries from 1.0.0, `NFR-COM-030`). Every channel carries the tagged version, and nothing is published unless the condition of `NFR-MNT-041` holds |
+| NFR-POR-010 | Installation methods | `cargo install mcp-execution-cli` (crates.io, recommended); pre-built release binaries (GitHub Releases, per-platform archives); build from source (`cargo install --path crates/mcp-cli`); individual library crates via `cargo add` (all seven are stable libraries from 1.0.0, `NFR-COM-030`). `cargo install` from crates.io uses the `Cargo.lock` packaged with the release (cargo 1.100 default, no `--locked` in the documented command, #735). Every channel carries the tagged version, and nothing is published unless the condition of `NFR-MNT-041` holds |
 | NFR-POR-011 | Configuration management | A single JSON file, `~/.claude/mcp.json`, read directly from the filesystem, plus one narrow environment-variable exception: `MCP_EXECUTION_LOG_FORMAT` (issue #399) selects diagnostic log format (`text`/`json`) for `mcp-execution-cli` and the `mcp-execution` server binary — an operational logging-output switch, not a secrets-manager-style configuration path, with no secret-shaped value ever accepted or echoed. No other environment-variable-based or secrets-manager-based configuration path exists for this project's *own* configuration (as opposed to the *target* MCP servers it introspects, whose env vars it explicitly validates — see [[#4.1 Confidentiality]]) |
-| NFR-POR-012 | MSRV policy | Rust 1.100 minimum, enforced by a dedicated CI job (`msrv`); rolling policy: MSRV = stable minus two, raised in a minor release (README states it). **One-time exception** (user decision 2026-11-29, #650): 1.100 is newer than stable minus two, so that cargo honours the dependency cooldown (section 4); it ends when Rust 1.102 is stable and the rolling rule applies again. APIs available since 1.100 are not yet adopted (#733). How a raise relates to semver for the library crates is an open decision (OD-3, `NFR-COM-070` to `NFR-COM-072`) |
+| NFR-POR-012 | MSRV policy | Rust 1.100 minimum, enforced by a dedicated CI job (`msrv`); rolling policy: MSRV = stable minus two, raised in a minor release (README states it). **One-time exception** (user decision 2026-11-29, #650): 1.100 is newer than stable minus two, so that cargo honours the dependency cooldown (section 4); it ends when Rust 1.102 is stable and the rolling rule applies again. APIs available since 1.100 are adopted where they leave behaviour unchanged (`trim_prefix`/`trim_suffix`, the never type `!`; #733). How a raise relates to semver for the library crates is an open decision (OD-3, `NFR-COM-070` to `NFR-COM-072`) |
 
 ## 9. Verification Matrix
 
@@ -359,6 +424,7 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 | NFR-PERF-010 | `dhat`-based heap profiling (`profile_memory` example) | Local dev machine | Ad hoc |
 | NFR-SEC-001–025 | Unit + integration test suite (`cargo nextest run --all-features --workspace`) | CI (`test` job) | Every push/PR |
 | NFR-SEC-021 (advisories/licenses/sources) | `cargo-deny` | CI (`security` job) | Every push/PR |
+| Dependency cooldown on locked versions (section 4.5, #736) | `check-lock-publish-age.py` and its test script | CI (`lockfile-age` job) | PRs (on the merge commit) and pushes, both against the last release tag, with changes that need checks; not scheduled |
 | NFR-MNT-010–014 | `cargo nextest run`, `cargo test --doc` | CI | Every push/PR |
 | NFR-MNT-011 (coverage) | `cargo llvm-cov nextest` → Codecov upload | CI (`coverage` job, Linux only) | Every push/PR; **not gating** (`fail_ci_if_error: false`, no threshold check) |
 | NFR-POR-012 (MSRV) | `cargo check`/`build` pinned to Rust 1.100 | CI (`msrv` job) | Every push/PR |
@@ -479,7 +545,7 @@ Traces to: BRD FR-047, SRS FR-047, issues #673, #674, #678, #679.
 | NFR-COM-041 | THE SYSTEM SHALL treat each of these as compatible, allowed in a minor version: adding a public item; adding a variant to or a field of a `#[non_exhaustive]` type; adding a defaulted trait method; adding a cargo feature that is off by default; adding a command, a flag or an optional JSON field (`NFR-COM-060`, `NFR-COM-062`); and tightening an internal limit that is not documented as part of the contract. A patch version SHALL contain only fixes that change no public item | must | A minor release diff contains only these categories; the `CHANGELOG.md` section lists each under "Added" or "Changed" |
 | NFR-COM-042 | THE SYSTEM SHALL mark `#[non_exhaustive]` every public enum and every public struct with public fields that may grow without a major release: error enums, kind and status enums, outcome enums, option and configuration structs and result structs. A struct that callers must create SHALL offer a constructor or builder, because `#[non_exhaustive]` forbids struct-literal construction outside the crate | must | Every public enum of the published crates carries `#[non_exhaustive]` unless it is listed as closed (`NFR-COM-043`); each `#[non_exhaustive]` struct has a documented constructor or builder; the `ResourceKind` case recorded as breaking in the changelog is closed by it |
 | NFR-COM-043 | THE SYSTEM SHALL keep a set exhaustive only when it is closed by definition, SHALL say so in the type's documentation ("closed set: adding a variant is a major change") and SHALL list it in the crate spec | must | Each exhaustive public enum has that sentence in its rustdoc and an entry in its crate spec; an exhaustive enum with no such entry is a defect found by the check of `NFR-COM-042` |
-| NFR-COM-044 | WHERE a type of a third-party crate appears in a public signature, trait implementation or public field, THE SYSTEM SHALL list it in the crate spec with the crate and its version range, and SHALL treat a major-version change of that crate as a breaking change of this crate. THE SYSTEM SHALL NOT add a new foreign type to a public signature without the Ask First decision of OD-4. OD-4 (c), decided: `rmcp::ServerHandler` is accepted on `mcp-execution-server` only; `tracing-subscriber` is out of `mcp-execution-core`; `serde`, `serde_json`, `schemars` and `chrono` (and `clap`, `anyhow` on `mcp-execution-cli`) are accepted and listed in the crate specs; `handlebars` types are not public | must | The crate specs carry the exposure lists; a review check compares each list with the public signatures |
+| NFR-COM-044 | WHERE a type of a third-party crate appears in a public signature, trait implementation or public field, THE SYSTEM SHALL list it in the crate spec with the crate and its version range, and SHALL treat a major-version change of that crate as a breaking change of this crate. THE SYSTEM SHALL NOT add a new foreign type to a public signature without the Ask First decision of OD-4. OD-4 (c), decided: `rmcp::ServerHandler` is accepted on `mcp-execution-server` only; `tracing-subscriber` is out of `mcp-execution-core`; `serde`, `serde_json`, `schemars` and `jiff` (and `clap`, `anyhow` on `mcp-execution-cli`) are accepted (`jiff` replaced `chrono` on 2026-11-29, #734) and listed in the crate specs; `handlebars` types are not public | must | The crate specs carry the exposure lists; a review check compares each list with the public signatures |
 | NFR-COM-045 | WHEN a change is breaking per `NFR-COM-040`, THE SYSTEM SHALL ship it only with a major version bump and record it under `### Breaking` in `CHANGELOG.md`; from 1.0.0 THE SYSTEM SHOULD announce a removal first with `#[deprecated]` (stating the replacement) in an earlier minor release, unless the change fixes a defect that makes the old behavior unsafe | must (deprecation: should) | Each `Breaking` entry names the clause; each removal after 1.0.0 is preceded by a `#[deprecated]` release or carries a recorded safety exception |
 | NFR-COM-046 | THE SYSTEM SHALL treat the serialized form (field names, value types, enum spellings) of a public type as public API only when the type documents it as persisted or wire (`_meta.json`, helper protocol, JSON command output); for any other type the serialized form MAY change in a minor release | should | Types that are wire or persisted carry that statement in rustdoc and are listed in section 12.3; other types do not |
 
@@ -585,13 +651,15 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > workspace, and the order, skip and failure paths against stub `cargo` and `curl` commands; the stub rejects an
 > upload without the override, and the test unsets an inherited one.
 >
-> **CI.** Jobs: `check` (fmt, `cargo sort`, clippy, docs), `security`, `build`, `test` (Node.js 22.18.0; clippy also
+> **CI.** Jobs: `check` (fmt, `cargo sort`, clippy, docs), `security`, `lockfile-age` (section 4.5), `build`, `test` (Node.js 22.18.0; clippy also
 > on the macOS and Windows stable legs), `coverage`, `msrv`, `benchmark`, `publish-dry-run` ("Publish Dry Run": the
 > step "Test the release scripts" runs `wait-ci-success.test.sh` and `publish-crates.test.sh`, then the changelog
 > section, two license files per package and `cargo publish --workspace --dry-run --locked`), `semver`
 > (`cargo-semver-checks` on a full-history checkout against a release tag, `NFR-MNT-046`; only that step is
 > non-blocking until the 1.0.0 baseline, #686, while a failed checkout or tag lookup fails the job) and `node-latest` (latest Node.js, Bun,
-> Deno; fails if the runtime tests skip). `CI Success` needs all of them. Warnings are errors through
+> Deno; fails if the runtime tests skip). `test`, `coverage` and `node-latest` take `tsc` from the committed npm
+> lockfile `.github/tools/package-lock.json` (`typescript` 7.0.2, `npm ci --ignore-scripts`, updated by Dependabot with
+> a 7 day cooldown; #737). `CI Success` needs all of them. Warnings are errors through
 > `build.warnings = "deny"` in `.cargo/config.toml`.
 > - A push to `master` runs every job regardless of the changed paths, and `CI Success` fails there when a needed
 >   job is `skipped`.
@@ -700,9 +768,9 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > **Recommendation.** (c). `EnvFilter` couples the foundation crate, which every other crate depends on, to a
 > logging crate's major version for a helper only the CLI uses; the `rmcp` implementation is inherent to the server
 > crate and its coupling is recorded by `NFR-COM-044` (see also
-> [[decisions/ADR-529-rmcp-3-5-latest-promotion-revisit]]). Also decide the other exposures found in the code: `chrono::DateTime`, `serde_json::Value` and `serde_json::Error`,
+> [[decisions/ADR-529-rmcp-3-5-latest-promotion-revisit]]). Also decide the other exposures found in the code: the date type (`jiff::Timestamp` since #734), `serde_json::Value` and `serde_json::Error`,
 > `handlebars` errors in `mcp-execution-skill`, and the `serde` and `schemars` implementations (recommendation: accept
-> `serde`, `serde_json`, `schemars` and `chrono` and list them; wrap the two `handlebars` error types, since the
+> `serde`, `serde_json`, `schemars` and the date crate (now `jiff`) and list them; wrap the two `handlebars` error types, since the
 > template engine is an implementation detail). Affects `NFR-COM-044`.
 
 > [!question] OD-5: intended public surface of the `cli` and `server` libraries (#675)

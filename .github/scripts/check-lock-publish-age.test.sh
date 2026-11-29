@@ -13,7 +13,15 @@ script="$(cd "$(dirname "$0")" && pwd)/check-lock-publish-age.py"
 python="$(python3 -c 'import sys; print(sys.executable)')"
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+server_pid=''
+stop_server() {
+  if [[ -n "$server_pid" ]]; then
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    server_pid=''
+  fi
+}
+trap 'stop_server; rm -rf "$tmp"' EXIT
 
 # CI runners have no git identity, and a developer's signing or hook settings must not apply.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
@@ -133,11 +141,11 @@ check() {
       "$python" "$script" "$@") >"$tmp/log" 2>&1 || status=$?
 }
 
-# expect <exit status> [<argument>...]; the arguments default to the base commit.
+# expect <exit status> [<argument>...]; the arguments default to `--base <base commit>`.
 expect() {
   local want="$1"
   shift
-  if [[ $# -eq 0 ]]; then set -- "$base"; fi
+  if [[ $# -eq 0 ]]; then set -- --base "$base"; fi
   check "$@"
   [[ "$status" == "$want" ]] || die "exit status $status, expected $want"
   if grep -q '^Traceback' "$tmp/log"; then die "uncaught exception"; fi
@@ -157,6 +165,30 @@ annotated() {
     lines="$(grep -F -- "$text" <<<"$lines" || true)"
   done
   [[ -n "$lines" ]] || die "no annotation with: $*"
+}
+
+# commit_all: commits the whole working tree, deletions included.
+commit_all() {
+  git -C "$tmp/repo" add -A -f
+  git -C "$tmp/repo" commit -q --allow-empty -m change
+}
+
+# release <tag>: commits the working tree and tags the commit.
+release() {
+  commit_all
+  git -C "$tmp/repo" tag "$1"
+}
+
+# unrelated: a further commit that leaves the lockfile alone.
+unrelated() {
+  echo "$RANDOM" >>"$tmp/repo/unrelated"
+  commit_all
+}
+
+# commit_base: the base revision becomes the current working tree, config included.
+commit_base() {
+  commit_all
+  base="$(git -C "$tmp/repo" rev-parse HEAD)"
 }
 
 # --- outcomes ---
@@ -243,7 +275,7 @@ fresh "explicit head lock"
   registry other-young 1.0.0
 } | lock >"$tmp/repo/other.lock"
 publish other-young 1.0.0 "$young"
-expect 1 "$base" other.lock
+expect 1 --base "$base" other.lock
 annotated error other-young
 
 # --- exemptions ---
@@ -306,7 +338,25 @@ for line in \
   annotated error
 done
 
+fresh "missing exemptions file, old version"
+rm "$tmp/repo/.github/publish-age-exemptions.txt"
+adds fresh-crate 2.0.0 "$old"
+expect 0
+not_logged '^::warning'
+
+fresh "missing exemptions file, young version"
+rm "$tmp/repo/.github/publish-age-exemptions.txt"
+adds fresh-crate 2.0.0 "$young"
+expect 1
+annotated error fresh-crate 2.0.0
+
 # --- cooldown value ---
+
+fresh "zero cooldown with a unit"
+adds fresh-crate 2.0.0 "$young"
+cooldown '0 days'
+expect 0
+annotated notice
 
 fresh "zero cooldown"
 adds fresh-crate 2.0.0 "$young"
@@ -380,23 +430,354 @@ PUBLISH_AGE_CONFIG=other-config.toml expect 1
 PUBLISH_AGE_CONFIG=other-config.toml PUBLISH_AGE_EXEMPTIONS=other-exemptions.txt expect 0
 annotated notice fresh-crate
 
+# --- cooldown source: the stricter of the base and head configs ---
+
+fresh "head lowers the cooldown"
+commit_base
+cooldown '1 day'
+adds fresh-crate 2.0.0 $((now - 3 * day))
+expect 1
+annotated notice 'lower than base' '1 day' '7 days'
+annotated error fresh-crate 2.0.0
+
+fresh "head adds a zero registry override"
+commit_base
+printf '[registry]\nglobal-min-publish-age = "7 days"\n[registries.crates-io]\nmin-publish-age = "0"\n' | config
+adds fresh-crate 2.0.0 "$young"
+expect 1
+annotated notice 'lower than base'
+
+fresh "head deletes the config"
+commit_base
+rm "$tmp/repo/.cargo/config.toml"
+adds fresh-crate 2.0.0 "$young"
+expect 1
+annotated error fresh-crate 2.0.0
+
+fresh "head raises the cooldown"
+commit_base
+cooldown '14 days'
+adds fresh-crate 2.0.0 $((now - 10 * day))
+expect 1
+not_logged 'lower than base'
+
+fresh "base registry override beats its global value"
+printf '[registry]\nglobal-min-publish-age = "0"\n[registries.crates-io]\nmin-publish-age = "7 days"\n' | config
+commit_base
+cooldown 0
+adds fresh-crate 2.0.0 "$young"
+expect 1
+
+# fresh() commits no config, so the base side of these is an absent file.
+for case in 3:1 8:0; do
+  fresh "base without a config, version ${case%:*} days old"
+  adds fresh-crate 2.0.0 $((now - ${case%:*} * day))
+  expect "${case#*:}"
+
+  fresh "base config without the key, version ${case%:*} days old"
+  printf '[build]\nwarnings = "deny"\n' | config
+  commit_base
+  cooldown '7 days'
+  adds fresh-crate 2.0.0 $((now - ${case%:*} * day))
+  expect "${case#*:}"
+done
+
+# unconfigured <absent|no_key|zero>: a config that sets no cooldown.
+unconfigured() {
+  case "$1" in
+    absent) rm -f "$tmp/repo/.cargo/config.toml" ;;
+    no_key) printf '[build]\nwarnings = "deny"\n' | config ;;
+    zero) cooldown 0 ;;
+  esac
+}
+
+for base_side in absent no_key zero; do
+  for head_side in absent no_key zero; do
+    fresh "no cooldown on either side: base $base_side, head $head_side"
+    unconfigured "$base_side"
+    commit_base
+    unconfigured "$head_side"
+    adds fresh-crate 2.0.0 "$young"
+    expect 0
+    annotated notice
+    not_logged '^::error'
+  done
+done
+
+for invalid in '[registry]\nglobal-min-publish-age = "soon"\n' '[registry\n'; do
+  fresh "invalid base config: $invalid"
+  printf '%b' "$invalid" | config
+  commit_base
+  cooldown '7 days'
+  adds fresh-crate 2.0.0 "$old"
+  expect 2
+  annotated error
+done
+
+fresh "invalid head value over a valid base"
+commit_base
+cooldown soon
+adds fresh-crate 2.0.0 "$old"
+expect 1
+annotated error
+
+# --- since the last release ---
+
+fresh "a young version stays flagged on the next push"
+release v0.1.0
+adds fresh-crate 2.0.0 "$young"
+commit_all
+unrelated
+expect 1 --since-release
+annotated notice v0.1.0
+annotated error fresh-crate 2.0.0
+
+fresh "a lowered cooldown after the release does not apply"
+release v0.1.0
+cooldown '1 day'
+adds fresh-crate 2.0.0 $((now - 3 * day))
+commit_all
+unrelated
+expect 1 --since-release
+annotated notice 'lower than base'
+
+fresh "a tag on HEAD is not the baseline"
+release v0.1.0
+adds fresh-crate 2.0.0 "$young"
+release v0.2.0
+expect 1 --since-release
+annotated notice v0.1.0
+annotated error fresh-crate 2.0.0
+
+fresh "a version in the release is not checked"
+adds fresh-crate 2.0.0 "$young"
+release v0.1.0
+unrelated
+expect 0 --since-release
+annotated notice v0.1.0
+not_logged '^::error'
+
+# Without a tag the baseline is empty, so even `kept` from the first commit is checked.
+for tags in none head; do
+  fresh "no release tag before HEAD ($tags tagged), old entries only"
+  adds fresh-crate 2.0.0 "$old"
+  commit_all
+  if [[ "$tags" == head ]]; then git -C "$tmp/repo" tag v0.1.0; fi
+  expect 0 --since-release
+  annotated notice 'checking every entry'
+  not_logged '^::error'
+
+  fresh "no release tag before HEAD ($tags tagged), one young entry"
+  : >"$tmp/index/$(index_path kept)"
+  publish kept 1.0.0 "$young"
+  unrelated
+  if [[ "$tags" == head ]]; then git -C "$tmp/repo" tag v0.1.0; fi
+  expect 1 --since-release
+  annotated notice 'checking every entry'
+  annotated error kept 1.0.0
+done
+
+fresh "HEAD without a parent"
+: >"$tmp/index/$(index_path kept)"
+publish kept 1.0.0 "$young"
+expect 1 --since-release
+annotated notice 'checking every entry'
+annotated error kept 1.0.0
+
+# Each ignored tag sits on a commit that already locks the young version: choosing it would pass.
+for tag in nightly v1.2 vX.Y.Z; do
+  fresh "tag $tag is not a release"
+  release v0.1.0
+  adds fresh-crate 2.0.0 "$young"
+  release "$tag"
+  unrelated
+  expect 1 --since-release
+  annotated notice v0.1.0
+  annotated error fresh-crate 2.0.0
+done
+
+fresh "a release tag on a side branch is not a baseline"
+release v0.1.0
+adds fresh-crate 2.0.0 "$young"
+commit_all
+main_branch="$(git -C "$tmp/repo" symbolic-ref --short HEAD)"
+git -C "$tmp/repo" checkout -q -b side
+unrelated
+git -C "$tmp/repo" tag v9.9.9
+git -C "$tmp/repo" checkout -q "$main_branch"
+echo change >"$tmp/repo/main-only"
+commit_all
+expect 1 --since-release
+annotated notice v0.1.0
+annotated error fresh-crate 2.0.0
+
+fresh "the nearest release tag wins"
+release v0.9.0
+adds fresh-crate 2.0.0 "$young"
+release v0.10.0
+unrelated
+expect 0 --since-release
+annotated notice v0.10.0
+not_logged '^::error'
+
+fresh "exempted version since the release, then aged"
+release v0.1.0
+adds fresh-crate 2.0.0 "$young"
+echo 'fresh-crate 2.0.0 urgent security fix' | exemptions
+commit_all
+unrelated
+expect 0 --since-release
+annotated notice fresh-crate 2.0.0
+not_logged '^::warning'
+now=$((now + 8 * day)) expect 0 --since-release
+annotated warning fresh-crate 2.0.0
+
+# --- merge commits, as a pull request is checked ---
+
+# start_branch: further commits go to `change`, branched from the current commit.
+start_branch() {
+  main_branch="$(git -C "$tmp/repo" symbolic-ref --short HEAD)"
+  git -C "$tmp/repo" checkout -q -b change
+}
+
+end_branch() { git -C "$tmp/repo" checkout -q "$main_branch"; }
+
+# merge_branch: HEAD becomes a merge commit with the parents (main, change).
+merge_branch() { git -C "$tmp/repo" merge -q --no-ff -m merge change; }
+
+fresh "merge commit: the baseline follows the first parent"
+release v0.1.0
+start_branch
+adds fresh-crate 2.0.0 "$young"
+commit_all
+end_branch
+echo moved >"$tmp/repo/main-only"
+release v0.2.0
+merge_branch
+expect 1 --since-release
+annotated notice v0.2.0
+annotated error fresh-crate 2.0.0
+
+fresh "merge commit: the branch removes an exemption"
+release v0.1.0
+adds fresh-crate 2.0.0 "$young"
+echo 'fresh-crate 2.0.0 urgent security fix' | exemptions
+commit_all
+start_branch
+exemptions </dev/null
+commit_all
+end_branch
+unrelated
+merge_branch
+expect 1 --since-release
+annotated error fresh-crate 2.0.0
+
+fresh "merge commit: the branch raises the cooldown"
+cooldown '2 days'
+release v0.1.0
+adds fresh-crate 2.0.0 $((now - 3 * day))
+commit_all
+start_branch
+cooldown '7 days'
+commit_all
+end_branch
+unrelated
+merge_branch
+expect 1 --since-release
+annotated error fresh-crate 2.0.0
+
 # --- base revision ---
 
 fresh "all-zero base"
-adds fresh-crate 2.0.0 "$young"
-expect 0 "$zero"
-annotated notice
+adds fresh-crate 2.0.0 "$old"
+expect 2 --base "$zero"
+annotated error
 
 fresh "unknown base"
 adds fresh-crate 2.0.0 "$old"
-expect 2 1111111111111111111111111111111111111111
+expect 2 --base 1111111111111111111111111111111111111111
 annotated error
 
 fresh "base without a lockfile"
 git -C "$tmp/repo" rm -q --cached Cargo.lock
 git -C "$tmp/repo" commit -q -m 'no lock'
-expect 2 "$(git -C "$tmp/repo" rev-parse HEAD)"
+expect 2 --base "$(git -C "$tmp/repo" rev-parse HEAD)"
 annotated error
+
+fresh "empty base"
+adds fresh-crate 2.0.0 "$young"
+git -C "$tmp/repo" add Cargo.lock
+expect 2 --base ''
+annotated error
+
+# --- retries ---
+
+cat >"$tmp/server.py" <<'PY'
+"""Serves the index; the first <count> requests are answered with <status> instead."""
+import functools, http.server, pathlib, sys
+
+root, status, count, port_file, requests = sys.argv[1:]
+failures = int(count)
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        global failures
+        with open(requests, "a") as log:
+            log.write(self.path + "\n")
+        if failures:
+            failures -= 1
+            self.send_error(int(status))
+        else:
+            super().do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=root))
+partial = pathlib.Path(port_file + ".partial")
+partial.write_text(str(server.server_port))
+partial.rename(port_file)
+server.serve_forever()
+PY
+
+# serve <status> <count>: an HTTP index failing its first <count> requests with <status>.
+serve() {
+  stop_server
+  rm -f "$tmp/port"
+  : >"$tmp/requests"
+  "$python" -I "$tmp/server.py" "$tmp/index" "$1" "$2" "$tmp/port" "$tmp/requests" >"$tmp/server.log" 2>&1 &
+  server_pid=$!
+  local attempt
+  for attempt in {1..100}; do
+    if [[ -f "$tmp/port" ]]; then return; fi
+    sleep 0.1
+  done
+  cat "$tmp/server.log" >&2
+  die "index server did not start after $attempt attempts"
+}
+
+requests() { grep -c . "$tmp/requests" || true; }
+
+# check_served <exit status>: runs the checker against the server of `serve`.
+check_served() {
+  no_proxy=127.0.0.1 index_url="http://127.0.0.1:$(cat "$tmp/port")" expect "$1"
+}
+
+fresh "a server error is retried"
+adds fresh-crate 2.0.0 "$old"
+serve 503 1
+check_served 0
+[[ "$(requests)" == 2 ]] || die "$(requests) requests, expected 2"
+
+fresh "a client error is not retried"
+adds fresh-crate 2.0.0 "$old"
+serve 404 1
+check_served 2
+annotated error fresh-crate
+[[ "$(requests)" == 1 ]] || die "$(requests) requests, expected 1"
+stop_server
 
 # --- index layout ---
 
@@ -457,20 +838,46 @@ rm "$tmp/repo/Cargo.lock"
 expect 2
 annotated error
 
-fresh "unparseable cargo config"
+fresh "unparseable head cargo config"
 adds fresh-crate 2.0.0 "$old"
 echo '[registry' | config
-expect 2
+expect 1
 annotated error
 
+# usage_error <argument>...: refused before anything is checked.
+usage_error() {
+  check "$@"
+  [[ "$status" == 2 ]] || die "exit status $status, expected 2 for: $*"
+  if grep -q '^Traceback' "$tmp/log"; then die "uncaught exception"; fi
+}
+
 fresh "no arguments"
-check
-[[ "$status" == 2 ]] || die "exit status $status, expected 2"
+usage_error
+
+fresh "neither mode"
+adds fresh-crate 2.0.0 "$old"
+usage_error "$base"
+usage_error Cargo.lock
+
+fresh "both modes"
+adds fresh-crate 2.0.0 "$old"
+release v0.1.0
+unrelated
+usage_error --base "$base" --since-release
+usage_error --since-release --base "$base"
+
+fresh "base mode without a revision"
+usage_error --base
+
+fresh "absolute config path"
+adds fresh-crate 2.0.0 "$old"
+PUBLISH_AGE_CONFIG="$tmp/repo/.cargo/config.toml" expect 2
+annotated error
 
 # A faked version works on any interpreter; `tomllib` stays importable, so only the check can fail.
 fresh "old Python is refused"
 status=0
-(cd "$tmp/repo" && "$python" - "$script" "$base" >"$tmp/log" 2>&1 <<'PY') || status=$?
+(cd "$tmp/repo" && "$python" - "$script" --base "$base" >"$tmp/log" 2>&1 <<'PY') || status=$?
 import collections, runpy, sys
 Version = collections.namedtuple("Version", "major minor micro releaselevel serial")
 sys.version_info = Version(3, 10, 0, "final", 0)
@@ -484,7 +891,7 @@ logged '3\.11'
 if [[ -x /usr/bin/python3 ]] && /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info >= (3, 11))'; then
   fresh "real Python older than 3.11"
   status=0
-  (cd "$tmp/repo" && /usr/bin/python3 "$script" "$base") >"$tmp/log" 2>&1 || status=$?
+  (cd "$tmp/repo" && /usr/bin/python3 "$script" --base "$base") >"$tmp/log" 2>&1 || status=$?
   [[ "$status" == 2 ]] || die "exit status $status, expected 2"
   logged '3\.11'
 fi

@@ -4,7 +4,6 @@
 //! the script ends the readers get [`DRAIN_GRACE`]; a process the script left behind that still
 //! holds a pipe cannot keep the runner waiting, its reader is aborted and the loss is reported.
 
-use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
@@ -621,7 +620,7 @@ pub(crate) async fn drain(mut out: PipeCapture, mut err: PipeCapture, grace: Dur
 }
 
 /// Resumes the script's group if a terminal Ctrl-Z stops it; pends forever without a terminal.
-async fn keep_script_running(foreground: Option<&ForegroundGroup>) -> Infallible {
+async fn keep_script_running(foreground: Option<&ForegroundGroup>) -> ! {
     match foreground {
         Some(group) => group.keep_running().await,
         None => std::future::pending().await,

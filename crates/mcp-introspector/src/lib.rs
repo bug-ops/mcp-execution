@@ -54,7 +54,7 @@ use mcp_execution_core::annotations::{AnnotationTitle, Hint, ToolAnnotations};
 use mcp_execution_core::helper_protocol::MAX_RESPONSE_LINE_BYTES;
 use mcp_execution_core::provenance::ToolDigestEntry;
 use mcp_execution_core::{
-    Error, ResourceKind, Result, ServerConfig, ServerId, ToolName, Transport,
+    Error, ResourceKind, Result, ServerConfig, ServerId, ToolName, Transport, counted,
     validate_server_config,
 };
 use rmcp::RoleClient;
@@ -699,7 +699,10 @@ impl Introspector {
 
         let info = build_server_info(&server_id, discovery.peer_meta, discovery.tools)?;
 
-        tracing::info!("Successfully discovered {} tools", info.tools.len());
+        tracing::info!(
+            "Successfully discovered {}",
+            counted(info.tools.len(), "tool", "tools")
+        );
 
         Ok(Discovery {
             info,
@@ -1362,9 +1365,9 @@ fn build_server_info(
     tool_list: Vec<rmcp::model::Tool>,
 ) -> Result<ServerInfo> {
     tracing::debug!(
-        "Server {} responded with {} tools",
+        "Server {} responded with {}",
         server_id,
-        tool_list.len()
+        counted(tool_list.len(), "tool", "tools")
     );
 
     if tool_list.len() > MAX_TOOL_COUNT {

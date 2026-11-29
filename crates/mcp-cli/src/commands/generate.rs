@@ -15,7 +15,7 @@ use mcp_execution_codegen::GeneratedCode;
 use mcp_execution_codegen::package::PackageGenerator;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_core::untrusted::sanitize_untrusted_inline;
-use mcp_execution_core::{Error as CoreError, ServerConfig, ServerId, ServerSlug};
+use mcp_execution_core::{Error as CoreError, ServerConfig, ServerId, ServerSlug, counted};
 use mcp_execution_files::{ExportOptions, FilesBuilder};
 use mcp_execution_introspector::{Introspector, ServerInfo};
 use serde::Serialize;
@@ -184,8 +184,8 @@ async fn discover_server_info(
         .context("failed to introspect MCP server")?;
 
     info!(
-        "Discovered {} tools from server '{}'",
-        server_info.tools.len(),
+        "Discovered {} from server '{}'",
+        counted(server_info.tools.len(), "tool", "tools"),
         server_info.name
     );
 

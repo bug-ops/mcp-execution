@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **CI**: a `lockfile-age` job rejects newly locked crate versions younger than the dependency cooldown unless exempted; issue #736
+
 ### Fixed
 
+- **`mcp-execution-codegen`, `-cli`, `-introspector`**: a count of one takes the singular noun in the `index.ts` header, the `stats` line and discovery logs; issue #731
+- **`mcp-execution-cli`**: `run --save` and policy files are checked and size-limited on the opened file; issue #730
 - **`mcp-execution-skill`**: `scripts list` and `scripts check` check the opened script file and read at most `MAX_SCRIPT_BYTES` from it; issue #721 (#732)
 - **`mcp-execution-skill`**: **breaking** a skill description is validated by `SkillDescription`, which `GenerateSkillResult::server_description` now holds; issue #722 (#732)
 - **`mcp-execution-skill`**: **breaking** a custom servers directory survives serialization as a `servers_dir` key, also in the `generate_skill` result; issue #724 (#732)
@@ -17,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`mcp-execution-core`, `-server`**: **breaking** `chrono` is replaced by `jiff`; public timestamps are `jiff::Timestamp` and serialized fractions drop trailing zeros; issue #734
+- **CI**: TypeScript is pinned through `.github/tools/package-lock.json`; issue #737
+- **Workspace**: code uses APIs available since Rust 1.100; issue #733
+- **Docs**: install instructions state which lockfile is used, and the contributor guide covers delayed security updates; issues #735, #738
 - **`mcp-execution-skill`**: the crate README describes the current API and its examples compile as doctests; issue #723 (#732)
 - **`mcp-execution-skill`**: a servers directory holding an `@` a skill host would not read as a mention is accepted; issue #725 (#732)
 - **Release workflow**: waits for `CI Success` of the tagged `master` commit instead of re-running CI and publishes crates in dependency order; every `master` push runs all CI jobs (#729)

@@ -47,9 +47,9 @@
 
 use crate::annotations::ToolAnnotations;
 use crate::provenance::{GenerationProvenance, ToolEntryDigest};
-use crate::{RegularFileError, ServerId, ToolName, open_regular_file};
+use crate::{BoundedBytes, RegularFileError, ServerId, ToolName, open_regular_file, read_bounded};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Current schema version of the `_meta.json` sidecar format.
@@ -521,18 +521,17 @@ pub fn read_server_metadata(dir: &Path) -> Result<ServerMetadata, MetadataReadEr
             limit: MAX_METADATA_FILE_BYTES,
         });
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_METADATA_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(MetadataReadError::Unreadable)?;
-    if let Ok(len) = u64::try_from(bytes.len())
-        && len > MAX_METADATA_FILE_BYTES
-    {
-        return Err(MetadataReadError::TooLarge {
-            size: len,
-            limit: MAX_METADATA_FILE_BYTES,
-        });
-    }
+    let bytes =
+        match read_bounded(file, MAX_METADATA_FILE_BYTES).map_err(MetadataReadError::Unreadable)? {
+            BoundedBytes::Complete(bytes) => bytes,
+            // The file grew past the size judged above; one byte over is all that was read.
+            BoundedBytes::Truncated(_) => {
+                return Err(MetadataReadError::TooLarge {
+                    size: MAX_METADATA_FILE_BYTES + 1,
+                    limit: MAX_METADATA_FILE_BYTES,
+                });
+            }
+        };
 
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(MetadataReadError::Malformed)?;

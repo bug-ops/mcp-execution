@@ -54,7 +54,7 @@ part of the CLI contract (`NFR-COM-065`).
 | ID | Plan id | Question | Decision (2026-11-25) |
 |----|---------|----------|------------------------|
 | OD-5 | D1 | Public surface of `cli` and `server` (#675) | (a), narrower than the first proposal: `cli` exposes only `Cli` and `run` (`runtime` is `#[doc(hidden)]`); `server` hides `clock`, `state` and the output-directory re-exports |
-| OD-4 | D2 | Foreign types (#678) | (c): `rmcp::ServerHandler` on the server only; core drops `log_filter`, the `tracing-filter` feature and `tracing-subscriber`; the cap policy is the `#[doc(hidden)]` `core::cli::RmcpLogCap` (workspace-internal, no copied helper); `handlebars` errors are boxed; `serde`, `serde_json`, `schemars`, `chrono`, and `clap`/`anyhow` on `cli`, are accepted |
+| OD-4 | D2 | Foreign types (#678) | (c): `rmcp::ServerHandler` on the server only; core drops `log_filter`, the `tracing-filter` feature and `tracing-subscriber`; the cap policy is the `#[doc(hidden)]` `core::cli::RmcpLogCap` (workspace-internal, no copied helper); `handlebars` errors are boxed; `serde`, `serde_json`, `schemars`, `jiff`, and `clap`/`anyhow` on `cli`, are accepted. **Amended 2026-11-29 (#734, section 3.2):** `jiff` replaces the `chrono` accepted on 2026-11-25 |
 | OD-1 | D3 | Rename "progressive" (#680) | (a): module `package`, `PackageGenerator`, `templates/package/`, flag `--servers-dir`, `examples/generated-package-usage.md`; no shim |
 | none | D4 | Per-tool digests (#683) | Deferred past 1.0; if added, an optional `_meta.json` v3 field (`NFR-COM-053`); post-1.0 work in #688. **Amended 2026-11-25 (section 3.1):** landed before 1.0.0 |
 | OD-2 | OD-2 | Wire compatibility window | (a): exact match for 1.x, a bump only in a major, additive optional fields inside a version. Not decided: whether the saved-script header gets a version before 1.0.0 |
@@ -81,9 +81,19 @@ tools ([[../core/spec#7. Per-tool digests (#688)]]).
 | core `forbidden_*` and `env_name_charset_*` helpers | removed (no users) |
 | core path-confinement primitives | public |
 | server `GeneratedServerInfo::id` | `ServerSlug`; the listing skips other directories |
+| core `read_bounded`, `BoundedBytes` (#730), `counted` (#731), added 2026-11-29 | `#[doc(hidden)]`, workspace-internal |
 
 In the same batch the never-constructed `TemplateError::RegistrationFailed` and the unreachable
 `OutputPathError::InvalidServerId` are removed (#691), and Windows reserved device names leave the slug rule (#696).
+
+### 3.2 Amendments (2026-11-29)
+
+**OD-4, date and time type (#734, user decision on the issue).** The accepted foreign date type is `jiff::Timestamp`
+(`jiff` 1.x) in place of `chrono::DateTime<Utc>`: `chrono` is unmaintained (RUSTSEC-2026-0543). `chrono` leaves the
+whole dependency tree, which needs `rmcp` 3.12 with `default-features = false`, and `deny.toml` no longer ignores the
+advisory. Timestamps are still RFC 3339 UTC with `Z`; a serialized fraction drops trailing zeros (`.500Z` becomes
+`.5Z`). The JSON schemas of the server results are unchanged in type, format and required fields. This is a breaking
+change of `mcp-execution-core` and `mcp-execution-server`.
 
 ## 4. Consequences
 

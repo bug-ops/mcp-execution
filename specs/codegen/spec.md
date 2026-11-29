@@ -148,7 +148,7 @@ For a server with N tools, exactly `N + 7` files (`FIXED_FILE_COUNT` = 7;
 | File | Content |
 |---|---|
 | `{typescriptName}.ts` × N | One per tool: a single JSDoc header (`@tool`, `@server`, optional `@category`/`@keywords`/`@description`, annotation tags), the exported async function, `{Name}Params`/`{Name}Result` types, and one trailing line `runIfMain(import.meta.url, {name});`. No inline command-line block, no fixed explanatory comments (#567) |
-| `index.ts` | Re-exports every tool (grouped by category if provided) + `callMCPTool` from the runtime bridge. Unchanged by the script-first work |
+| `index.ts` | Re-exports every tool (grouped by category if provided) + `callMCPTool` from the runtime bridge. Unchanged by the script-first work. The header reads `This server provides 1 tool:` for one tool and `N tools:` otherwise (core `counted`, #731) |
 | `catalog.ts` | Type-only signatures, one per tool, sorted by TypeScript name (see [[#13.4 Typed tool catalog (#566)]]) |
 | `_runtime/mcp-bridge.ts` | Connection management + JSON-RPC client (see [[#8. Runtime Bridge (`_runtime/mcp-bridge.ts`)]]) |
 | `_runtime/cli.ts` | Shared single-call module exporting `runIfMain` (see [[#13.6 Single-call mode (#567, #570, #583)]]); static text, identical for every server, no server-supplied data |

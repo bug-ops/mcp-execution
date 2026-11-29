@@ -182,7 +182,8 @@ pub fn init_logging(
 /// of using `Result` consistently across command handlers.
 pub async fn execute_command(command: Commands, output_format: OutputFormat) -> Result<ExitCode> {
     crate::runtime::signal::reset_inherited_child_disposition();
-    Ok(match dispatch(command, output_format).await {
+    // Boxed so the large per-command futures are not inlined into every caller (`large_futures`).
+    Ok(match Box::pin(dispatch(command, output_format)).await {
         Ok(code) => code,
         Err(err) => report_and_classify(&err),
     })
@@ -242,7 +243,8 @@ async fn dispatch(command: Commands, output_format: OutputFormat) -> Result<Exit
         Commands::Setup => commands::setup::run(output_format).await,
         Commands::Completions { shell } => run_completions(shell).await,
         Commands::Run(args) => commands::run::run(args, output_format).await,
-        Commands::Call(args) => commands::call::run(args, output_format).await,
+        // Boxed: over the `large_futures` limit on Windows targets only.
+        Commands::Call(args) => Box::pin(commands::call::run(args, output_format)).await,
         Commands::Scripts { action } => commands::scripts::run(action, output_format).await,
         Commands::Stats(args) => commands::stats::run(args, output_format).await,
         Commands::Catalog(args) => Ok(commands::catalog::run(args)),

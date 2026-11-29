@@ -119,11 +119,11 @@ pub fn frontmatter_block(content: &str) -> Result<&str, SkillMetadataError> {
         .captures(content)
         .ok_or(SkillMetadataError::MissingFrontmatter)?
         .extract();
-    let delimiter_rest = delimiter_rest.strip_suffix('\r').unwrap_or(delimiter_rest);
+    let delimiter_rest = delimiter_rest.trim_suffix('\r');
     if !delimiter_rest.trim_end_matches([' ', '\t']).is_empty() || block.contains("---") {
         return Err(SkillMetadataError::AmbiguousFrontmatterDelimiter);
     }
-    Ok(block.strip_suffix('\n').unwrap_or(block))
+    Ok(block.trim_suffix('\n'))
 }
 
 /// Refuses a restricted key under either reading of the block: as written, and with every line

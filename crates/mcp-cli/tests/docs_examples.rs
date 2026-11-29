@@ -615,7 +615,7 @@ fn bash_problems(doc: &Path, text: &str, generated: &Path) -> Vec<String> {
         .filter(|f| matches!(f.lang.as_str(), "bash" | "sh" | "shell"))
     {
         for (line, raw) in logical_lines(fence) {
-            let command_line = raw.strip_prefix("$ ").unwrap_or(&raw);
+            let command_line = raw.trim_prefix("$ ");
             let located = |message: String| format!("{}:{line}: {message}", doc.display());
             if command_line.starts_with("mcp-execution-cli ") && is_synopsis(command_line) {
                 continue;

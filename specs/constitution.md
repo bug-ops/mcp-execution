@@ -74,7 +74,7 @@ related:
   bug it guards against) — the test suite is also a changelog of past
   security/correctness incidents.
 - Fakeable time: `mcp-server` injects a `Clock` trait (`SystemClock` in
-  production, `TestClock` in tests) rather than calling `Utc::now()`
+  production, `TestClock` in tests) rather than calling `jiff::Timestamp::now()`
   directly, so expiry logic is deterministically testable.
 
 ## IV. Code Style
