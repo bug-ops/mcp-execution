@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`mcp-execution-skill`**: `scripts list` and `scripts check` check the opened script file and read at most `MAX_SCRIPT_BYTES` from it (#721)
+- **`mcp-execution-skill`**: **breaking** a skill description is validated by `SkillDescription`, which `GenerateSkillResult::server_description` now holds (#722)
+- **`mcp-execution-skill`**: **breaking** a custom servers directory survives serialization as a `servers_dir` key, also in the `generate_skill` result (#724)
+- **`mcp-execution-skill`**: a count of one takes the singular noun in generated skill text (#726)
+
 ### Changed
 
+- **`mcp-execution-skill`**: the crate README describes the current API and its examples compile as doctests (#723)
+- **`mcp-execution-skill`**: a servers directory holding an `@` a skill host would not read as a mention is accepted (#725)
 - **Release workflow**: waits for `CI Success` of the tagged `master` commit instead of re-running CI and publishes crates in dependency order; every `master` push runs all CI jobs (#729)
 
 ## [0.12.0] - 2026-11-29

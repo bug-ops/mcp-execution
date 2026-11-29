@@ -74,5 +74,5 @@ pub use types::{
 // Re-export skill types from mcp-skill crate
 pub use mcp_execution_skill::{
     GenerateSkillParams, GenerateSkillResult, SaveSkillParams, SaveSkillResult, SkillCategory,
-    SkillMetadata, SkillTool, ToolExample,
+    SkillDescription, SkillDescriptionError, SkillMetadata, SkillTool, ToolExample,
 };

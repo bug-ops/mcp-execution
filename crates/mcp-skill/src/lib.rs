@@ -13,14 +13,14 @@
 //! # Examples
 //!
 //! ```no_run
-//! use mcp_execution_core::ServerSlug;
-//! use mcp_execution_skill::{scan_tools_directory, build_skill_context, ScanError};
-//! use std::path::Path;
+//! use mcp_execution_core::{ServerId, ServerSlug, ServersDir};
+//! use mcp_execution_skill::{build_skill_context, scan_tools_directory};
 //!
-//! # async fn example() -> Result<(), ScanError> {
-//! let result = scan_tools_directory(Path::new("~/.claude/servers/github")).await?;
-//! let server_id = ServerSlug::new("github").unwrap();
-//! let context = build_skill_context(&server_id, &result.tools, None, None, None);
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let slug = ServerSlug::new("github")?;
+//! let server_dir = ServersDir::resolve(None)?.server(&ServerId::from(slug.clone()));
+//! let result = scan_tools_directory(&server_dir).await?;
+//! let context = build_skill_context(&slug, &result.tools, None, None, None);
 //! # Ok(())
 //! # }
 //! ```
@@ -49,3 +49,8 @@ pub use types::{
     SkillDescriptionError, SkillDirectoryMismatch, SkillMetadata, SkillName, SkillNameError,
     SkillTool, ToolExample,
 };
+
+/// Compiles the README examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

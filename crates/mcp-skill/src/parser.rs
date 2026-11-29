@@ -988,12 +988,17 @@ pub fn extract_skill_metadata(
         }
     }
     let description = require_field(frontmatter.description, "description")?;
-    let description_len = description.chars().count();
-    if description_len > crate::types::MAX_SKILL_DESCRIPTION_LENGTH {
-        return Err(SkillMetadataError::DescriptionTooLong {
-            len: description_len,
-            limit: crate::types::MAX_SKILL_DESCRIPTION_LENGTH,
-        });
+    match crate::types::SkillDescription::new(&description) {
+        Ok(_) => {}
+        // Unreachable after `require_field`; mapped like the `SkillName` arm above.
+        Err(crate::types::SkillDescriptionError::Empty) => {
+            return Err(SkillMetadataError::MissingField {
+                field: "description",
+            });
+        }
+        Err(crate::types::SkillDescriptionError::TooLong { len, limit }) => {
+            return Err(SkillMetadataError::DescriptionTooLong { len, limit });
+        }
     }
 
     if let Some(line) = first_command_form(content) {

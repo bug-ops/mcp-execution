@@ -440,7 +440,8 @@ pub enum Commands {
         ///
         /// Default: ~/.claude/servers. A given directory is written into the skill as an
         /// absolute path, and refused if it cannot be written there verbatim (for example one
-        /// holding a quote, a backtick or `@`).
+        /// holding a single quote or a backtick); an `@` a skill host would read as a mention
+        /// is refused.
         #[arg(long)]
         servers_dir: Option<PathBuf>,
 

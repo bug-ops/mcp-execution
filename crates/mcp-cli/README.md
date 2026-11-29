@@ -283,7 +283,7 @@ mcp-execution-cli skill --server <SERVER_ID> [OPTIONS]
 **Options**:
 
 - `--server, -s <ID>`: Server identifier (required)
-- `--servers-dir <PATH>`: Custom servers directory. Its absolute path is written into the skill; a path that cannot be written verbatim (more than 500 characters, or holding a quote, a backtick, `@`, `---`, control characters or host placeholders) is refused with exit 2
+- `--servers-dir <PATH>`: Custom servers directory. Its absolute path is written into the skill; a path that cannot be written verbatim (more than 500 characters, or holding a single quote (`'` or U+2018 to U+201B), a backtick, `---`, control characters or host placeholders) is refused with exit 2; an `@` a skill host would read as a mention is refused
 - `--output, -o <PATH>`: Custom output path
 - `--skill-name <NAME>`: Custom skill name
 - `--hint <HINT>`: Use case hints (repeatable)

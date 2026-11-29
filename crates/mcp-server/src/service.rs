@@ -4975,6 +4975,8 @@ mod tests {
             "{}",
             parsed.generation_prompt
         );
+        let wire: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(wire["servers_dir"], serde_json::json!(plain), "{text}");
 
         let quoted = temp_dir.path().join("o'brien");
         write_one_tool_server(&quoted).await;

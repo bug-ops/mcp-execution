@@ -64,6 +64,9 @@ pub const MAX_USE_CASE_HINTS: usize = 20;
 /// Rewriting such a path to keep it inert would change which directory it names, so a path that
 /// cannot be written unchanged is refused instead.
 ///
+/// Serializes as the path string. Deserializing runs [`ServersDirText::new`], so a path that is
+/// absolute only on another platform is refused.
+///
 /// # Examples
 ///
 /// ```
@@ -77,8 +80,23 @@ pub const MAX_USE_CASE_HINTS: usize = 20;
 ///     Err(ServersDirTextError::NotAbsolute)
 /// );
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
 pub struct ServersDirText(String);
+
+impl TryFrom<String> for ServersDirText {
+    type Error = ServersDirTextError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::new(Path::new(&text))
+    }
+}
+
+impl From<ServersDirText> for String {
+    fn from(dir: ServersDirText) -> Self {
+        dir.0
+    }
+}
 
 impl ServersDirText {
     /// Validates `dir` without touching the filesystem.
@@ -87,16 +105,19 @@ impl ServersDirText {
     ///
     /// Returns [`ServersDirTextError::NotAbsolute`] for a relative path, and
     /// [`ServersDirTextError::NotPlainText`] for one that is not UTF-8, is longer than 500
-    /// characters, holds a quote (including U+2018 to U+201B, which PowerShell reads as single
-    /// quotes), backtick or `@`, or holds anything a skill host would not read as plain text.
+    /// characters, holds a single quote (`'`, or U+2018 to U+201B, which PowerShell reads as
+    /// one) or a backtick, or holds anything a skill host would not read as plain text, such as
+    /// an `@` it would read as a mention.
     ///
     /// # Examples
     ///
     /// ```
     /// use mcp_execution_skill::ServersDirText;
     ///
-    /// let quoted = std::env::current_dir().unwrap().join("it's");
-    /// assert!(ServersDirText::new(&quoted).is_err());
+    /// let current = std::env::current_dir().unwrap();
+    /// assert!(ServersDirText::new(&current.join("it's")).is_err());
+    /// assert!(ServersDirText::new(&current.join("jdoe@example.com")).is_ok());
+    /// assert!(ServersDirText::new(&current.join("a @b")).is_err());
     /// ```
     pub fn new(dir: &Path) -> Result<Self, ServersDirTextError> {
         if !dir.is_absolute() {
@@ -104,9 +125,8 @@ impl ServersDirText {
         }
         dir.to_str()
             .filter(|text| {
-                !text.contains([
-                    '`', '\'', '@', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}',
-                ]) && skill_field(text) == *text
+                !text.contains(['`', '\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'])
+                    && skill_field(text) == *text
             })
             .map(|text| Self(text.to_string()))
             .ok_or(ServersDirTextError::NotPlainText)
@@ -149,8 +169,9 @@ pub enum ServersDirTextError {
     /// The path cannot be written into a skill without changing it.
     #[error(
         "the servers directory cannot be named in a skill: its path must be UTF-8, at most 500 \
-         characters, and free of control characters, quotes, backticks, '@', '---' and host \
-         placeholders"
+         characters, and free of control characters, single quotes (' or U+2018 to U+201B), \
+         backticks, '---' and host placeholders; an '@' a skill host would read as a mention is \
+         refused"
     )]
     NotPlainText,
 }
@@ -231,7 +252,7 @@ pub struct GenerateSkillResult {
     /// Suggested skill name.
     pub skill_name: String,
 
-    /// Server description (inferred from tools).
+    /// Server description (inferred from tools), written into the skill's frontmatter.
     pub server_description: Option<SkillDescription>,
 
     /// Tools grouped by category.
@@ -281,8 +302,9 @@ pub struct GenerateSkillResult {
     #[serde(default)]
     pub use_case_hints: Vec<String>,
 
-    /// The custom servers directory the skill names; not part of the wire format.
-    #[serde(skip)]
+    /// The custom servers directory the skill names; absent from the serialized form for the
+    /// default directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) servers_dir: Option<ServersDirText>,
 }
 
@@ -710,6 +732,8 @@ pub enum SkillDescriptionError {
 /// A validated skill description: not blank and at most [`MAX_SKILL_DESCRIPTION_LENGTH`] `char`s.
 ///
 /// Holding one proves the frontmatter bound was checked, so a render never has to check it again.
+/// The text is kept as given: [`crate::render_skill_md`] refuses it with
+/// [`TemplateError::NotInert`](crate::TemplateError::NotInert) when a host would act on it.
 /// Serializes as a string; deserializing an invalid string fails.
 ///
 /// # Examples
@@ -740,7 +764,17 @@ impl SkillDescription {
     /// assert!(SkillDescription::new(&"a".repeat(1025)).is_err());
     /// ```
     pub fn new(text: &str) -> Result<Self, SkillDescriptionError> {
-        todo!("validate a description of {} bytes", text.len())
+        if text.trim().is_empty() {
+            return Err(SkillDescriptionError::Empty);
+        }
+        let len = text.chars().count();
+        if len > MAX_SKILL_DESCRIPTION_LENGTH {
+            return Err(SkillDescriptionError::TooLong {
+                len,
+                limit: MAX_SKILL_DESCRIPTION_LENGTH,
+            });
+        }
+        Ok(Self(text.to_owned()))
     }
 
     /// The description, exactly as given.
