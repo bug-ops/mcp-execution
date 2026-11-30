@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dependencies**: cargo skips versions younger than 7 days, checked in CI by a `lockfile-age` job; issues #650, #736 (#739, #746)
 - **Release**: the workflow waits for `CI Success` of the tagged `master` commit and publishes crates in dependency order; issue #728 (#729)
 - **CI**: Dependabot auto-merge covers only Cargo patch and minor updates, TypeScript is pinned, documentation-only pull requests skip checks, and the semver check blocks from a 1.0.0 baseline; issues #686, #737, #743, #744 (#746, #755)
-- **Docs**: install and contributor guides cover lockfile use and delayed security updates, the `mcp-execution-skill` README is rewritten, and the 1.0 contract decisions are recorded; issues #643, #669, #723, #735, #738 (#732, #739, #746, #755)
+- **Docs**: install and contributor guides cover lockfile use and delayed security updates, the `mcp-execution-skill` README is rewritten, and the 1.0 contract decisions are recorded; issues #643, #669, #723, #735, #738, #749 (#732, #739, #746, #755, #756)
 - **Internal**: code uses Rust 1.100 APIs; issue #733 (#746)
 
 ### Fixed
