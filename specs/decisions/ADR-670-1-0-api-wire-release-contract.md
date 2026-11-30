@@ -101,7 +101,9 @@ change of `mcp-execution-core` and `mcp-execution-server`.
 - The `cargo semver-checks` job of #679 blocks once the baseline release tag is 1.0.0 or later (#686,
   `NFR-MNT-046`). The `release` environment item of the crates.io trusted publishers (#706) is closed.
 - Not yet done before the 1.0.0 tag: the confirmation that the semver step reaches all seven crates (NFR section
-  12.6; #747, related to #669, not a sub-issue).
+  12.6; #747, open, related to #669, not a sub-issue).
+- The next release is 0.13.0 (dated 2026-11-30; being prepared, not tagged), not 1.0.0. It is the first run of the
+  release graph and publishing script of #728 (NFR section 12.6). The semver promise stays not in force.
 
 ## 5. See Also
 

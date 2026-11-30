@@ -1689,7 +1689,7 @@ otherwise only by tests. The question provenance exists to answer, whether the s
 endpoint changed since generation, is unmet, so a server that adds, removes or rewords a tool is invisible
 until a script misbehaves. The record is one aggregate digest, not one per tool (`GenerationProvenance`,
 `crates/mcp-core/src/provenance.rs:650-657`), so exact attribution of a changed tool needs a per-tool digest
-recorded at generation. The locked `rmcp` 3.10.0 carries `ttl_ms` and `cache_scope` on the tools listing result
+recorded at generation. `rmcp` 3.10.0, the version locked when this was written, carries `ttl_ms` and `cache_scope` on the tools listing result
 (`rmcp-3.10.0/src/model.rs:1920-1936`), but the introspector keeps only `page.tools` and `page.next_cursor`
 (`crates/mcp-introspector/src/lib.rs:738-744`) and no code in `crates/` reads either field.
 

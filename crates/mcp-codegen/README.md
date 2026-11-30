@@ -21,7 +21,7 @@ cargo add mcp-execution-codegen
 
 ### SDK Generation
 
-```rust
+```rust,no_run
 use mcp_execution_codegen::package::PackageGenerator;
 use mcp_execution_introspector::Introspector;
 use mcp_execution_core::{ServerId, ServerConfig};
@@ -30,10 +30,10 @@ use mcp_execution_core::{ServerId, ServerConfig};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Introspect MCP server
     let introspector = Introspector::new();
-    let server_id = ServerId::new("github");
+    let server_id = ServerId::new("github")?;
     let config = ServerConfig::builder()
         .command("github-mcp-server".to_string())
-        .build();
+        .build()?;
     let info = introspector.discover_server(server_id, &config).await?;
 
     // 2. Generate the SDK files
@@ -46,11 +46,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 > [!TIP]
-> Generated files include: one `.ts` file per tool, `index.ts` re-exports, `catalog.ts` (one type-only signature per tool), and the `_runtime/mcp-bridge.ts` and `_runtime/cli.ts` helpers.
+> Generated files include: one `.ts` file per tool, `index.ts` re-exports, `catalog.ts` (one type-only signature per tool), the `_runtime/mcp-bridge.ts` and `_runtime/cli.ts` helpers, the `_meta.json` sidecar, `package.json` and `tsconfig.json`.
 
 ### Generated Files: `tsconfig.json` is a Leaf Configuration
 
-The generator produces `package.json`, `tsconfig.json`, and one `.ts` file per tool. Both JSON files are regenerated on every `generate` call — **manual edits will be lost.**
+Alongside the TypeScript files the generator writes `package.json` and `tsconfig.json`. Both are regenerated on every `generate` call — **manual edits will be lost.**
 
 **Important:** The generated `tsconfig.json` is a **leaf configuration** not intended to be `extends`-ed by other TypeScript configs. If your own `tsconfig.json` extends the generated one, `"noEmit": true` will be inherited, which silently prevents your TypeScript build from emitting output.
 
@@ -96,7 +96,7 @@ When a server declares an output schema, `CreateIssueResult` is its converted ty
 
 `_runtime/mcp-bridge.ts` is a thin client of the `mcp-execution-cli` helper, not an MCP client. It frames each `callMCPTool(serverId, toolName, params, resultSource?)` call as a line of JSON on a channel and maps the response, so connections, validation, result extraction and limits live in one Rust implementation. The channel is the one `mcp-execution-cli run` registers for a script or, for a tool file run directly with `node`, a hidden `mcp-execution-cli helper` process (binary: `$MCP_EXECUTION_CLI`, else `mcp-execution-cli` on `PATH`; a set but unusable value is an error with no fallback).
 
-The bridge throws only `McpToolError` (`kind`: `tool_error`, `rpc_error`, `call_failed`, `write_skipped`); server text is in `serverMessage`. `closeAllConnections`, the SIGINT and SIGTERM handlers and `MCPBRIDGE_REQUEST_TIMEOUT_MS` are gone. `MCPBRIDGE_DEBUG=1` prints diagnostics to stderr and `MCPBRIDGE_OBSERVE_SHAPES=<file>` records result shapes for `generate --observed-shapes`. Generated output from an earlier release must be regenerated.
+The bridge throws only `McpToolError` (`kind`: `tool_error`, `rpc_error`, `call_failed`, `write_skipped`); server text is in `serverMessage`. `closeAllConnections`, the SIGINT and SIGTERM handlers and `MCPBRIDGE_REQUEST_TIMEOUT_MS` are gone. `MCPBRIDGE_DEBUG=1` prints diagnostics to stderr and `MCPBRIDGE_OBSERVE_SHAPES=<file>` records result shapes for `generate --observed-shapes`. Output generated before 0.12.0 must be regenerated.
 
 ## Features
 
@@ -104,7 +104,7 @@ The bridge throws only `McpToolError` (`kind`: `tool_error`, `rpc_error`, `call_
 - **Type-Safe Types**: Full TypeScript parameter and result types, with unions, intersections and local references
 - **JSDoc Documentation**: Complete documentation from MCP schemas
 - **Compact Catalog**: One type-only signature per tool in `catalog.ts`
-- **Handlebars Templates**: Customizable code generation
+- **Handlebars Templates**: Code is rendered from built-in templates
 
 ## Type Conversion
 
@@ -141,9 +141,10 @@ The code generator applies JSDoc sanitization to every field that originates fro
 
 - Tool `name` and `description` (truncated to 256 chars, `*/` escaped, CR/LF stripped)
 - Server `name` and `version` (same rules, `version` truncated to 64 chars)
-- Every `description` field inside `input_schema` JSON recursively
+- Every `description` string of `input_schema` that is rendered as a doc comment (256 chars)
 - Categorization fields: `category` (128 chars), `keywords`, `short_description` (256 chars each)
-- Non-string `description` values in schemas are replaced with `null`
+
+A `description` that is not a string is ignored.
 
 This prevents malicious MCP servers from injecting arbitrary TypeScript by embedding `*/` in their metadata.
 

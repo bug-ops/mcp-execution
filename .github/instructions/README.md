@@ -71,7 +71,7 @@ Update instructions when:
 ## References
 
 - **Official Documentation**: <https://docs.github.com/en/copilot/tutorials/use-custom-instructions>
-- **Project Guidelines**: `../CLAUDE.md`
+- **Project Guidelines**: `../../CLAUDE.md`
 - **Microsoft Rust Guidelines**: <https://microsoft.github.io/rust-guidelines/agents/all.txt>
 
 ## Verification

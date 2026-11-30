@@ -16,6 +16,11 @@ cargo install mcp-execution-server
 
 The install uses the `Cargo.lock` shipped with the release, so dependency fixes arrive with a new release.
 
+Pre-built `mcp-execution` binaries are attached to each
+[GitHub release](https://github.com/bug-ops/mcp-execution/releases/latest) as
+`mcp-execution-<platform>.tar.gz` (`.zip` on Windows), for `linux`, `macos` and `windows` on
+`amd64` and `arm64`.
+
 Or build from the workspace root:
 
 ```bash
@@ -67,7 +72,7 @@ Add to `~/.claude/mcp.json`:
 
 ### Programmatic Usage
 
-```rust
+```rust,no_run
 use mcp_execution_server::GeneratorService;
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
@@ -90,7 +95,7 @@ Connect to an MCP server and discover its tools.
 {
   "server_id": "github",
   "command": "npx",
-  "args": ["-y", "@anthropic/mcp-execution-server-github"],
+  "args": ["-y", "@modelcontextprotocol/server-github"],
   "env": { "GITHUB_TOKEN": "..." }
 }
 ```
@@ -115,11 +120,12 @@ Generate TypeScript files using Claude's categorization.
 
 ### `list_generated_servers`
 
-List all servers with generated SDK files.
+List all servers with generated SDK files. `generated_at` is an RFC 3339 timestamp; a fraction of a
+second drops its trailing zeros, as in `expires_at` of `introspect_server`.
 
 ### `generate_skill`
 
-Analyze generated files and return context for SKILL.md generation. A server id containing `---` is refused, because no skill for it could be saved.
+Analyze generated files and return context for SKILL.md generation. A server id containing `---` is refused, because no skill for it could be saved. With a custom `servers_dir`, the result carries it back as the `servers_dir` key.
 
 ### `save_skill`
 

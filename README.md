@@ -79,8 +79,9 @@ curl -L https://github.com/bug-ops/mcp-execution/releases/latest/download/mcp-ex
 # Linux (ARM64)
 curl -L https://github.com/bug-ops/mcp-execution/releases/latest/download/mcp-execution-cli-linux-arm64.tar.gz | tar xz
 
-# Windows (x86_64)
-# Download mcp-execution-cli-windows-amd64.zip from releases page
+# Windows (x86_64 or ARM64)
+# Download mcp-execution-cli-windows-amd64.zip or
+# mcp-execution-cli-windows-arm64.zip from the releases page
 ```
 
 </details>
@@ -209,7 +210,7 @@ Optional checks and limits:
 |------|--------|
 | `--typecheck` | Runs `tsc --noEmit` first and exits 2 before node starts on a type error. Skipped with a note, and the script runs, when `tsc` is missing, when Node type definitions are not installed, or when the dependencies of the generated SDK are not installed (run `npm install` in the server directory to enable the check). Real type errors in your script still exit 2. |
 | `--dry-run` | Executes only the tools listed under `reads` in the policy file and skips every other call, rejecting it with `write_skipped`; the report lists the skipped writes and says the result is incomplete. |
-| `--policy FILE` | Policy file for `--dry-run`: JSON `{"reads":["github/list_issues"]}`. Default: `mcp-execution/policy.json` in the per-user config directory. The default policy is empty, so every call counts as a write. |
+| `--policy FILE` | Policy file for `--dry-run`: JSON `{"version":1,"reads":["github/list_issues"]}`. Default: `mcp-execution/policy.json` in the per-user config directory. The default policy is empty, so every call counts as a write. |
 | `--restrict` | Limits file reads to the script, the servers directory and the run directory, and grants no file writes, child processes or workers. Network access is narrowed only on Node.js 25 and later. On Windows the flag needs Node.js below 25 (exit 2 otherwise), so network access is not narrowed there. |
 | `--save NAME` | Saves the script as a named recipe after it exits 0 (see below). `--overwrite` replaces an existing recipe. |
 
@@ -293,7 +294,7 @@ The Bun and Deno rows are exercised by `acceptance_runtime_compat` against the f
 mcp-execution-cli → {mcp-execution-codegen, mcp-execution-introspector, mcp-execution-files, mcp-execution-core, mcp-execution-skill}
 mcp-execution-server → {mcp-execution-codegen, mcp-execution-introspector, mcp-execution-files, mcp-execution-core, mcp-execution-skill}
 mcp-execution-codegen → {mcp-execution-introspector, mcp-execution-core}
-mcp-execution-files → mcp-execution-codegen
+mcp-execution-files → {mcp-execution-codegen, mcp-execution-core}
 mcp-execution-introspector → {rmcp, mcp-execution-core}
 mcp-execution-skill → mcp-execution-core
 ```
@@ -347,6 +348,7 @@ Breaking changes to act on when coming from 0.x:
 - **Generated output**: `_meta.json` is at schema version 3, and the bridge is a thin client of the `mcp-execution-cli` helper. A tool file run directly with `node` needs a matching `mcp-execution-cli` (`MCP_EXECUTION_CLI` or `PATH`). `closeAllConnections`, the bridge's SIGINT/SIGTERM handlers and `MCPBRIDGE_REQUEST_TIMEOUT_MS` are removed.
 - **CLI**: `generate` and `introspect` accept exactly one of `--from-config`, a positional command, or `--http`/`--sse`. `call` takes the tool after `--`. Exit code 6 means a script run by `run` failed. The `--progressive-output` flag of `generate` and `drift` is now `--servers-dir`. The JSON result of `setup` replaces `node_version` with `runtime` and `caveat`.
 - **Names**: server IDs and tool names consist only of Unicode `Identifier_Status=Allowed` characters, so a server exposing a tool named with a space or `@`/`+`/`(`/`&`/`<`/`>` fails introspection instead of being accepted. The `server_id` of the MCP tools must be 1-64 lowercase letters, digits or hyphens; any other value is a tool result with `isError: true`. Windows reserved device names (`con`, `prn`, `aux`, `nul`, `com0`-`com9`, `lpt0`-`lpt9`) are not valid server directory names on any platform: `--name con` is rejected, and a name derived from a command or URL gets `-server` appended. In any letter case, these names also give a generated tool file and its export a `_2`-style suffix, and are rejected as saved script names (`--save`).
+- **Library API** (since 0.13.0): the MSRV is Rust 1.100. Public timestamps are `jiff::Timestamp` instead of `chrono::DateTime<Utc>`, and serialized fractions of a second drop trailing zeros. `GenerateSkillResult::server_description` holds a validated `SkillDescription`, and a custom servers directory is serialized as `servers_dir`, also in the `generate_skill` result.
 - **npm package**: the standalone `mcp-execution-runtime` package was removed in v0.9.0; use the TypeScript bridge written by `mcp-execution-cli generate`.
 
 The complete list is in the `### Breaking` section of each release in the [changelog](CHANGELOG.md).

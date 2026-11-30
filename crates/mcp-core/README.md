@@ -31,9 +31,10 @@ let config = ServerConfig::builder()
     .arg("--rm".to_string())
     .arg("ghcr.io/org/mcp-execution-server".to_string())
     .env("LOG_LEVEL".to_string(), "debug".to_string())
-    .build();
+    .build()?;
 
-let server_id = ServerId::new("github").unwrap();
+let server_id = ServerId::new("github")?;
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ### Domain Types
@@ -77,21 +78,20 @@ fn process_server(id: &str) -> Result<()> {
 
 ### Command Validation
 
-```rust
-use mcp_execution_core::{ServerConfig, validate_server_config};
+`ServerConfigBuilder::build` and deserialization both run `validate_server_config`, so a
+`ServerConfig` is validated by construction:
 
-let config = ServerConfig::builder()
+```rust
+use mcp_execution_core::ServerConfig;
+
+// A shell metacharacter in an argument is refused
+let result = ServerConfig::builder()
     .command("npx".to_string())
-    .arg("-y".to_string())
-    .arg("@modelcontextprotocol/server-github".to_string())
+    .arg("server; rm -rf /".to_string())
     .build();
 
-// Validates against command injection
-validate_server_config(&config)?;
+assert!(result.is_err());
 ```
-
-> [!WARNING]
-> Always validate server configurations before execution to prevent command injection attacks.
 
 ## Features
 
@@ -108,7 +108,9 @@ validate_server_config(&config)?;
 |------|-------------|
 | `ServerId` | Unique server identifier (newtype over String) |
 | `ToolName` | MCP tool name (newtype over String) |
-| `ServerConfig` | Server configuration with command, args, env |
+| `ServerSlug` | Server identifier restricted to lowercase letters, digits and hyphens |
+| `ServersDir`, `SkillsDir` | Resolved base directories for generated servers and skills |
+| `ServerConfig` | Validated server configuration |
 | `Transport` | Transport-specific config enum (Stdio, Http, Sse) |
 | `Error` | Error type with contextual information |
 | `Result<T>` | Alias for `std::result::Result<T, Error>` |
@@ -117,11 +119,18 @@ validate_server_config(&config)?;
 
 | Module | Description |
 |--------|-------------|
-| `confinement` | Shared resolve-and-confine filesystem walk (`resolve_confined_path`), symlink-safe writes (`write_confined_file`, `open_confined_write`) and reads (`open_regular_file`) |
-| `provenance` | `GenerationProvenance`/`ConfigFingerprint`/`ToolDigest` — SHA-256 digests recording when and against what server state a `_meta.json` sidecar was generated |
+| `provenance` | `GenerationProvenance`/`ConfigFingerprint`/`ToolDigest` — SHA-256 digests and a `jiff::Timestamp` recording when and against what server state a `_meta.json` sidecar was generated |
 | `untrusted` | `sanitize_untrusted_text`/`sanitize_untrusted_inline` — neutralizes attacker-controlled text (control chars, bidi overrides, invisible Unicode) before it reaches LLM-facing prompts or error messages |
 | `metadata` | `ServerMetadata`, `METADATA_SCHEMA_VERSION`, shared generated-file naming constants |
-| `cli` | Shared CLI helpers reused by `mcp-execution-cli` |
+| `annotations` | `ToolAnnotations` and `Hint` — the annotations a server declares for a tool |
+| `helper_protocol` | Wire constants shared by the generated runtime bridge and the `mcp-execution-cli` helper |
+| `cli` | Shared CLI types reused by the binaries (`OutputFormat`, `LogFormat`, `ExitCode`) |
+
+The path-confinement functions are exported at the crate root: `resolve_confined_path`,
+`write_confined_file`, `open_confined_write` and `open_regular_file`.
+
+Timestamps in this workspace are [`jiff::Timestamp`](https://docs.rs/jiff). Serialized as RFC 3339,
+a fraction of a second drops its trailing zeros.
 
 ## Related Crates
 

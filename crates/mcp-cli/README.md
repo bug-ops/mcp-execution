@@ -23,6 +23,13 @@ curl -L https://github.com/bug-ops/mcp-execution/releases/latest/download/mcp-ex
 
 # Linux (x86_64)
 curl -L https://github.com/bug-ops/mcp-execution/releases/latest/download/mcp-execution-cli-linux-amd64.tar.gz | tar xz
+
+# Linux (ARM64)
+curl -L https://github.com/bug-ops/mcp-execution/releases/latest/download/mcp-execution-cli-linux-arm64.tar.gz | tar xz
+
+# Windows (x86_64 or ARM64)
+# Download mcp-execution-cli-windows-amd64.zip or
+# mcp-execution-cli-windows-arm64.zip from the releases page
 ```
 
 ### From crates.io
@@ -93,6 +100,15 @@ mcp-execution-cli completions zsh > ~/.zsh/completions/_mcp-execution-cli
 mcp-execution-cli completions fish > ~/.config/fish/completions/mcp-execution-cli.fish
 ```
 
+## Global Options
+
+Every command accepts these:
+
+- `-v, --verbose`: Debug-level logging
+- `--format <FORMAT>`: Output format (`json`, `text`, `pretty`; default `pretty`)
+- `--log-format <FORMAT>`: Diagnostic log format on stderr (`text`, `json`); falls back to
+  `MCP_EXECUTION_LOG_FORMAT` when unset
+
 ## Commands
 
 ### `generate`
@@ -116,10 +132,9 @@ mcp-execution-cli generate <SERVER> [OPTIONS]
 - `--discover-timeout-secs <SECS>`: Tool discovery timeout (1-600s; conflicts with `--from-config`)
 - `--name <NAME>`: Custom server name for output directory
 - `--servers-dir <PATH>`: Custom output directory
+- `--observed-shapes <FILE>`: Result shapes recorded with `MCPBRIDGE_OBSERVE_SHAPES=<file>`, used as
+  type hints for tools without an output schema
 - `--dry-run`: Preview files that would be generated without writing to disk
-- `--format <FORMAT>`: Output format (json, text, pretty)
-- `--log-format <FORMAT>`: Diagnostic log format (text, json); falls back to
-  `MCP_EXECUTION_LOG_FORMAT` when unset
 
 **Examples**:
 
@@ -158,7 +173,7 @@ mcp-execution-cli call --http https://api.example.com/mcp -- echo
 Run a TypeScript script against the generated servers with bounded output:
 
 ```bash
-mcp-execution-cli run [SCRIPT|-] [OPTIONS] [-- ARGS...]
+mcp-execution-cli run <SCRIPT|-> [OPTIONS] [-- ARGS...]
 ```
 
 The script imports `mcp:<server-id>` (a server's tools) and `mcp:helpers` (`paginate`, `mapBounded`).
@@ -171,7 +186,7 @@ The script imports `mcp:<server-id>` (a server's tools) and `mcp:helpers` (`pagi
 - `--max-stderr <BYTES>`: Stderr printed before the rest is spilled (default 4096)
 - `--typecheck`: Run `tsc --noEmit` first; a type error exits 2 before node starts. Skipped with a note, and the script runs, when `tsc` is missing or when Node type definitions or the generated SDK's dependencies are not installed (run `npm install` in the server directory to enable the check); real type errors in the script still exit 2
 - `--dry-run`: Execute only the tools listed under `reads` in the policy file; skip and report every other call
-- `--policy <FILE>`: Policy for `--dry-run`, JSON `{"reads":["github/list_issues"]}` (default: `mcp-execution/policy.json` in the per-user config directory)
+- `--policy <FILE>`: Policy for `--dry-run`, JSON `{"version":1,"reads":["github/list_issues"]}` (default: `mcp-execution/policy.json` in the per-user config directory)
 - `--restrict`: Narrow file reads to the script, the servers directory and the run directory; no file writes, child processes or workers. Network is narrowed on Node.js 25 and later only. On Windows the flag needs Node.js below 25 (exit 2 otherwise), so network is not narrowed there
 - `--save <NAME>`: Save the script as a recipe in `~/.claude/skills/<server>/scripts/` after it exits 0; `--overwrite` replaces an existing one
 
@@ -244,10 +259,7 @@ mcp-execution-cli introspect <SERVER> [OPTIONS]
 - `--header <KEY=VALUE>`: HTTP headers (repeatable; conflicts with `--from-config`)
 - `--connect-timeout-secs <SECS>`: Connection timeout (1-600s; conflicts with `--from-config`)
 - `--discover-timeout-secs <SECS>`: Tool discovery timeout (1-600s; conflicts with `--from-config`)
-- `--detailed`: Show full input/output schemas
-- `--format <FORMAT>`: Output format (json, text, pretty)
-- `--log-format <FORMAT>`: Diagnostic log format (text, json); falls back to
-  `MCP_EXECUTION_LOG_FORMAT` when unset
+- `-d, --detailed`: Show full input/output schemas
 
 **Examples**:
 
@@ -371,7 +383,7 @@ mcp-execution-cli completions <SHELL>
 ```
 
 > [!NOTE]
-> Supported shells: bash, zsh, fish, powershell
+> Supported shells: bash, zsh, fish, powershell, elvish
 
 ## Features
 
@@ -380,7 +392,7 @@ mcp-execution-cli completions <SHELL>
 - **Saved Scripts and Measurement**: `scripts`, `stats` and `drift`
 - **Type-Safe**: Full TypeScript interfaces from MCP schemas
 - **Multiple Transports**: stdio, HTTP, SSE, Docker
-- **Shell Completions**: bash, zsh, fish, PowerShell
+- **Shell Completions**: bash, zsh, fish, PowerShell, Elvish
 
 ## Security
 

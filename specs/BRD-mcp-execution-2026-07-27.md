@@ -645,21 +645,23 @@ shared between this BRD and the SRS for traceability.
     public signatures are listed with their coupling rule; each wire format has one version constant, a stated
     compatibility window and committed fixtures; `cargo semver-checks` guards every crate.
   - *Priority*: Must
-  - *Status*: planned (#670, #673 to #680)
+  - *Status*: API freeze implemented (#673 to #680); the semver promise binds from the 1.0.0 tag, which is not
+    released (#669, #747)
 - **FR-048**: As a user and as a script author, I need the command-line contract (commands, flags, exit codes and
   `--format json` output) and the tool schemas of the `mcp-execution` server to be stable within a major version,
   so that my scripts, CI jobs and skills keep working.
   - *Acceptance criteria*: the documented commands, flags, exit-code values and JSON field sets change only in a
     major release; results go to stdout and diagnostics to stderr; human-readable formats are not promised.
   - *Priority*: Must
-  - *Status*: planned (#670)
+  - *Status*: contract specified (#670); binds from the 1.0.0 tag, which is not released
 - **FR-049**: As a maintainer, I need a release pipeline that proves a tag is releasable before anything is
   published, so that a failed release never leaves a half-published version.
   - *Acceptance criteria*: the full check set passes before anything is published; a publish dry-run precedes
     the real publish; release notes come from the curated `CHANGELOG.md`; the tag, the manifests and the changelog
     agree; a rehearsal release succeeds before 1.0.0.
   - *Priority*: Must
-  - *Status*: planned (#669, #670)
+  - *Status*: pipeline implemented (#672, #728), rehearsed by `v0.12.0` on the former job graph; the current
+    graph has not run yet (first run: release 0.13.0, not tagged)
 
 ## Non-Functional Requirements
 

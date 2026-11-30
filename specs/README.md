@@ -340,11 +340,14 @@ header keeps `v` = 1 for the 1.x line and any format change is a major release. 
 
 The API freeze items (#674 to #680) and the release pipeline (#672, `NFR-MNT-040` to `NFR-MNT-044`) are implemented.
 The pipeline now waits for `CI Success` of the tagged `master` commit and publishes with its own ordering script
-(#728); that graph has not run in GitHub Actions yet. The rehearsal (`NFR-MNT-049`) was the `v0.12.0` release on the
+(#728); that graph has not run in GitHub Actions yet. Its first run will be release 0.13.0 (dated 2026-11-30, being
+prepared, not tagged or published; what it exercises is listed in
+[[NFR-mcp-execution-2026-07-27#12.6 Release pipeline]]). 1.0.0 is not released with it. The rehearsal (`NFR-MNT-049`) was the `v0.12.0` release on the
 former graph, and it is treated as the trial release (`NFR-MNT-049`). The semver check blocks once the baseline
 release tag is 1.0.0 or later (#686), and the crates.io `release` environment item (#706) is closed. Not yet done
-before the tag: confirm that the semver step reaches all seven crates (NFR section 12.6; #747, related to #669, not a
-sub-issue).
+before the 1.0.0 tag: confirm that the semver step reaches all seven crates (NFR section 12.6; #747, open, related to
+#669, not a sub-issue). On `master` at `c9ad55c` it reached two of the seven, because `rmcp` 3.12.0 is younger than the
+cooldown until 2026-12-03.
 
 ## See Also
 
