@@ -21,7 +21,7 @@ related:
 
 > [!abstract]
 > Quality attribute requirements for **mcp-execution**, workspace version
-> `0.11.0`. Based on ISO/IEC 25010:2011. Traceable to
+> `0.13.0` at the 2026-11-30 pass (that release is in preparation, not tagged). Based on ISO/IEC 25010:2011. Traceable to
 > [[BRD-mcp-execution-2026-07-27]]. Every target below is either (a) a
 > literal constant already enforced in the codebase, (b) a measured figure
 > already published in `README.md`, or (c) explicitly marked as **not
@@ -193,7 +193,7 @@ service-level Availability target (no hosted component exists).
 | NFR-SEC-021 | Resource-exhaustion (CWE-400) bounds at every layer, each derived from the layer below rather than independently chosen | See table below; this cascading-by-value relationship is itself a tested invariant (data that already cleared a lower layer's bound must never be deterministically rejected by a higher layer for merely being as large as already allowed) |
 | NFR-SEC-022 | Prompt-injection / Markdown-injection defense for LLM-facing or document-embedded untrusted text | `sanitize_untrusted_text` (control-character, line-separator, and bidi-override/isolate flattening to spaces, plus bidi-mark removal, plus — #425 — removal of the Unicode Tags block U+E0000-U+E007F, U+FEFF, and the U+2060-U+2064 invisible-operator run, and flattening of U+200B to a space; closes an invisible-payload smuggling channel a tokenizer reads but a human reviewer can't see, for that specific enumerated character set; plus — #431 — on the already-filtered text, a whole-value variation-selector total (drops every selector once the total exceeds 16, regardless of distribution across runs/base characters) combined with a per-run threshold (drops a run over 2 when the total stays under that bound) — the whole-value total specifically closes the case a per-run-only check does not: a payload spread as many short runs across many base characters; plus length truncation) plus `wrap_untrusted_block` (`<untrusted-data>...</untrusted-data>`, `&`/`<`/`>`-escaped body) — applied by `mcp-skill` (tool metadata, `skill_name`, and — #429 — `use_case_hints`, itself also count-bounded via `MAX_USE_CASE_HINTS`) and `mcp-server`, regression-tested against an explicit boundary-forgery attempt |
 | NFR-SEC-023 | The generated TypeScript runtime bridge cannot silently drift from the Rust source of truth for its own security rules | The `mcp_execution_core::helper_protocol` values, the observed-shape bounds and the identifier pattern are rendered into `_runtime/mcp-bridge.ts` from the Rust constants at generation time (via `BridgeContext::default()`, hand-written with no `derive(Default)`), not hand-copied; the bridge mirrors no configuration validation since #575, and the accessors that fed the former mirror are removed (#687)
-| NFR-SEC-024 | Log-injection (forged log lines via embedded control characters/newlines in attacker-influenced text) defense-in-depth for the plain-text log format | `mcp-execution-server`'s `SanitizedCodecError` reuses `sanitize_untrusted_text` (the same primitive NFR-SEC-022 uses for a different purpose) to guard a `JsonRpcMessageCodecError`'s `Display` before it reaches the `tracing::warn!` for a dropped malformed/oversized stdin line. Defense-in-depth, not a fix for a currently reachable path: with the pinned `rmcp` 3.1.2, `RxJsonRpcMessage`'s request/notification payload types are `#[serde(untagged)]`, so a mismatched inner variant's error — including any attacker-controlled text — is discarded before it can reach a `Serde` error here; the guard exists because that error-swallowing is an `rmcp` implementation detail this project does not control and `JsonRpcMessageCodecError` is `#[non_exhaustive]` (#415). `--log-format json` needs no equivalent guard — `serde_json` already escapes whatever string ends up in the field |
+| NFR-SEC-024 | Log-injection (forged log lines via embedded control characters/newlines in attacker-influenced text) defense-in-depth for the plain-text log format | `mcp-execution-server`'s `SanitizedCodecError` reuses `sanitize_untrusted_text` (the same primitive NFR-SEC-022 uses for a different purpose) to guard a `JsonRpcMessageCodecError`'s `Display` before it reaches the `tracing::warn!` for a dropped malformed/oversized stdin line. Defense-in-depth, not a fix for a currently reachable path: with `rmcp` 3.1.2, where this was analysed (the workspace now requires 3.12; not re-verified against it), `RxJsonRpcMessage`'s request/notification payload types are `#[serde(untagged)]`, so a mismatched inner variant's error — including any attacker-controlled text — is discarded before it can reach a `Serde` error here; the guard exists because that error-swallowing is an `rmcp` implementation detail this project does not control and `JsonRpcMessageCodecError` is `#[non_exhaustive]` (#415). `--log-format json` needs no equivalent guard — `serde_json` already escapes whatever string ends up in the field |
 | NFR-SEC-025 | Visual-spoofing ("Trojan Source"-style) defense, plus invisible-payload-smuggling defense against a specific enumerated character set plus the variation-selector channel (with documented residual limits), for untrusted text shown to a human or an LLM reader | Same mechanism as NFR-SEC-022 (`sanitize_untrusted_text`'s bidi-character flattening, its #425 handling of the Unicode Tags block and the enumerated zero-width characters, and its #431 whole-value-total-plus-per-run variation-selector mitigation, total threshold 16 — a global count, not a semantic check, so it cannot distinguish several independent legitimate emoji from an equal count of payload-carrying selectors once the total is crossed, and the allowance is per sanitized field, so many fields can aggregate a larger surviving total in a full introspection response; see `specs/core/spec.md`'s "Known limitation" notes) — listed as its own requirement because it addresses a distinct threat (text that misrepresents itself, or is entirely invisible, to the human reviewer even though an LLM reader sees it in full) rather than structural injection, even though one function implements both. Extends, at a construction-time validation boundary rather than a display-time repair, to `ToolName::new`/`ServerId::new` (#432, #431, #444): the UTS #39 `Identifier_Status=Allowed` allowlist gate (`ToolNameError`/`ServerIdError::DisallowedCharacter`, issue #444) rejects a name/id carrying a Tags-block, bidi, or zero-width-operator payload, or *any* variation selector (stricter than the display-text thresholds above, since an identifier has no rendering to protect), as a side effect of accepting only allowlisted identifier characters — none of those characters carry that status. `sanitize_ts_string_literal` independently neutralizes the same character classes plus the same variation-selector thresholds NFR-SEC-022 uses, at the codegen boundary (tool name and server id embedded in generated TypeScript). That codegen-boundary function truncates its **raw** input to `MAX_UNTRUSTED_FIELD_LEN` *before* escaping (not the escaped output — an earlier version that capped post-escape could split a multi-character escape sequence and leave the generated string literal unterminated, critic finding C3), since neither newtype enforces a length bound — so the defense holds regardless of which code path produced the string. An earlier draft of #432/#431 added denylist predicates (`contains_invisible_payload_char`/`contains_variation_selector`) as a `ToolName::new` construction-time gate; these were removed before merge once #444's allowlist gate landed on the same constructor and left them with no in-tree caller |
 
 **CWE-400 bound cascade** (root constants and their direct, by-value
@@ -201,8 +201,8 @@ derivations):
 
 | Root (mcp-introspector) | Derived (mcp-codegen) | Derived (mcp-files) | Derived (mcp-server) |
 |---|---|---|---|
-| `MAX_TOOL_COUNT` = 1000 | `MAX_GENERATED_FILES` = `MAX_TOOL_COUNT` + 5 | `MAX_EXPORT_FILES` = `MAX_GENERATED_FILES` | (session count independently bounded, `MAX_PENDING_SESSIONS` = 1000) |
-| `MAX_TOOL_NAME_LEN` = 256 B, `MAX_TOOL_DESCRIPTION_LEN` = 8 KiB, `MAX_SCHEMA_SIZE_BYTES` = 64 KiB | `MAX_GENERATED_BYTES` = 2 × `MAX_TOOL_COUNT` × (name+desc+schema) | `MAX_EXPORT_BYTES` = `MAX_GENERATED_BYTES` | `MAX_TOTAL_PENDING_BYTES` = 4 × per-session estimate built from the same three root constants |
+| `MAX_TOOL_COUNT` = 1000 | `MAX_GENERATED_FILES` = `MAX_TOOL_COUNT` + 7 | `MAX_EXPORT_FILES` = `MAX_GENERATED_FILES` | (session count independently bounded, `MAX_PENDING_SESSIONS` = 1000) |
+| `MAX_TOOL_NAME_LEN` = 256 B, `MAX_TOOL_DESCRIPTION_LEN` = 8 KiB, `MAX_SCHEMA_SIZE_BYTES` = 64 KiB | `MAX_GENERATED_BYTES` = `MAX_TOOL_COUNT` × 2 × (name+desc+schema) + 256 KiB for the fixed files | `MAX_EXPORT_BYTES` = `MAX_GENERATED_BYTES` | `MAX_TOTAL_PENDING_BYTES` = 4 × per-session estimate built from the same three root constants |
 
 Independent, non-derived bounds enforced elsewhere in the same category:
 `MAX_ARG_COUNT` (256), `MAX_ARG_LEN` (4096 B), `MAX_ENV_COUNT` (256),
@@ -232,14 +232,15 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 > being a locally-run developer tool that stores no end-user personal data.
 > The closest analogous control actually present is **supply-chain policy**,
 > enforced via `cargo-deny` (`deny.toml`): dependency licenses restricted to
-> an explicit allow-list (MIT, Apache-2.0, BSD-2/3-Clause, ISC,
+> an explicit allow-list (MIT, Apache-2.0, BSD-3-Clause, ISC,
 > CDLA-Permissive-2.0, Unicode-3.0, Zlib, BSL-1.0, MPL-2.0), unknown
 > registries/git sources denied, only `crates.io` allowed as a dependency
 > source, and security advisories scanned (RUSTSEC/CVE) — enforced in CI
 > (`security` job, `EmbarkStudios/cargo-deny-action`). `deny.toml` ignores no
 > advisory for `chrono`: it is no longer in the dependency tree (#734; `rmcp` 3.12
 > with `default-features = false`).
-> Dependabot version updates for `cargo` and `github-actions` carry a 7 day
+> Dependabot version updates for `cargo`, `github-actions` and `npm`
+> (`.github/tools`) carry a 7 day
 > `cooldown` (`.github/dependabot.yml`, #644); security updates are exempt, in every
 > ecosystem. Dependabot auto-merge is therefore Cargo only (#744,
 > `dependabot-automerge.yml`): patch and minor updates of `package-ecosystem`
@@ -273,6 +274,8 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 >   met by a version older than the cooldown, because the semver job resolves the
 >   manifests without `Cargo.lock` (section 12.6). An urgent fix goes into
 >   `Cargo.lock` only; the requirement is raised once that version is 7 days old.
+>   One requirement does not meet this on 2026-11-30: `rmcp = "3.12"` (#734; 3.12.0, exempted in
+>   `.github/publish-age-exemptions.txt`) is old enough from 2026-12-03T14:58Z (section 12.6).
 >
 > **Lockfile age check (#736).** Cargo applies the cooldown only while resolving,
 > so the CI job `lockfile-age` ("Lockfile Publish Age") checks what is already
@@ -701,8 +704,19 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 >
 > Status: `NFR-MNT-040` to `NFR-MNT-044`, `NFR-MNT-046` and `NFR-MNT-048` are implemented. The tag baseline of
 > `NFR-MNT-046` (#650) has run in GitHub Actions; its step blocks only from a 1.0.0 baseline.
-> The graph and the publishing script of #728 have not run in GitHub Actions yet; their first real run is the next
-> release tag. `NFR-MNT-049` records the rehearsal.
+> The graph and the publishing script of #728 have not run in GitHub Actions yet. `NFR-MNT-049` records the
+> rehearsal.
+>
+> **Next release: 0.13.0** (dated 2026-11-30; being prepared, not tagged or published; 1.0.0 is not released with
+> it). Its tag is the first real run of:
+> - `wait-ci` and `wait-ci-success.sh` in the release workflow, and so of a release that repeats no CI check;
+> - `publish-crates.sh` with a real upload, including the cooldown override and the index waits;
+> - publication since the crates.io trusted publishers were set to require the `release` environment (#706, closed
+>   after the `v0.12.0` run);
+> - a release gated on a `CI Success` that includes `lockfile-age` and the npm-locked `tsc`.
+>
+> Its CI semver step compares against `v0.12.0`: it does not block (0.x baseline), and the release type is inferred
+> from the version change.
 >
 > **Approval and permissions (#697, #700).** `publish-crates` waits for approval in the `release` environment. Release
 > artifacts are retained for 10 days from upload (repository cap), so the approval must happen within 10 days; after
@@ -734,7 +748,10 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 >   requirement is 7 days old, reaches all seven crates with no "failed to select a version" error. Against
 >   `v0.12.0` the release type is `major`, so the step has to exit 0. The step is reported as `success` even when it
 >   fails (`continue-on-error`), so the job log is what is checked. Tracked by #747 (related to #669, not a
->   sub-issue).
+>   sub-issue). Still open: the semver job of `c9ad55c` on `master` (run 46329581772) checked only
+>   `mcp-execution-core` and `-skill`; the other five failed to resolve `rmcp ^3.12` as too new while the job
+>   reported `success`. The same is expected for a 0.13.0 release commit tested before 2026-12-03T14:58Z, and does
+>   not block that release.
 
 | ID | Requirement | Priority | Acceptance criteria |
 |----|-------------|----------|---------------------|

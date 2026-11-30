@@ -7,37 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [0.13.0] - 2026-11-30
 
-- **CI**: a `lockfile-age` job rejects newly locked crate versions younger than the dependency cooldown unless exempted; issue #736 (#746)
+### Breaking
 
-### Fixed
-
-- **`mcp-execution-cli`**: a policy or saved script swapped for a FIFO is refused instead of blocking the command; issue #745 (#755)
-- **`mcp-execution-cli`, `-codegen`, `-server`**: more messages use the singular noun for a count of one; issue #741 (#755)
-- **CI**: pull requests changing only `specs/` or root changelog, license and security files skip the check chain; issue #743 (#755)
-- **Tests**: the CLI test watchdog kills and reaps a hung child process; issue #742 (#755)
-- **`mcp-execution-codegen`, `-cli`, `-introspector`**: a count of one takes the singular noun in the `index.ts` header, the `stats` line and discovery logs; issue #731 (#746)
-- **`mcp-execution-cli`**: `run --save` and policy files are checked and size-limited on the opened file; issue #730 (#746)
-- **`mcp-execution-skill`**: `scripts list` and `scripts check` check the opened script file and read at most `MAX_SCRIPT_BYTES` from it; issue #721 (#732)
-- **`mcp-execution-skill`**: **breaking** a skill description is validated by `SkillDescription`, which `GenerateSkillResult::server_description` now holds; issue #722 (#732)
-- **`mcp-execution-skill`**: **breaking** a custom servers directory survives serialization as a `servers_dir` key, also in the `generate_skill` result; issue #724 (#732)
-- **`mcp-execution-skill`**: a count of one takes the singular noun in generated skill text; issue #726 (#732)
-- **README**: the MSRV badge links to the MSRV Policy section; issue #643 (#739)
+- **Workspace**: the MSRV is Rust 1.100, a one-time exception to the stable-minus-two policy; issue #650 (#739)
+- **`mcp-execution-core`, `-server`**: `chrono` is replaced by `jiff`; public timestamps are `jiff::Timestamp` and serialized fractions drop trailing zeros; issue #734 (#746)
+- **`mcp-execution-skill`**: `GenerateSkillResult::server_description` holds a validated `SkillDescription`; issue #722 (#732)
+- **`mcp-execution-skill`**: a custom servers directory survives serialization as a `servers_dir` key, also in the `generate_skill` result; issue #724 (#732)
 
 ### Changed
 
-- **CI**: Dependabot auto-merge is limited to Cargo patch and minor updates; GitHub Actions and npm updates are merged by hand; issue #744 (#755)
-- **CI**: the semver check blocks once the baseline release tag is 1.0.0 or later; issue #686 (#755)
-- **Release**: the 1.0 contract settles MSRV raises (minor release) and the saved-script header version; issue #669 (#755)
-- **`mcp-execution-core`, `-server`**: **breaking** `chrono` is replaced by `jiff`; public timestamps are `jiff::Timestamp` and serialized fractions drop trailing zeros; issue #734 (#746)
-- **CI**: TypeScript is pinned through `.github/tools/package-lock.json`; issue #737 (#746)
-- **Workspace**: code uses APIs available since Rust 1.100; issue #733 (#746)
-- **Docs**: install instructions state which lockfile is used, and the contributor guide covers delayed security updates; issues #735, #738 (#746)
-- **`mcp-execution-skill`**: the crate README describes the current API and its examples compile as doctests; issue #723 (#732)
-- **`mcp-execution-skill`**: a servers directory holding an `@` a skill host would not read as a mention is accepted; issue #725 (#732)
-- **Release workflow**: waits for `CI Success` of the tagged `master` commit instead of re-running CI and publishes crates in dependency order; every `master` push runs all CI jobs (#729)
-- **Workspace**: **breaking** the MSRV is Rust 1.100 (one-time exception to stable minus two) and cargo skips dependency versions younger than 7 days; issue #650 (#739)
+- **`mcp-execution-skill`**: a servers directory holding an `@` that a skill host would not read as a mention is accepted; issue #725 (#732)
+- **Dependencies**: cargo skips versions younger than 7 days, checked in CI by a `lockfile-age` job; issues #650, #736 (#739, #746)
+- **Release**: the workflow waits for `CI Success` of the tagged `master` commit and publishes crates in dependency order; issue #728 (#729)
+- **CI**: Dependabot auto-merge covers only Cargo patch and minor updates, TypeScript is pinned, documentation-only pull requests skip checks, and the semver check blocks from a 1.0.0 baseline; issues #686, #737, #743, #744 (#746, #755)
+- **Docs**: install and contributor guides cover lockfile use and delayed security updates, the `mcp-execution-skill` README is rewritten, and the 1.0 contract decisions are recorded; issues #643, #669, #723, #735, #738, #749 (#732, #739, #746, #755, #756)
+- **Internal**: code uses Rust 1.100 APIs; issue #733 (#746)
+
+### Fixed
+
+- **`mcp-execution-cli`, `-skill`**: policy and saved-script files are checked and size-limited on the opened file, and a FIFO swapped in is refused instead of blocking; issues #721, #730, #745 (#732, #746, #755)
+- **Workspace**: a count of one takes the singular noun in CLI, server, generated and log messages; issues #726, #731, #741 (#732, #746, #755)
+- **Tests**: the CLI test watchdog kills and reaps a hung child process; issue #742 (#755)
 
 ## [0.12.0] - 2026-11-29
 
@@ -503,587 +495,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   footprint). `yanked = "deny"` turns a yanked-crate warning into a hard CI failure. Both checks
   are RUSTSEC/registry-driven — they catch an advisory or yank once filed, not before (#293).
 
-### Changed
-
-- **`mcp-execution-skill`**: renamed the `pub enum ServerIdError` (returned by
-  `validate_server_id`) to `SkillServerIdError` to remove a name collision with the unrelated
-  `mcp_execution_core::ServerIdError` enum in the same workspace, which was a rename hazard for
-  glob imports and auto-import. Pure rename — variants (`Empty`, `TooLong`, `InvalidCharacters`)
-  and validation behavior are unchanged (#329).
-- **`mcp-execution-cli`**: `introspect` and `generate` now flatten a shared `ServerFlags`
-  (private fields, `cli.rs`) instead of each declaring its own copy of the transport/timeout
-  flags. A single clap `ArgGroup` (`server_source`, over `from_config`/`server`/`http`/`sse`)
-  enforces "exactly one selector" at parse time, replacing the previous
-  `conflicts_with_all`/`required_unless_present_any` combination and the runtime
-  `TransportArgs::from_flags` check. `ServerFlags` converts into the closed `ServerSource` enum
-  (`Config { name }` / `Flags { transport, connect_timeout_secs, discover_timeout_secs }`) via
-  `TryFrom`, which also retires the domain-impossible "`from_config` set together with a
-  meaningless timeout override" state that `connect_timeout_secs`/`discover_timeout_secs` used to
-  document on both `introspect::run` and `generate::run`. `commands::introspect::run` and
-  `commands::generate::run` now take a `ServerSource` parameter instead of the old
-  `RawServerArgs` struct (#314).
-- **`mcp-execution-cli`**: `introspect <command> --http <url>` and `generate <command> --http
-  <url>` (or `--sse`) now fail to parse instead of silently discarding the positional server
-  command and using the HTTP/SSE transport — the previous behavior was an undocumented quirk of
-  `TransportArgs::from_flags` preferring `http`/`sse` over `server`, not an intentional feature.
-  Every other invocation shape (`--from-config`, positional command alone, `--http`/`--sse`
-  alone) is unchanged (#314).
-- **`mcp-execution-cli`**: `generate` gains the `-a`/`-e` short aliases for `--arg`/`--env` that
-  `introspect` already had — a side effect of both commands now flattening the same
-  `ServerFlags`, not a deliberate new feature in its own right (#314).
-- **`mcp-execution-core`**: `Error::ResourceLimitExceeded.resource` changed from a free-form
-  `String` to the new closed `pub enum error::ResourceKind` (`ToolCount { server_id: ServerId }`,
-  `ToolNameLength`, `DescriptionLength { tool_name }`, `InputSchemaSize { tool_name }`,
-  `OutputSchemaSize { tool_name }`, `GeneratedOutputSize`, `GeneratedFileCount`), so a call site
-  can no longer report a resource category via an arbitrary, typo-prone string (see the
-  `### Breaking` entry below for the compatibility impact). `ResourceKind`'s `Display` reproduces
-  the same rendered wording the old ad hoc strings produced (one message, `"tool count for server
-  '{id}'"`, is now shared by both call sites that used to render it as "from server"/"for server"
-  inconsistently) — no test asserts on that exact wording, and every `Error::ResourceLimitExceeded`
-  message existing tests do check remains byte-identical. `ResourceKind` covers `mcp-core` only;
-  `mcp-files::FilesError::ResourceLimitExceeded` still uses a free-form `resource: String` and is
-  intentionally out of scope for #317 (tracked as #343). All in-tree construction sites
-  (`mcp-introspector`, `mcp-codegen`) updated (#317).
-- **`mcp-execution-core`**: `metadata::ServerMetadata.server_id` changed from `String` to
-  `ServerId`, and `metadata::ToolMetadata.name` changed from `String` to `ToolName` (see the
-  `### Breaking` entry below for the compatibility impact). Both newtypes' derived
-  `Serialize`/`Deserialize` round-trip through a plain JSON string exactly like the `String`
-  fields they replace, so the `_meta.json` sidecar's on-the-wire shape is unchanged; `typescript_name`
-  is left as `String` since it is a generated TypeScript identifier, not itself an MCP tool name.
-  One observable behavior change: a `_meta.json` that is syntactically valid JSON but carries a
-  semantically-invalid `server_id`/`name` (e.g. containing `..` or a path separator) now fails to
-  deserialize at all (`ScanError::MetadataParse` in `mcp-execution-skill`), where previously it
-  would have deserialized as an unvalidated plain string. All in-tree construction/read sites
-  (`mcp-execution-codegen`, `mcp-execution-skill`, `mcp-execution-cli`, `mcp-execution-server`)
-  updated (#317).
-- **`mcp-execution-introspector`**: `Introspector::discover_server` now inserts into its internal
-  server map keyed by `info.id.clone()` (the just-built `ServerInfo`'s own id) rather than the
-  separately-threaded `server_id` parameter, so the map key can no longer drift from the value's
-  `id` field even though both were already sourced from the same identifier in practice. No
-  public API change (#317).
-- **`mcp-execution-skill`**: `parser::ParsedToolFile`'s `impl From<ToolMetadata>` (which set
-  `server_id: String::new()` as a placeholder, patched in afterward by `scan_tools_directory`)
-  replaced by a private `parsed_tool_file_from_metadata(meta, server_id)` function that takes
-  `server_id` directly, so a `ParsedToolFile` with the wrong (or empty-sentinel) server id can no
-  longer be constructed via that conversion path (see the `### Breaking` entry below for the
-  compatibility impact). `ParsedToolFile`'s own fields and `scan_tools_directory`'s output are
-  unchanged (#342).
-- **`mcp-execution-files`**: `FilesError::ResourceLimitExceeded.resource` changed from a
-  free-form `String` to the new closed `pub enum types::FilesResourceKind` (`ExportFileCount`,
-  `ExportTotalSize`), re-exported at the crate root, closing the gap `mcp-execution-core`'s
-  `ResourceKind` (#317) intentionally left open (see the `### Breaking` entry below for the
-  compatibility impact). Kept as a local enum rather than added as variants to
-  `mcp-core::ResourceKind`: that enum already has semantically adjacent variants
-  (`GeneratedOutputSize`/`GeneratedFileCount`, the closest neighbors to
-  `ExportTotalSize`/`ExportFileCount`), but `mcp-files` has no direct dependency on
-  `mcp-execution-core` (only a transitive one via `mcp-execution-codegen`), so sharing that enum
-  would mean adding a new direct dependency on `mcp-core` for a single error variant — a local
-  enum avoids that coupling. `FilesResourceKind`'s `Display` reproduces the same wording
-  `check_export_bounds` built by hand (`"export file count"` / `"export total size"`), so the
-  error message is unchanged in substance. The only in-tree construction sites
-  (`mcp-files::filesystem::check_export_bounds`) and match/test sites (`mcp-cli::runner`)
-  updated (#343).
-
-### Removed
-
-- **`mcp-execution-cli`**: removed `commands::common::RawServerArgs` (`pub`, all-`Option`/`Vec`
-  fields with no invariant enforcement) and `TransportArgs::from_flags` (`pub`, the runtime
-  "exactly one transport" check) — both superseded by `ServerFlags`/`ServerSource` above (#314).
-
-### Testing
-
-- **`mcp-execution-introspector`**: added stdio-path coverage for two `connect_and_list_tools`
-  error branches previously only exercised via HTTP fixtures. `tests/stdio_connect_failure_test.rs`
-  spawns a new `fixture-immediate-exit-server` binary — a process that spawns successfully but
-  exits immediately, closing stdout before answering the `initialize` handshake — to prove the
-  non-timeout `Error::ConnectionFailed` mapping fires over stdio (the existing
-  `test_discover_server_nonexistent_command` only covers process *spawn* failure, before
-  `connect_and_list_tools` ever runs). `tests/tool_count_bound_test.rs` gained
-  `test_discover_server_stdio_bails_early_once_accumulated_tool_count_exceeds_max`, using a new
-  `fixture-paginated-stdio-server` binary that never signals pagination completion, mirroring the
-  existing HTTP-only `PaginatedFixtureHandler` test to prove `list_tools_bounded`'s
-  `MAX_TOOL_COUNT` early-bailout also fires over the stdio transport (#332).
-- **`mcp-execution-skill`**: added a regression test pinning `RawFrontmatter`'s alias-bomb
-  short-circuit (ADR-341 §3.3/§5, follow-up to #349). The bomb sits under a YAML key
-  `RawFrontmatter` does not declare, so the test's primary gate is a deterministic outcome flip
-  rather than a wall-clock budget: today parsing succeeds fast because the unknown key is
-  discarded without expanding nested aliases; if a future `#[serde(flatten)]`-style buffering
-  field reopened the amplification path, the same fixture would flip to `Err` on
-  `serde_norway`'s own repetition-limit guard. A wall-clock assertion is kept only as a
-  1-second hang guard, not as the detection mechanism (#350).
-- **`mcp-execution-skill`**: added three further regression tests pinning the declared-field
-  counterpart of the alias-bomb short-circuit above (ADR-341 §10 addendum): retyping an
-  already-declared field (e.g. `description`) to a buffering type — `serde_norway::Value`, an
-  untagged enum, or a buffering `#[serde(deserialize_with)]` that keeps the declared Rust type
-  as `Option<String>` — reopens amplification for a bomb placed directly under that key.
-  Neither sub-case has an `Ok` baseline (a sequence into `Option<String>` always errs), so
-  unlike the sibling test above, what these tests pin is *which* error is raised — a cheap
-  immediate type-mismatch today versus serde_norway's own "repetition limit exceeded" once
-  buffered — not an `Ok`/`Err` flip. `RawFrontmatter` is not vulnerable to either sub-case
-  today, so two of the three tests deserialize a local test-only struct shaped like the
-  hypothetical regressed type directly via `serde_norway::from_str` to pin each sub-case's
-  error in isolation; the third asserts directly against production `extract_skill_metadata`
-  that today's error does not contain that guard's text, closing the gap against real code. The
-  `Value`/untagged sub-case is already compile-blocked at `extract_skill_metadata`'s
-  `require_field` call site; the `deserialize_with` sub-case is not, and is the one this trio
-  primarily guards (#359).
-
-### Added
-
-- **`mcp-execution-codegen`**: new `pub` constant `common::typescript::MAX_SCHEMA_RECURSION_DEPTH`
-  (128) bounding how deep `json_schema_to_typescript` and the JSDoc description sanitizer will
-  recurse into a schema before treating the remainder of a branch as opaque, as defense-in-depth
-  for direct callers of those two functions — a caller can hand either one an arbitrarily deep
-  `serde_json::Value` built by hand, which has no depth limit of its own the way a schema
-  deserialized from an MCP server's `tools/list` response does. This does not extend to the rest
-  of the `ProgressiveGenerator::generate`/`generate_with_categories` pipeline, which has other
-  unguarded recursive touches on the same schema (a raw `Value::Clone` before the sanitizer
-  runs, later re-serialization/Handlebars rendering, and eventual `Drop`) that this constant
-  does not cover (#303).
-
-- **`mcp-execution-core`**: new `pub fn path::contains_parent_dir(path: &Path) -> bool`,
-  returning `true` if any path component is `..`. Replaces three byte-for-byte-identical
-  copies of the same check previously duplicated in `mcp-execution-skill::output_path`,
-  `mcp-execution-server::output_dir`, and `mcp-execution-cli::commands::skill::has_path_traversal`
-  (#289).
-
-### Changed
-
-- **`mcp-execution-introspector`**: `discover_via_stdio` and `discover_via_http` copy-pasted the
-  same connect/list-tools/timeout/error-mapping pipeline for their shared `RunningService<RoleClient,
-  ()>` client. Both now delegate to a single private `connect_and_list_tools` helper, generic over
-  the connect future each transport builds. No behavior change: timeout durations, error types and
-  messages, and success output are unchanged (#294).
-- **`mcp-execution-codegen`**: `ProgressiveGenerator::generate_with_categories` called
-  `extract_property_data` on each tool's `input_schema` twice per tool — once via
-  `create_tool_context` (for the rendered `.ts` file) and again via `create_tool_metadata` (for
-  the `_meta.json` sidecar). The per-tool loop now extracts property data once and passes the
-  result into both, removing one of the two `extract_property_data` walks per tool.
-  `create_tool_context`'s separate `sanitize_schema_jsdoc_descriptions` walk over the whole
-  `input_schema` is unrelated and unchanged. No change to generated output (#295).
-- **`mcp-execution-codegen`**: removed all seven crate-level `#![allow(clippy::...)]` attributes
-  in `lib.rs` (`missing_const_for_fn`, `doc_markdown`, `option_if_let_else`,
-  `uninlined_format_args`, `elidable_lifetime_names`, `unused_self`, `unnecessary_wraps`), and
-  the unjustified `#![allow(clippy::format_push_string)]` in `mcp-execution-files`'s
-  `profile_memory` example, by fixing the underlying code each one was suppressing instead:
-  missing `const` on two trivially-const functions, missing backticks around technical terms in
-  doc comments, `if let`/`else` blocks rewritten as `map_or_else`/`and_then` chains, an
-  uninlined format argument, an elidable explicit lifetime, four generator helper methods that
-  never read `self` converted to associated functions, three of those methods' now-infallible
-  `Result` return types dropped once helper extraction stopped needing to fail, and four
-  `push_str(&format!(...))` calls in the profiling example rewritten as `write!`/`writeln!`
-  (#291).
-
-### Fixed
-
-- **`mcp-execution-codegen`**: `json_schema_to_typescript` and the JSDoc description sanitizer
-  recursed into a tool's `input_schema` with no depth limit, and the only existing guard bounded
-  the schema's serialized byte size rather than its nesting depth. Both functions now stop
-  recursing past `MAX_SCHEMA_RECURSION_DEPTH` and treat the remainder of the branch as opaque
-  instead of continuing to descend. This is defense-in-depth for direct callers of these two
-  functions, not a fix for a reachable live-server exploit: a schema arriving over the wire is
-  already bounded to well under this cap by `serde_json`'s own default deserialization
-  recursion limit before it ever reaches these functions (#303).
-- **`mcp-execution-codegen`**: a tool whose name sanitized to `index` (literally `index`, or a
-  case-insensitive variant like `Index`/`INDEX`) had its generated `.ts` file silently
-  overwritten by the always-emitted `index.ts` re-export, permanently losing the tool's own
-  generated code — and on a case-insensitive filesystem (macOS APFS, Windows NTFS by default),
-  a case-variant name like `Index` collided with `index.ts` too, since the two are the same file
-  there regardless of case; two tools named e.g. `Index` and `index` collided with each other the
-  same way. `resolve_typescript_names` now disambiguates output filenames case-insensitively
-  (against JS/TS reserved words, this generator's own reserved output filenames, and each other),
-  while still emitting each tool's original casing, so a colliding name gets the same
-  numeric-suffix disambiguation (`index_2`, `Index_2`, ...) a genuine same-case collision already
-  received — this also incidentally disambiguates any two tool names that differ only by case
-  (e.g. `getUser`/`GetUser`), not just names colliding with a reserved name (#312).
-- **`mcp-execution-codegen`**: `resolve_typescript_names`'s reserved-word collision check
-  (introduced by #312) folded case for JS/TS reserved words the same way it does for output
-  filenames, so a tool named e.g. `Delete` was treated as colliding with the reserved word
-  `delete` and got a gratuitous `_2` suffix — even though JS/TS reserved words are reserved only
-  in their exact lowercase form (`Delete`, `New`, `Import`, ... are all legal identifiers). The
-  reserved-word check is now case-sensitive (exact match against the lowercase reserved-word
-  list only), while the output-filename/cross-tool collision check remains case-insensitive as
-  before (#320).
-- **`mcp-execution-server`**: `save_categorized_tools` built its codegen categorization map
-  keyed by the *display* form of a tool name Claude was shown by `introspect_server`
-  (control-character-sanitized, and — for a name containing `&`/`<`/`>` — additionally
-  entity-escaped as part of delimiting untrusted MCP metadata), while codegen looks up
-  categorization by the tool's *raw* name. For any tool name containing a control character,
-  line terminator, or `&`/`<`/`>`, this desync silently dropped its category, keywords, and
-  short description with no error surfaced. `save_categorized_tools` now resolves each
-  `categorized_tools` entry to its raw tool name before building the categorization map, so
-  identity comparisons stay keyed by what Claude actually saw while codegen lookups stay keyed
-  by the raw value. Several refinements to that resolution: a caller may echo back either the
-  literally-shown escaped form (`a&lt;b`) or the same name with `&`/`<`/`>` entities decoded
-  back to their original characters (`a<b`) — `wrap_untrusted_block`'s own preamble invites
-  exactly that decoding, and only accepting the escaped form would have hard-rejected
-  previously-working input; if two distinct raw tool names ever sanitize to the same display
-  form, that shared form is now rejected explicitly as ambiguous rather than a last-write-wins
-  map silently misattributing one tool's categorization to the other; and duplicate-entry
-  detection now dedups on each entry's *resolved raw name* rather than its submitted display
-  string, since a single raw tool can legitimately be named by either of its two display forms —
-  deduping on the submitted string alone missed a caller submitting both forms for the same tool,
-  letting the second entry silently overwrite the first's categorization (#307).
-- **`mcp-execution-cli`**: `runner::report_and_classify` printed a failing command's error chain
-  to stderr via `eprintln!("Error: {err:?}")` with no escaping, and `commands::server`'s `warn!`
-  log lines for a failed config build or introspection attempt did the same. When the error/log
-  content embeds text from an untrusted MCP server (e.g. a JSON-RPC error `message`), both
-  `anyhow::Error`'s `Debug` rendering and the `thiserror`-derived `Display` impls it walks
-  interpolate that content verbatim, so a malicious/compromised server could inject raw
-  ANSI/control escape sequences into the user's terminal — or, if given a free pass on newlines
-  alone, forge fake `Caused by:`/`Error:` lines indistinguishable from the real chain structure.
-  Fixed via a new `formatters::escape_error_text` helper — which delegates the actual character-level
-  escaping to `mcp_execution_core::untrusted::sanitize_untrusted_text` (the project's existing,
-  already-tested sanitizer for untrusted MCP metadata, also used by
-  `mcp-execution-skill`/`mcp-execution-server`) rather than a parallel implementation — applied at
-  both `warn!` sites directly, and, for `report_and_classify`, via a new `runner::sanitized_error_report`
-  that walks `err.chain()` and sanitizes each cause's own rendered text individually before
-  rejoining them with `"Caused by:"`/numbering separators the function itself controls. An earlier
-  version of this fix sanitized anyhow's fully-rendered `{err:?}` report as a single blob, which
-  neutralized escape sequences and newline-forgery alike but also flattened a legitimate
-  multi-cause chain's own trusted structure onto one line, since nothing at that point could tell
-  anyhow's structural newlines apart from a hostile cause's embedded ones; rendering per-cause
-  instead keeps a trusted chain's real "Caused by:" structure intact while still ensuring a
-  hostile cause's own text cannot forge that structure or inject escape sequences — including
-  keeping a `RUST_BACKTRACE=1` backtrace fully intact and unsanitized, since it is captured from
-  the local call stack and carries nothing an external MCP server could have influenced (#308).
-- **`mcp-execution-cli`**: `server info`/`server validate` resolved a named `mcp.json` entry via
-  `get_mcp_server`, which eagerly ran full security validation (URL scheme, header safety, timeout
-  bounds, ...) as part of the lookup — making an entry that is present but fails that validation
-  indistinguishable from an entry that does not exist at all, since both surfaced through the same
-  "not found" error. `server info` on such an entry bypassed `--format`/`ExitCode` entirely,
-  propagating a raw, unformatted error (#305); `server validate` reported the factually wrong
-  "Server not found in configuration" message for an entry that is, in fact, present (#304). Both
-  commands now look up the raw entry via a new `get_mcp_server_entry` before running validation
-  separately, so a present-but-invalid entry is reported through each command's normal structured
-  output — `server info` as `"status": "unavailable"`, `server validate` with a message describing
-  the actual validation failure — while a genuinely absent entry still surfaces the original "not
-  found" error. Known gap not addressed by this fix: `server info`'s `"status": "unavailable"`
-  `ServerInfo` has no field carrying *why* a server is unavailable (invalid configuration vs.
-  unreachable); a caller must currently re-run `server validate` for that detail.
-
-- **`mcp-execution-cli`**: `generate`'s stdio transport derived its output directory name
-  directly from an unvalidated `ServerId` built from the raw stdio `command`, unlike its
-  http/sse sibling which already sanitized the URL first. Since `PathBuf::join` discards its
-  base entirely when the joined component is absolute, a `command` containing `..` segments or
-  an absolute path could write generated files outside `~/.claude/servers/`. This fix is scoped
-  to `generate`: the stdio path now routes through a new sanitizing helper
-  (`derive_server_id_from_path_or_name`) that strips path separators and `..` the same way the
-  URL-derivation helper already did; a `--name` override is instead validated with
-  `validate_server_id` and rejected outright when invalid rather than silently rewritten, since
-  it's meant to match an identity the caller already has in mind (typically an `mcp.json` key)
-  rather than being a free-form path; and, as a final invariant check right before the id is
-  joined onto the output directory, `generate` now validates the fully-resolved id regardless of
-  which of these paths produced it. `introspect`/`server`, which read the same `mcp.json` keys
-  but never turn them into a directory name, are unaffected (#311).
-- **`mcp-execution-files`**: `FileSystem::export_to_filesystem_with_options` gained an optional
-  confinement check (`ExportOptions::with_confine_to`) that rejects an export target whose
-  canonicalized parent directory resolves outside a caller-supplied base directory. Wired into
-  `mcp-execution-cli`'s `generate` as defense-in-depth alongside the fix above (#311).
-- **`mcp-execution-skill`**: `scan_tools_directory` discarded the real `io::Error` from both of
-  its `canonicalize` calls (the server directory and the `_meta.json` sidecar) and mislabeled
-  every failure as `DirectoryNotFound`/`MissingMetadata` respectively, even when the underlying
-  cause was a permission error (e.g. a `chmod 000` directory) rather than a missing path. Both
-  call sites now distinguish `io::ErrorKind::NotFound` — which still reports the existing
-  `DirectoryNotFound`/`MissingMetadata` variants — from any other I/O error, which now propagates
-  the real cause via `ScanError::Io` instead of being discarded (#302).
-- **`mcp-execution-files`**: `FileSystem::vfs_to_disk_path`'s defense-in-depth path-traversal
-  check used `assert!`, panicking the whole process if a VFS path ever reached it still
-  containing `..` — turning a validation regression elsewhere into a process-killing DoS instead
-  of a recoverable error. It now returns `Result<PathBuf, FilesError>`, surfacing
-  `FilesError::InvalidPathComponent` instead; `collect_directories`, `write_files`, and
-  `export_to_filesystem_parallel` (its three call sites) now propagate the error via `?` (#318).
-- **`mcp-execution-cli`**: `server list`/`server info`/`server validate`'s `ServerEntry.status`
-  and `ServerInfo.status` fields were `pub status: String`, discarding the closed two-variant
-  `ServerStatus` enum already used internally to compute them — nothing in the type system
-  prevented a future call site from writing an arbitrary string into a field meant to only ever
-  be `"available"`/`"unavailable"`. Both fields are now `pub status: ServerStatus` (see the
-  `### Breaking` entry below for the compatibility impact); `#[derive(Serialize)]` with
-  `#[serde(rename_all = "lowercase")]` keeps JSON/pretty output unchanged (#318).
-
-### Documentation
-
-- Added `specs/decisions/ADR-341-serde-saphyr-vs-serde-norway.md`, a decision record evaluating
-  whether `serde-saphyr` should replace `serde_norway` as this project's mandated YAML dependency
-  (follow-up to #293). Corrects issue #341's premise (the crate's actual backend since
-  `serde-saphyr` 0.0.27 is `granit-parser`, a ~12-week-old single-maintainer fork, not
-  `saphyr-parser`), and finds that swapping today would be a measured DoS regression on the
-  alias-bomb axis at the parser's default settings. Recommends monitoring `granit-parser` against
-  a measurable maturity gate (review date 2026-10-27) rather than swapping now, with a standalone
-  regression test pinning the current parser's incidental alias-bomb resistance as the near-term
-  deliverable. Cross-referenced from `specs/skill/spec.md` §7 (#341).
-- Backfilled `# Examples` doc-test sections for ~50 public types and functions across the workspace that previously lacked runnable examples, including `ServerConfig` getters, CLI formatters, command structs, and resource limit constants (#189).
-- Added justification comments to 3 undocumented `#[allow(...)]` clippy attributes explaining the tradeoff for each (#186).
-- Documented that `ServerConfig`'s `Serialize` output is a separate code path from its redacting `Debug` impl and is not covered by that guarantee — serialized output must never be logged or printed directly (#247).
-- Documented `tsconfig.json` leaf-configuration behavior in `mcp-codegen` crate docs and README: generated `tsconfig.json` is not intended to be `extends`-ed (silent `noEmit` inheritance), is regenerated on every `generate` run, and the generated package should be executed or type-checked as a separate process rather than merged into the consumer's own TypeScript compilation (#258).
-- **`mcp-execution-cli`**: reviewed `skill`'s `--output` path validation
-  (`validate_output_path`/`has_path_traversal`) against its sibling
-  `mcp_execution_skill::output_path::relative_target`, which additionally rejects absolute paths.
-  Confirmed the CLI's component-based traversal check was already correct as-is and does not need
-  to match the sibling: `--output` is an operator-supplied CLI flag (same trust level as the
-  invoking user), while `relative_target` confines the MCP-server-exposed `save_skill` tool
-  against an agent/LLM-supplied argument — different trust boundaries, so identical confinement
-  isn't actually appropriate here. No functional change; a doc comment now records this rationale
-  on `validate_output_path` (#318).
-- **`specs/constitution.md`**: generalized the untrusted-source-echo guard in section V beyond
-  the YAML-parser-specific footnote it was scoped to in ADR-341 §3.5/§8. States as a general
-  principle that error text derived from parsing untrusted input must not echo verbatim source
-  excerpts into any LLM/client-facing error surface, independent of which specific parser or
-  dependency is in use, so a future parser swap or new parsing path is checked against this rule
-  up front rather than discovered ad hoc. Cross-references ADR-341 as the originating finding
-  (#351).
-
-### Breaking
-
-- **`mcp-execution-codegen`**: `GeneratedCode::add_file` now returns
-  `Result<(), mcp_execution_core::Error>` instead of `()`. Adding a file at a path already
-  present in the collection now returns `Error::DuplicateGeneratedFilePath` instead of silently
-  overwriting the earlier entry, so a future gap in reserved-name handling (like #312) fails
-  loudly instead of losing a generated file with no signal to the caller. All in-tree call sites
-  (`mcp-codegen`'s own generator, `mcp-files`'s `FilesBuilder`) have been updated.
-
-- **`mcp-execution-core`**: `Error::ResourceLimitExceeded.resource` changed from `String` to the
-  new closed `pub enum error::ResourceKind` (see the `### Changed` entry above for the full
-  variant list and rationale). Source-breaking for any downstream consumer that constructs
-  `Error::ResourceLimitExceeded { resource: ... }` with a string literal, or pattern-matches/reads
-  `.resource` expecting a `String` (#317).
-- **`mcp-execution-files`**: `FilesError::ResourceLimitExceeded.resource` changed from `String`
-  to the new closed `pub enum FilesResourceKind` (see the `### Changed` entry above for the full
-  variant list and rationale). Source-breaking for any downstream consumer that constructs
-  `FilesError::ResourceLimitExceeded { resource: ... }` with a string literal, or
-  pattern-matches/reads `.resource` expecting a `String` (#343).
-- **`mcp-execution-skill`**: `impl From<mcp_execution_core::metadata::ToolMetadata> for
-  ParsedToolFile` removed (see the `### Changed` entry above for the replacement). Both types are
-  publicly re-exported, so this is source-breaking for any downstream consumer that relied on
-  `ToolMetadata::into::<ParsedToolFile>()`/`ParsedToolFile::from(tool_metadata)`; `ParsedToolFile`
-  itself is unaffected and still constructible via its (unchanged) public fields (#342).
-- **`mcp-execution-core`**: `metadata::ServerMetadata.server_id` changed from `String` to
-  `ServerId`, and `metadata::ToolMetadata.name` changed from `String` to `ToolName` (see the
-  `### Changed` entry above for the wire-format-compatibility note). Source-breaking for any
-  downstream consumer that constructs `ServerMetadata`/`ToolMetadata` struct literals with string
-  fields, or compares `.server_id`/`.name` against a `String`/`&str` (#317).
-- **`mcp-execution-core`**: `cli::ExitCode::from_i32` now returns `Option<ExitCode>` instead of
-  an infallible `ExitCode`, rejecting values outside `0..=255` — this crate's own chosen range for
-  a valid exit code (matching every named const `ExitCode` already defines), not a universal
-  OS-level ceiling (`std::process::exit` truncates to 8 bits on Unix, but delivers the full `i32`
-  on Windows via `ExitProcess`) — instead of silently accepting a value that could be misleading
-  once actually reported. No in-tree caller existed outside this module's own tests/doctests
-  (#317).
-- **`mcp-execution-core`**: `ServerConfig::command()` now returns `Option<&str>` instead of `&str`
-  with an empty string standing in for "not applicable" on `Http`/`Sse` transports, mirroring
-  `ServerConfig::url()` (already `Option<&str>`, `None` for `Stdio`). All in-tree callers
-  (`mcp-introspector`'s `spawn_introspection_child`/`fallback_server_name`, `mcp-cli`'s tests)
-  updated (#317).
-
-- **`mcp-execution-files`**: `FilesError::is_not_found()`, `is_not_directory()`,
-  `is_invalid_path()`, and `is_io_error()`, and `FilePath::is_dir_path()` removed — none had any
-  real (non-test/non-doctest) call site anywhere in the workspace; `mcp-cli` and `mcp-server`
-  both propagate `FilesError` opaquely via `anyhow`, without ever naming it. Mirrors the
-  resolution of the identical dead-predicate pattern in `mcp_execution_core::Error` (#199).
-  `FilesError::is_resource_limit_exceeded()` is unaffected (#202).
-
-- **`mcp-execution-core`**: `ServerConfigBuilder::build()` now returns
-  `Result<ServerConfig, Error>` instead of an infallible `ServerConfig` (#177). Security
-  validation (shell metacharacters, forbidden environment variables, URL scheme, header
-  safety, timeout bounds — everything `validate_server_config` checks) now runs inside
-  `build()` itself, so a `ServerConfig` built through the builder can no longer
-  be constructed without having already passed it; previously `build()` only checked
-  structural completeness (command/url presence), leaving `validate_server_config` as a
-  separate call callers had to remember to invoke before spawning a process. This is a
-  builder-level guarantee, not a type-level one — every `ServerConfig` field is `pub` and the
-  type derives `Deserialize`, so a config assembled by other means (a struct literal, or
-  deserializing untrusted JSON directly) is not covered by it. Every in-tree caller
-  (`mcp-cli`, `mcp-server`, `mcp-introspector`) has been updated; `Introspector::discover_server`
-  still re-validates its `config` argument as defense in depth, since it cannot assume every
-  caller went through the builder.
-
-- **`mcp-execution-cli`**: `McpServerEntry` no longer has `command`/`args`/`env` fields
-  directly; they now live under a new `transport: McpTransport` field (`Stdio { command, args,
-  env, cwd }` / `Http { url, headers }` / `Sse { url, headers }`), since a single stdio-shaped
-  struct could not represent the http/sse `mcp.json` entries fixed below. `build_server_config`
-  now takes a `TransportArgs` (built via `TransportArgs::from_flags`) plus the two timeout
-  overrides, replacing its previous nine positional parameters; `introspect::run` and
-  `generate::run` keep their existing flat parameter lists and build `TransportArgs`
-  internally.
-
-- **`mcp-execution-cli`**: `resolve_server_config`'s ten same-typed positional parameters
-  (`from_config`, `server`, `args`, `env`, `cwd`, `http`, `sse`, `headers`,
-  `connect_timeout_secs`, `discover_timeout_secs`) are now bundled into a single
-  `RawServerArgs` struct, which `introspect::run`/`generate::run` also take instead of
-  forwarding the same ten values positionally — superseding the "keep their existing flat
-  parameter lists" note above; `runner::dispatch` now builds `RawServerArgs` from each
-  `Commands` variant's already-named fields instead of re-listing them positionally. Several
-  of these parameters share a type and sit adjacent in the old signatures (`http`/`sse` most
-  notably), so a future reorder or insertion could previously compile cleanly while silently
-  swapping which transport a value was routed to; the struct's named-field construction removes
-  that risk. `RawServerArgs` is `pub`, not `pub(crate)`, because `introspect::run`/
-  `generate::run` are themselves `pub` in the `pub mod commands` — this widens the crate's
-  public API surface, though `mcp-execution-cli` is pre-1.0 with no known downstream library
-  consumers depending on this shape (#286).
-
-- **`mcp-execution-server`**: `introspect_server`'s `output_dir` parameter changed meaning from
-  an absolute target directory (any path the caller supplied was used verbatim) to a directory
-  *relative to* `~/.claude/servers/{server_id}/`, as part of the path-confinement fix below
-  (#216). A caller previously passing an absolute `output_dir` now gets `INVALID_PARAMS`.
-
-- **`mcp-execution-cli`**: `commands::common::get_mcp_server`/`list_mcp_servers` downgraded
-  from `pub` to `pub(crate)`, and `load_mcp_config`/`load_mcp_config_from`/
-  `list_mcp_servers_from` downgraded to private — none had callers outside the crate; the
-  first two are still used cross-module by `commands::server`, the rest only within
-  `commands::common` itself (#276).
-
-- **`mcp-execution-core`**: `ServerConfigBuilder::try_build()` removed — use `build()`, which
-  has returned `Result<ServerConfig, Error>` since #177 and runs identical validation; the
-  alias left the workspace's two builders with divergent surfaces where `FilesBuilder` exposes
-  only `build()` (#187).
-
-- **`mcp-execution-core`**: `Error::ResourceNotFound` and `Error::ConfigError` variants plus
-  their `is_not_found()`/`is_config_error()` predicates removed — never constructed by
-  production code; each crate owns its own error type for these conditions
-  (`mcp_files::FilesError::FileNotFound`, rmcp's `McpError` in `mcp-server`, `anyhow` in
-  `mcp-cli`), and `ServerConfigBuilder` uses the more precise `ValidationError` (#199).
-  `mcp_files::FilesError` is a different type; its own analogous dead predicates were removed
-  separately, see the `mcp-execution-files` entry above (#202).
-
-- **`mcp-execution-server`**: `StateManager::store` now returns `Result<Uuid, StateError>`
-  instead of an infallible `Uuid`, rejecting new sessions once the pending-generation table is
-  at capacity (see the resource-exhaustion fix below, #198).
-
-- The standalone `runtime/` directory (published as the `mcp-execution-runtime` npm package) has
-  been removed entirely (#261). It was a stale, unhardened fork of the canonical generated
-  bridge template (`_runtime/mcp-bridge.ts`, rendered from
-  `crates/mcp-codegen/templates/progressive/runtime-bridge.ts.hbs`): it had no server-config
-  validation, no request-id correlation (it resolved on any incoming `id`), no request timeout,
-  and no `structuredContent` handling at all (its `isError` branch existed but shared the same
-  unguarded `content[0]` defect fixed below for the generated bridge in #255), and it could not
-  structurally stay in sync since the generated bridge's forbidden-characters/env-var lists are
-  rendered from `mcp-execution-core`'s Rust constants at generation time. It was not referenced
-  by any root/npm workspace, cargo `include`, or publish step. Anyone depending on the
-  `mcp-execution-runtime` package directly must switch to the bridge generated by
-  `mcp-execution-cli generate`.
-
-- **`mcp-execution-cli`**: `common::build_server_config` and `common::load_server_from_config`
-  are now `pub(crate)` instead of `pub`, demoted to match `resolve_server_config` (introduced
-  for #179), their only remaining caller, which is itself `pub(crate)`. Since `commands` is a
-  `pub mod` in `lib.rs`, this removes both functions from the library crate's public API — a
-  breaking change for anyone depending on them directly. This addresses only the two functions
-  named in #266; other still-`pub`, zero-external-caller functions in `common.rs`
-  (`get_mcp_server`, `load_mcp_config`, `load_mcp_config_from`, `list_mcp_servers`,
-  `list_mcp_servers_from`) are out of scope here and unaffected. Their doctests, which could no
-  longer exercise a `pub(crate)` item from outside the crate, were removed;
-  `build_server_config`'s example scenario remains covered by the existing
-  `test_build_server_config_stdio` unit test (#266).
-
-- **`mcp-execution-codegen`**: `ToolContext::short_description` changed from `Option<String>` to
-  `String`. The only constructor (`ProgressiveGenerator::create_tool_context`) always populated
-  it — falling back to the tool's own description when no categorization short description was
-  available — so `None` was a state the type could represent but the pipeline could never
-  actually produce; the field now reflects that guarantee structurally instead of leaving every
-  consumer to re-check an `Option` that was never `None` in practice. `ToolCategorization::keywords`
-  changed from a comma-joined `String` to `Vec<String>`, removing the ad hoc
-  `split(',').map(str::trim)` re-parsing this forced on its one real consumer
-  (`create_tool_metadata`'s `_meta.json` sidecar keywords); JSDoc rendering (the `.ts` header
-  comment, `index.ts`'s tool listing) now joins the vector with `", "` at the point it needs a
-  display string, via a new `render_keywords_for_jsdoc` helper. `mcp-execution-server`'s
-  `generate_with_categorization`, which converts the wire-format `CategorizedTool::keywords`
-  (still a comma-separated `String` — that shape is part of the tool's MCP-facing JSON schema)
-  into a `ToolCategorization`, now does the comma-splitting exactly once, at that boundary,
-  instead of the old duplicated re-parse further downstream (#316).
-
-- **`mcp-execution-codegen`**: `BridgeContext`'s `forbidden_chars`/`forbidden_env_names`/
-  `forbidden_env_prefix` fields are now private, with read-only `forbidden_chars()`/
-  `forbidden_env_names()`/`forbidden_env_prefix()` accessors. Previously being `pub` let
-  `BridgeContext { forbidden_chars: vec![], .. }` compile and silently bypass the hand-written
-  `Default` impl's invariant that these lists are never empty — an empty `forbidden_chars` would
-  render a bridge whose `validateCommandString` accepts every shell metacharacter, fail-open on
-  exactly the check it exists to enforce. `BridgeContext::default()` is now the only way to
-  construct a valid instance. `Deserialize` is no longer derived: nothing in this codebase
-  deserializes a `BridgeContext` from external input, and templates only ever render it via
-  `Serialize` (#315).
-
-- **`mcp-execution-core`**: `ServerId::new`/`ToolName::new` changed from
-  `pub fn new(id: impl Into<String>) -> Self` /
-  `pub fn new(name: impl Into<String>) -> Self`
-  to `pub fn new(id: impl Into<String>) -> Result<Self, ServerIdError>` /
-  `pub fn new(name: impl Into<String>) -> Result<Self, ToolNameError>`,
-  enforcing at construction that the value is a single non-empty path segment (no `..`, no
-  path separator, no root/prefix component) via the same `path::validate_path_segment` check
-  `mcp-skill`/`mcp-server` already used on raw `server_id: &str` values. Previously neither
-  type enforced any invariant despite the module doc's newtype-pattern claim, and callers
-  re-implemented ad hoc checks before construction (`mcp-introspector`'s length check ahead of
-  `ToolName::new`, `mcp-skill`'s own `validate_server_id`, `path::validate_path_segment` called
-  independently on a raw `server_id: &str` never on a `ServerId`). The `From<String>`/`From<&str>`
-  impls for both types are removed, and `Deserialize` is now routed through `new` via
-  `#[serde(try_from = "String")]` (an `impl TryFrom<String>` delegating to `new` backs it) —
-  `new` is the only construction path left, including through `Deserialize`, so the invariant
-  cannot be bypassed by an infallible conversion or a direct-derive deserialize. This closes a
-  concrete gap found in review: `mcp_execution_introspector::ServerInfo`/`ToolInfo` both derive
-  `Deserialize` and hold a `ServerId`/`ToolName` field directly, so before this fix,
-  `serde_json::from_str::<ServerInfo>(...)` with a hostile `id`/tool `name` (e.g. containing
-  `..` or a path separator) produced a `ServerId`/`ToolName` that had never been validated —
-  the exact class of bypass `#[serde(try_from = ...)]` closes here and the one #313 (below)
-  closes for `ServerConfig`. `mcp-skill::validate_server_id`'s stricter `[a-z0-9-]`-charset +
-  length rule is unchanged and still layers on top of this baseline for its own contract.
-  Every call site across the workspace has been updated to handle the new `Result`, including
-  `mcp-introspector::build_tool_info`, which now hard-fails the entire `discover_server` call
-  (via `Error::ValidationError`) if any tool's name isn't a valid path segment (e.g. contains
-  `/`) — consistent with, and using the same `?`-propagation mechanism as, that function's
-  pre-existing hard-fail-on-first-violation handling of oversized tool names/descriptions/
-  schemas; a single malformed tool name is not skipped-with-a-warning while the rest of the
-  server's tools are still returned (#287).
-
-- **`mcp-execution-core`**: `ServerConfig`'s per-transport fields (`command`/`args`/`env`/`cwd`
-  for stdio; `url`/`headers` for http/sse) are no longer flat, always-present fields alongside
-  a separate `transport: TransportType` discriminant — they now live inside a new `transport:
-  Transport` enum (`Transport::Stdio { command, args, env, cwd }` /
-  `Transport::Http { url, headers }` / `Transport::Sse { url, headers }`), replacing
-  `TransportType`. The illegal combination (e.g. `args` populated on an `Http` config, or a
-  `Stdio` config with no `command`) is now unrepresentable rather than merely unvalidated.
-  `ServerConfig`'s fields are also now private, and its `Deserialize` impl is hand-written to
-  run `validate_server_config` before returning — closing the gap noted in #177 where a struct
-  literal or `serde_json::from_str::<ServerConfig>` could skip validation entirely, since
-  `build()`'s validation was previously only a builder-level guarantee. `command()`/`args()`/
-  `env()`/`cwd()`/`url()`/`headers()` accessor methods keep their pre-#313 signatures (an empty
-  default for the transport that doesn't carry that field), so most call sites are unaffected;
-  code matching directly on the old `TransportType` (`mcp-core::command`,
-  `mcp-introspector::discover_server`, `mcp-server`) now matches on `Transport`'s
-  data-carrying variants instead. `validate_size_bounds` is split into
-  `validate_stdio_size_bounds`/`validate_network_size_bounds`, each checking only the fields
-  its own variant has, since the cross-transport bypass they used to guard against (issue #198
-  S2/N1) is now structurally impossible. The builder's `http_transport`/`sse_transport`
-  setters no longer write a dummy sentinel command to avoid a panic on an unused field, since
-  that field no longer exists on a non-stdio config. Every construction/pattern-match site
-  across the workspace has been updated (#313).
-
-  **Wire-format note:** the `transport` JSON key is now a mandatory discriminant when
-  deserializing a `ServerConfig` directly (`serde_json::from_str::<ServerConfig>`). Previously
-  `transport` was `#[serde(default)]` on the old flat field (defaulting to `Stdio`), so
-  `serde_json::from_str::<ServerConfig>("{}")` deserialized successfully (and only failed
-  later, at `validate_server_config` time, over the resulting empty `command`). With
-  `transport` driving which `Transport` variant to deserialize into, omitting it is now a
-  deserialization error (`missing field` from serde's internally-tagged-enum handling) rather
-  than a validation error surfaced afterward. This only affects direct `ServerConfig`
-  deserialization; `mcp-cli`'s `mcp.json` format is a distinct schema
-  (`McpServerEntry`/`McpTransport`, with its own hand-written `Deserialize` and an optional
-  `"type"` key inferred from `command`/`url` when absent) and is unaffected by this change.
-
-- **`mcp-execution-cli`**: `generate`'s `--name` override now rejects a value outside
-  `[a-z0-9-]` outright via `validate_server_id` instead of silently slugifying it into a
-  best-effort directory name (see the `### Fixed` entry above, #311). A caller that previously
-  relied on `--name` being auto-slugified (e.g. passing `My Server!`) now gets a hard error
-  instead of a generated `my-server` directory; existing callers already passing a valid
-  `[a-z0-9-]` id are unaffected.
-
-- **`mcp-execution-cli`**: `commands::server::ServerEntry.status` and `ServerInfo.status` changed
-  from `pub status: String` to `pub status: ServerStatus`, a new `pub`, closed, two-variant enum
-  (`Available`/`Unavailable`) replacing the previously untyped string (see the `### Fixed` entry
-  above, #318). Source-breaking for any downstream consumer of this crate as a library that
-  constructs `ServerEntry`/`ServerInfo` directly or pattern-matches/compares `.status` as a
-  `String`. `ServerStatus` derives `Serialize` with `#[serde(rename_all = "lowercase")]`, so CLI
-  JSON/pretty output is unchanged.
-
-### Security
-
 - **`mcp-cli`**: `generate`'s `Text`/`Pretty` output (both the success summary and the dry-run
   preview) now escapes the MCP server's handshake-supplied name before printing it, closing a
   terminal-injection gap (CWE-150-adjacent: unescaped output) where a malicious server could embed
@@ -1349,33 +760,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sequence) cannot reach an operator's terminal via `RUST_LOG=trace` regardless of how the
   installed `tracing` subscriber renders structured fields (#300).
 
-### Testing
-
-- **`mcp-execution-introspector`**: added `tests/tool_count_bound_test.rs`, an integration test
-  spawning a real in-process Streamable HTTP fixture whose `tools/list` handler serves pages
-  one at a time, proving `discover_server`'s early-bailout pagination logic
-  (`list_tools_bounded`, introduced for #198 S4) actually stops pulling pages as soon as the
-  accumulated tool count crosses `MAX_TOOL_COUNT` — against a fixture that never signals
-  completion on its own, so the test cannot pass by the client merely running out of data to
-  fetch — and separately that exactly `MAX_TOOL_COUNT` tools spread across multiple pages are
-  still accepted in full. Previously this behavior had no test coverage at all; the existing
-  `build_server_info` count-check test only exercises a direct call to that function, a branch
-  that is no longer reachable via `discover_server` in practice now that `list_tools_bounded`
-  bails out before ever handing it an over-limit list (#198).
-
-- **`mcp-execution-codegen`**: added four `crates/mcp-codegen/tests/progressive_generation.rs`
-  integration tests that compile the real generated runtime bridge and run it under Node against
-  a fake MCP server, covering the `callMCPTool` edge cases fixed above (#262):
-  `test_runtime_bridge_rejects_null_first_content_element` (a `null` first `content` element with
-  no `structuredContent` rejects cleanly), `test_runtime_bridge_falls_back_to_structured_content_on_null_first_content_element`
-  (the same `null` element resolves with `structuredContent` when one is populated, rather than
-  discarding it), `test_runtime_bridge_treats_null_structured_content_as_absent` (a literal
-  `structuredContent: null` is treated as absent, not returned as real data), and
-  `test_runtime_bridge_surfaces_structured_content_on_tool_error` (an `isError: true` response
-  with populated `structuredContent` surfaces it in the thrown error instead of a generic
-  `'Unknown error'`).
-
 ### Changed
+
+- **`mcp-execution-skill`**: renamed the `pub enum ServerIdError` (returned by
+  `validate_server_id`) to `SkillServerIdError` to remove a name collision with the unrelated
+  `mcp_execution_core::ServerIdError` enum in the same workspace, which was a rename hazard for
+  glob imports and auto-import. Pure rename — variants (`Empty`, `TooLong`, `InvalidCharacters`)
+  and validation behavior are unchanged (#329).
+- **`mcp-execution-cli`**: `introspect` and `generate` now flatten a shared `ServerFlags`
+  (private fields, `cli.rs`) instead of each declaring its own copy of the transport/timeout
+  flags. A single clap `ArgGroup` (`server_source`, over `from_config`/`server`/`http`/`sse`)
+  enforces "exactly one selector" at parse time, replacing the previous
+  `conflicts_with_all`/`required_unless_present_any` combination and the runtime
+  `TransportArgs::from_flags` check. `ServerFlags` converts into the closed `ServerSource` enum
+  (`Config { name }` / `Flags { transport, connect_timeout_secs, discover_timeout_secs }`) via
+  `TryFrom`, which also retires the domain-impossible "`from_config` set together with a
+  meaningless timeout override" state that `connect_timeout_secs`/`discover_timeout_secs` used to
+  document on both `introspect::run` and `generate::run`. `commands::introspect::run` and
+  `commands::generate::run` now take a `ServerSource` parameter instead of the old
+  `RawServerArgs` struct (#314).
+- **`mcp-execution-cli`**: `introspect <command> --http <url>` and `generate <command> --http
+  <url>` (or `--sse`) now fail to parse instead of silently discarding the positional server
+  command and using the HTTP/SSE transport — the previous behavior was an undocumented quirk of
+  `TransportArgs::from_flags` preferring `http`/`sse` over `server`, not an intentional feature.
+  Every other invocation shape (`--from-config`, positional command alone, `--http`/`--sse`
+  alone) is unchanged (#314).
+- **`mcp-execution-cli`**: `generate` gains the `-a`/`-e` short aliases for `--arg`/`--env` that
+  `introspect` already had — a side effect of both commands now flattening the same
+  `ServerFlags`, not a deliberate new feature in its own right (#314).
+- **`mcp-execution-core`**: `Error::ResourceLimitExceeded.resource` changed from a free-form
+  `String` to the new closed `pub enum error::ResourceKind` (`ToolCount { server_id: ServerId }`,
+  `ToolNameLength`, `DescriptionLength { tool_name }`, `InputSchemaSize { tool_name }`,
+  `OutputSchemaSize { tool_name }`, `GeneratedOutputSize`, `GeneratedFileCount`), so a call site
+  can no longer report a resource category via an arbitrary, typo-prone string (see the
+  `### Breaking` entry below for the compatibility impact). `ResourceKind`'s `Display` reproduces
+  the same rendered wording the old ad hoc strings produced (one message, `"tool count for server
+  '{id}'"`, is now shared by both call sites that used to render it as "from server"/"for server"
+  inconsistently) — no test asserts on that exact wording, and every `Error::ResourceLimitExceeded`
+  message existing tests do check remains byte-identical. `ResourceKind` covers `mcp-core` only;
+  `mcp-files::FilesError::ResourceLimitExceeded` still uses a free-form `resource: String` and is
+  intentionally out of scope for #317 (tracked as #343). All in-tree construction sites
+  (`mcp-introspector`, `mcp-codegen`) updated (#317).
+- **`mcp-execution-core`**: `metadata::ServerMetadata.server_id` changed from `String` to
+  `ServerId`, and `metadata::ToolMetadata.name` changed from `String` to `ToolName` (see the
+  `### Breaking` entry below for the compatibility impact). Both newtypes' derived
+  `Serialize`/`Deserialize` round-trip through a plain JSON string exactly like the `String`
+  fields they replace, so the `_meta.json` sidecar's on-the-wire shape is unchanged; `typescript_name`
+  is left as `String` since it is a generated TypeScript identifier, not itself an MCP tool name.
+  One observable behavior change: a `_meta.json` that is syntactically valid JSON but carries a
+  semantically-invalid `server_id`/`name` (e.g. containing `..` or a path separator) now fails to
+  deserialize at all (`ScanError::MetadataParse` in `mcp-execution-skill`), where previously it
+  would have deserialized as an unvalidated plain string. All in-tree construction/read sites
+  (`mcp-execution-codegen`, `mcp-execution-skill`, `mcp-execution-cli`, `mcp-execution-server`)
+  updated (#317).
+- **`mcp-execution-introspector`**: `Introspector::discover_server` now inserts into its internal
+  server map keyed by `info.id.clone()` (the just-built `ServerInfo`'s own id) rather than the
+  separately-threaded `server_id` parameter, so the map key can no longer drift from the value's
+  `id` field even though both were already sourced from the same identifier in practice. No
+  public API change (#317).
+- **`mcp-execution-skill`**: `parser::ParsedToolFile`'s `impl From<ToolMetadata>` (which set
+  `server_id: String::new()` as a placeholder, patched in afterward by `scan_tools_directory`)
+  replaced by a private `parsed_tool_file_from_metadata(meta, server_id)` function that takes
+  `server_id` directly, so a `ParsedToolFile` with the wrong (or empty-sentinel) server id can no
+  longer be constructed via that conversion path (see the `### Breaking` entry below for the
+  compatibility impact). `ParsedToolFile`'s own fields and `scan_tools_directory`'s output are
+  unchanged (#342).
+- **`mcp-execution-files`**: `FilesError::ResourceLimitExceeded.resource` changed from a
+  free-form `String` to the new closed `pub enum types::FilesResourceKind` (`ExportFileCount`,
+  `ExportTotalSize`), re-exported at the crate root, closing the gap `mcp-execution-core`'s
+  `ResourceKind` (#317) intentionally left open (see the `### Breaking` entry below for the
+  compatibility impact). Kept as a local enum rather than added as variants to
+  `mcp-core::ResourceKind`: that enum already has semantically adjacent variants
+  (`GeneratedOutputSize`/`GeneratedFileCount`, the closest neighbors to
+  `ExportTotalSize`/`ExportFileCount`), but `mcp-files` has no direct dependency on
+  `mcp-execution-core` (only a transitive one via `mcp-execution-codegen`), so sharing that enum
+  would mean adding a new direct dependency on `mcp-core` for a single error variant — a local
+  enum avoids that coupling. `FilesResourceKind`'s `Display` reproduces the same wording
+  `check_export_bounds` built by hand (`"export file count"` / `"export total size"`), so the
+  error message is unchanged in substance. The only in-tree construction sites
+  (`mcp-files::filesystem::check_export_bounds`) and match/test sites (`mcp-cli::runner`)
+  updated (#343).
+
+- **`mcp-execution-introspector`**: `discover_via_stdio` and `discover_via_http` copy-pasted the
+  same connect/list-tools/timeout/error-mapping pipeline for their shared `RunningService<RoleClient,
+  ()>` client. Both now delegate to a single private `connect_and_list_tools` helper, generic over
+  the connect future each transport builds. No behavior change: timeout durations, error types and
+  messages, and success output are unchanged (#294).
+- **`mcp-execution-codegen`**: `ProgressiveGenerator::generate_with_categories` called
+  `extract_property_data` on each tool's `input_schema` twice per tool — once via
+  `create_tool_context` (for the rendered `.ts` file) and again via `create_tool_metadata` (for
+  the `_meta.json` sidecar). The per-tool loop now extracts property data once and passes the
+  result into both, removing one of the two `extract_property_data` walks per tool.
+  `create_tool_context`'s separate `sanitize_schema_jsdoc_descriptions` walk over the whole
+  `input_schema` is unrelated and unchanged. No change to generated output (#295).
+- **`mcp-execution-codegen`**: removed all seven crate-level `#![allow(clippy::...)]` attributes
+  in `lib.rs` (`missing_const_for_fn`, `doc_markdown`, `option_if_let_else`,
+  `uninlined_format_args`, `elidable_lifetime_names`, `unused_self`, `unnecessary_wraps`), and
+  the unjustified `#![allow(clippy::format_push_string)]` in `mcp-execution-files`'s
+  `profile_memory` example, by fixing the underlying code each one was suppressing instead:
+  missing `const` on two trivially-const functions, missing backticks around technical terms in
+  doc comments, `if let`/`else` blocks rewritten as `map_or_else`/`and_then` chains, an
+  uninlined format argument, an elidable explicit lifetime, four generator helper methods that
+  never read `self` converted to associated functions, three of those methods' now-infallible
+  `Result` return types dropped once helper extraction stopped needing to fail, and four
+  `push_str(&format!(...))` calls in the profiling example rewritten as `write!`/`writeln!`
+  (#291).
 
 - **`mcp-execution-skill`, `mcp-execution-server`, `mcp-execution-cli`**: enabled
   `#![warn(missing_docs, missing_debug_implementations)]` at the crate root, matching the other
@@ -1467,7 +956,251 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (see the Added entry for #257 below); existing log call sites, error classification, and
   lock/eviction ordering are unchanged (#179).
 
+### Removed
+
+- **`mcp-execution-cli`**: removed `commands::common::RawServerArgs` (`pub`, all-`Option`/`Vec`
+  fields with no invariant enforcement) and `TransportArgs::from_flags` (`pub`, the runtime
+  "exactly one transport" check) — both superseded by `ServerFlags`/`ServerSource` above (#314).
+
+### Testing
+
+- **`mcp-execution-introspector`**: added stdio-path coverage for two `connect_and_list_tools`
+  error branches previously only exercised via HTTP fixtures. `tests/stdio_connect_failure_test.rs`
+  spawns a new `fixture-immediate-exit-server` binary — a process that spawns successfully but
+  exits immediately, closing stdout before answering the `initialize` handshake — to prove the
+  non-timeout `Error::ConnectionFailed` mapping fires over stdio (the existing
+  `test_discover_server_nonexistent_command` only covers process *spawn* failure, before
+  `connect_and_list_tools` ever runs). `tests/tool_count_bound_test.rs` gained
+  `test_discover_server_stdio_bails_early_once_accumulated_tool_count_exceeds_max`, using a new
+  `fixture-paginated-stdio-server` binary that never signals pagination completion, mirroring the
+  existing HTTP-only `PaginatedFixtureHandler` test to prove `list_tools_bounded`'s
+  `MAX_TOOL_COUNT` early-bailout also fires over the stdio transport (#332).
+- **`mcp-execution-skill`**: added a regression test pinning `RawFrontmatter`'s alias-bomb
+  short-circuit (ADR-341 §3.3/§5, follow-up to #349). The bomb sits under a YAML key
+  `RawFrontmatter` does not declare, so the test's primary gate is a deterministic outcome flip
+  rather than a wall-clock budget: today parsing succeeds fast because the unknown key is
+  discarded without expanding nested aliases; if a future `#[serde(flatten)]`-style buffering
+  field reopened the amplification path, the same fixture would flip to `Err` on
+  `serde_norway`'s own repetition-limit guard. A wall-clock assertion is kept only as a
+  1-second hang guard, not as the detection mechanism (#350).
+- **`mcp-execution-skill`**: added three further regression tests pinning the declared-field
+  counterpart of the alias-bomb short-circuit above (ADR-341 §10 addendum): retyping an
+  already-declared field (e.g. `description`) to a buffering type — `serde_norway::Value`, an
+  untagged enum, or a buffering `#[serde(deserialize_with)]` that keeps the declared Rust type
+  as `Option<String>` — reopens amplification for a bomb placed directly under that key.
+  Neither sub-case has an `Ok` baseline (a sequence into `Option<String>` always errs), so
+  unlike the sibling test above, what these tests pin is *which* error is raised — a cheap
+  immediate type-mismatch today versus serde_norway's own "repetition limit exceeded" once
+  buffered — not an `Ok`/`Err` flip. `RawFrontmatter` is not vulnerable to either sub-case
+  today, so two of the three tests deserialize a local test-only struct shaped like the
+  hypothetical regressed type directly via `serde_norway::from_str` to pin each sub-case's
+  error in isolation; the third asserts directly against production `extract_skill_metadata`
+  that today's error does not contain that guard's text, closing the gap against real code. The
+  `Value`/untagged sub-case is already compile-blocked at `extract_skill_metadata`'s
+  `require_field` call site; the `deserialize_with` sub-case is not, and is the one this trio
+  primarily guards (#359).
+
+- **`mcp-execution-introspector`**: added `tests/tool_count_bound_test.rs`, an integration test
+  spawning a real in-process Streamable HTTP fixture whose `tools/list` handler serves pages
+  one at a time, proving `discover_server`'s early-bailout pagination logic
+  (`list_tools_bounded`, introduced for #198 S4) actually stops pulling pages as soon as the
+  accumulated tool count crosses `MAX_TOOL_COUNT` — against a fixture that never signals
+  completion on its own, so the test cannot pass by the client merely running out of data to
+  fetch — and separately that exactly `MAX_TOOL_COUNT` tools spread across multiple pages are
+  still accepted in full. Previously this behavior had no test coverage at all; the existing
+  `build_server_info` count-check test only exercises a direct call to that function, a branch
+  that is no longer reachable via `discover_server` in practice now that `list_tools_bounded`
+  bails out before ever handing it an over-limit list (#198).
+
+- **`mcp-execution-codegen`**: added four `crates/mcp-codegen/tests/progressive_generation.rs`
+  integration tests that compile the real generated runtime bridge and run it under Node against
+  a fake MCP server, covering the `callMCPTool` edge cases fixed above (#262):
+  `test_runtime_bridge_rejects_null_first_content_element` (a `null` first `content` element with
+  no `structuredContent` rejects cleanly), `test_runtime_bridge_falls_back_to_structured_content_on_null_first_content_element`
+  (the same `null` element resolves with `structuredContent` when one is populated, rather than
+  discarding it), `test_runtime_bridge_treats_null_structured_content_as_absent` (a literal
+  `structuredContent: null` is treated as absent, not returned as real data), and
+  `test_runtime_bridge_surfaces_structured_content_on_tool_error` (an `isError: true` response
+  with populated `structuredContent` surfaces it in the thrown error instead of a generic
+  `'Unknown error'`).
+
+### Added
+
+- **`mcp-execution-codegen`**: new `pub` constant `common::typescript::MAX_SCHEMA_RECURSION_DEPTH`
+  (128) bounding how deep `json_schema_to_typescript` and the JSDoc description sanitizer will
+  recurse into a schema before treating the remainder of a branch as opaque, as defense-in-depth
+  for direct callers of those two functions — a caller can hand either one an arbitrarily deep
+  `serde_json::Value` built by hand, which has no depth limit of its own the way a schema
+  deserialized from an MCP server's `tools/list` response does. This does not extend to the rest
+  of the `ProgressiveGenerator::generate`/`generate_with_categories` pipeline, which has other
+  unguarded recursive touches on the same schema (a raw `Value::Clone` before the sanitizer
+  runs, later re-serialization/Handlebars rendering, and eventual `Drop`) that this constant
+  does not cover (#303).
+
+- **`mcp-execution-core`**: new `pub fn path::contains_parent_dir(path: &Path) -> bool`,
+  returning `true` if any path component is `..`. Replaces three byte-for-byte-identical
+  copies of the same check previously duplicated in `mcp-execution-skill::output_path`,
+  `mcp-execution-server::output_dir`, and `mcp-execution-cli::commands::skill::has_path_traversal`
+  (#289).
+
+- **`mcp-execution-core`**: `validate_url_scheme` is now a public function, re-exported from
+  the crate root. It backed `ServerConfig`'s internal http/sse scheme check already; exposing it
+  lets other crates validating the same transport (e.g. `mcp-execution-cli`'s `server list`
+  status check) share this exact rule instead of maintaining a second, differently-behaved
+  check (#280).
+
+- **`mcp-execution-cli`**: `generate` now prints a "Next step: run 'npm install' in the
+  output directory before type-checking the generated package" hint after a successful
+  export, in the text and pretty output formats and as a new `next_step` field in the JSON
+  result. Not emitted in `--dry-run`, since nothing has been written to disk yet (#257).
+
+- **`mcp-execution-introspector`**: new `test-fixtures`-gated dependency on
+  `rmcp/transport-streamable-http-server` and dev-dependencies on `axum` and `tokio-util`,
+  backing an in-process Streamable HTTP test server used to exercise the new HTTP/SSE
+  discovery path end-to-end (tool listing, handshake metadata, header propagation, and
+  connect/discover timeouts).
+
+- **`mcp-execution-cli`**: new dependency on `url` (already resolved transitively via
+  `rmcp`→`reqwest`, so no new crate enters the dependency tree), used to parse Http/Sse URLs
+  into a safe server-id slug.
+
+- **`mcp-execution-codegen`**: generated tool wrappers now pass `tsc --noEmit`. The `Params`
+  declaration in `tool.ts.hbs` is emitted as a `type` alias instead of an `interface`, since
+  interfaces are never structurally assignable to `callMCPTool`'s `Record<string, unknown>`
+  parameter without an explicit index signature. The wrapper's return statement now casts
+  `callMCPTool`'s `unknown` result to the tool's `Result` type, since `unknown` is never
+  assignable to a concrete type without a cast regardless of declaration kind (#176).
+  Note: this cast satisfies the compiler but does not validate the runtime shape — the
+  `Result` type stays declared as `Record<string, unknown>` even though `callMCPTool` can
+  also return a bare `string` (text content) or an array (JSON-list payloads); widening
+  `Result` to match reality is tracked as a follow-up, out of scope for this fix.
+
 ### Fixed
+
+- **`mcp-execution-codegen`**: `json_schema_to_typescript` and the JSDoc description sanitizer
+  recursed into a tool's `input_schema` with no depth limit, and the only existing guard bounded
+  the schema's serialized byte size rather than its nesting depth. Both functions now stop
+  recursing past `MAX_SCHEMA_RECURSION_DEPTH` and treat the remainder of the branch as opaque
+  instead of continuing to descend. This is defense-in-depth for direct callers of these two
+  functions, not a fix for a reachable live-server exploit: a schema arriving over the wire is
+  already bounded to well under this cap by `serde_json`'s own default deserialization
+  recursion limit before it ever reaches these functions (#303).
+- **`mcp-execution-codegen`**: a tool whose name sanitized to `index` (literally `index`, or a
+  case-insensitive variant like `Index`/`INDEX`) had its generated `.ts` file silently
+  overwritten by the always-emitted `index.ts` re-export, permanently losing the tool's own
+  generated code — and on a case-insensitive filesystem (macOS APFS, Windows NTFS by default),
+  a case-variant name like `Index` collided with `index.ts` too, since the two are the same file
+  there regardless of case; two tools named e.g. `Index` and `index` collided with each other the
+  same way. `resolve_typescript_names` now disambiguates output filenames case-insensitively
+  (against JS/TS reserved words, this generator's own reserved output filenames, and each other),
+  while still emitting each tool's original casing, so a colliding name gets the same
+  numeric-suffix disambiguation (`index_2`, `Index_2`, ...) a genuine same-case collision already
+  received — this also incidentally disambiguates any two tool names that differ only by case
+  (e.g. `getUser`/`GetUser`), not just names colliding with a reserved name (#312).
+- **`mcp-execution-codegen`**: `resolve_typescript_names`'s reserved-word collision check
+  (introduced by #312) folded case for JS/TS reserved words the same way it does for output
+  filenames, so a tool named e.g. `Delete` was treated as colliding with the reserved word
+  `delete` and got a gratuitous `_2` suffix — even though JS/TS reserved words are reserved only
+  in their exact lowercase form (`Delete`, `New`, `Import`, ... are all legal identifiers). The
+  reserved-word check is now case-sensitive (exact match against the lowercase reserved-word
+  list only), while the output-filename/cross-tool collision check remains case-insensitive as
+  before (#320).
+- **`mcp-execution-server`**: `save_categorized_tools` built its codegen categorization map
+  keyed by the *display* form of a tool name Claude was shown by `introspect_server`
+  (control-character-sanitized, and — for a name containing `&`/`<`/`>` — additionally
+  entity-escaped as part of delimiting untrusted MCP metadata), while codegen looks up
+  categorization by the tool's *raw* name. For any tool name containing a control character,
+  line terminator, or `&`/`<`/`>`, this desync silently dropped its category, keywords, and
+  short description with no error surfaced. `save_categorized_tools` now resolves each
+  `categorized_tools` entry to its raw tool name before building the categorization map, so
+  identity comparisons stay keyed by what Claude actually saw while codegen lookups stay keyed
+  by the raw value. Several refinements to that resolution: a caller may echo back either the
+  literally-shown escaped form (`a&lt;b`) or the same name with `&`/`<`/`>` entities decoded
+  back to their original characters (`a<b`) — `wrap_untrusted_block`'s own preamble invites
+  exactly that decoding, and only accepting the escaped form would have hard-rejected
+  previously-working input; if two distinct raw tool names ever sanitize to the same display
+  form, that shared form is now rejected explicitly as ambiguous rather than a last-write-wins
+  map silently misattributing one tool's categorization to the other; and duplicate-entry
+  detection now dedups on each entry's *resolved raw name* rather than its submitted display
+  string, since a single raw tool can legitimately be named by either of its two display forms —
+  deduping on the submitted string alone missed a caller submitting both forms for the same tool,
+  letting the second entry silently overwrite the first's categorization (#307).
+- **`mcp-execution-cli`**: `runner::report_and_classify` printed a failing command's error chain
+  to stderr via `eprintln!("Error: {err:?}")` with no escaping, and `commands::server`'s `warn!`
+  log lines for a failed config build or introspection attempt did the same. When the error/log
+  content embeds text from an untrusted MCP server (e.g. a JSON-RPC error `message`), both
+  `anyhow::Error`'s `Debug` rendering and the `thiserror`-derived `Display` impls it walks
+  interpolate that content verbatim, so a malicious/compromised server could inject raw
+  ANSI/control escape sequences into the user's terminal — or, if given a free pass on newlines
+  alone, forge fake `Caused by:`/`Error:` lines indistinguishable from the real chain structure.
+  Fixed via a new `formatters::escape_error_text` helper — which delegates the actual character-level
+  escaping to `mcp_execution_core::untrusted::sanitize_untrusted_text` (the project's existing,
+  already-tested sanitizer for untrusted MCP metadata, also used by
+  `mcp-execution-skill`/`mcp-execution-server`) rather than a parallel implementation — applied at
+  both `warn!` sites directly, and, for `report_and_classify`, via a new `runner::sanitized_error_report`
+  that walks `err.chain()` and sanitizes each cause's own rendered text individually before
+  rejoining them with `"Caused by:"`/numbering separators the function itself controls. An earlier
+  version of this fix sanitized anyhow's fully-rendered `{err:?}` report as a single blob, which
+  neutralized escape sequences and newline-forgery alike but also flattened a legitimate
+  multi-cause chain's own trusted structure onto one line, since nothing at that point could tell
+  anyhow's structural newlines apart from a hostile cause's embedded ones; rendering per-cause
+  instead keeps a trusted chain's real "Caused by:" structure intact while still ensuring a
+  hostile cause's own text cannot forge that structure or inject escape sequences — including
+  keeping a `RUST_BACKTRACE=1` backtrace fully intact and unsanitized, since it is captured from
+  the local call stack and carries nothing an external MCP server could have influenced (#308).
+- **`mcp-execution-cli`**: `server info`/`server validate` resolved a named `mcp.json` entry via
+  `get_mcp_server`, which eagerly ran full security validation (URL scheme, header safety, timeout
+  bounds, ...) as part of the lookup — making an entry that is present but fails that validation
+  indistinguishable from an entry that does not exist at all, since both surfaced through the same
+  "not found" error. `server info` on such an entry bypassed `--format`/`ExitCode` entirely,
+  propagating a raw, unformatted error (#305); `server validate` reported the factually wrong
+  "Server not found in configuration" message for an entry that is, in fact, present (#304). Both
+  commands now look up the raw entry via a new `get_mcp_server_entry` before running validation
+  separately, so a present-but-invalid entry is reported through each command's normal structured
+  output — `server info` as `"status": "unavailable"`, `server validate` with a message describing
+  the actual validation failure — while a genuinely absent entry still surfaces the original "not
+  found" error. Known gap not addressed by this fix: `server info`'s `"status": "unavailable"`
+  `ServerInfo` has no field carrying *why* a server is unavailable (invalid configuration vs.
+  unreachable); a caller must currently re-run `server validate` for that detail.
+
+- **`mcp-execution-cli`**: `generate`'s stdio transport derived its output directory name
+  directly from an unvalidated `ServerId` built from the raw stdio `command`, unlike its
+  http/sse sibling which already sanitized the URL first. Since `PathBuf::join` discards its
+  base entirely when the joined component is absolute, a `command` containing `..` segments or
+  an absolute path could write generated files outside `~/.claude/servers/`. This fix is scoped
+  to `generate`: the stdio path now routes through a new sanitizing helper
+  (`derive_server_id_from_path_or_name`) that strips path separators and `..` the same way the
+  URL-derivation helper already did; a `--name` override is instead validated with
+  `validate_server_id` and rejected outright when invalid rather than silently rewritten, since
+  it's meant to match an identity the caller already has in mind (typically an `mcp.json` key)
+  rather than being a free-form path; and, as a final invariant check right before the id is
+  joined onto the output directory, `generate` now validates the fully-resolved id regardless of
+  which of these paths produced it. `introspect`/`server`, which read the same `mcp.json` keys
+  but never turn them into a directory name, are unaffected (#311).
+- **`mcp-execution-files`**: `FileSystem::export_to_filesystem_with_options` gained an optional
+  confinement check (`ExportOptions::with_confine_to`) that rejects an export target whose
+  canonicalized parent directory resolves outside a caller-supplied base directory. Wired into
+  `mcp-execution-cli`'s `generate` as defense-in-depth alongside the fix above (#311).
+- **`mcp-execution-skill`**: `scan_tools_directory` discarded the real `io::Error` from both of
+  its `canonicalize` calls (the server directory and the `_meta.json` sidecar) and mislabeled
+  every failure as `DirectoryNotFound`/`MissingMetadata` respectively, even when the underlying
+  cause was a permission error (e.g. a `chmod 000` directory) rather than a missing path. Both
+  call sites now distinguish `io::ErrorKind::NotFound` — which still reports the existing
+  `DirectoryNotFound`/`MissingMetadata` variants — from any other I/O error, which now propagates
+  the real cause via `ScanError::Io` instead of being discarded (#302).
+- **`mcp-execution-files`**: `FileSystem::vfs_to_disk_path`'s defense-in-depth path-traversal
+  check used `assert!`, panicking the whole process if a VFS path ever reached it still
+  containing `..` — turning a validation regression elsewhere into a process-killing DoS instead
+  of a recoverable error. It now returns `Result<PathBuf, FilesError>`, surfacing
+  `FilesError::InvalidPathComponent` instead; `collect_directories`, `write_files`, and
+  `export_to_filesystem_parallel` (its three call sites) now propagate the error via `?` (#318).
+- **`mcp-execution-cli`**: `server list`/`server info`/`server validate`'s `ServerEntry.status`
+  and `ServerInfo.status` fields were `pub status: String`, discarding the closed two-variant
+  `ServerStatus` enum already used internally to compute them — nothing in the type system
+  prevented a future call site from writing an arbitrary string into a field meant to only ever
+  be `"available"`/`"unavailable"`. Both fields are now `pub status: ServerStatus` (see the
+  `### Breaking` entry below for the compatibility impact); `#[derive(Serialize)]` with
+  `#[serde(rename_all = "lowercase")]` keeps JSON/pretty output unchanged (#318).
 
 - **`mcp-execution-server`**: `bounded_request_stream` could strand an already-buffered valid
   request behind an oversized, malformed, or non-standard (silently-ignored) line on the same
@@ -2049,39 +1782,286 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log-free `DecodedFrame::Skipped` path instead; genuinely malformed non-empty lines still warn,
   unchanged.
 
-### Added
+### Documentation
 
-- **`mcp-execution-core`**: `validate_url_scheme` is now a public function, re-exported from
-  the crate root. It backed `ServerConfig`'s internal http/sse scheme check already; exposing it
-  lets other crates validating the same transport (e.g. `mcp-execution-cli`'s `server list`
-  status check) share this exact rule instead of maintaining a second, differently-behaved
-  check (#280).
+- Added `specs/decisions/ADR-341-serde-saphyr-vs-serde-norway.md`, a decision record evaluating
+  whether `serde-saphyr` should replace `serde_norway` as this project's mandated YAML dependency
+  (follow-up to #293). Corrects issue #341's premise (the crate's actual backend since
+  `serde-saphyr` 0.0.27 is `granit-parser`, a ~12-week-old single-maintainer fork, not
+  `saphyr-parser`), and finds that swapping today would be a measured DoS regression on the
+  alias-bomb axis at the parser's default settings. Recommends monitoring `granit-parser` against
+  a measurable maturity gate (review date 2026-10-27) rather than swapping now, with a standalone
+  regression test pinning the current parser's incidental alias-bomb resistance as the near-term
+  deliverable. Cross-referenced from `specs/skill/spec.md` §7 (#341).
+- Backfilled `# Examples` doc-test sections for ~50 public types and functions across the workspace that previously lacked runnable examples, including `ServerConfig` getters, CLI formatters, command structs, and resource limit constants (#189).
+- Added justification comments to 3 undocumented `#[allow(...)]` clippy attributes explaining the tradeoff for each (#186).
+- Documented that `ServerConfig`'s `Serialize` output is a separate code path from its redacting `Debug` impl and is not covered by that guarantee — serialized output must never be logged or printed directly (#247).
+- Documented `tsconfig.json` leaf-configuration behavior in `mcp-codegen` crate docs and README: generated `tsconfig.json` is not intended to be `extends`-ed (silent `noEmit` inheritance), is regenerated on every `generate` run, and the generated package should be executed or type-checked as a separate process rather than merged into the consumer's own TypeScript compilation (#258).
+- **`mcp-execution-cli`**: reviewed `skill`'s `--output` path validation
+  (`validate_output_path`/`has_path_traversal`) against its sibling
+  `mcp_execution_skill::output_path::relative_target`, which additionally rejects absolute paths.
+  Confirmed the CLI's component-based traversal check was already correct as-is and does not need
+  to match the sibling: `--output` is an operator-supplied CLI flag (same trust level as the
+  invoking user), while `relative_target` confines the MCP-server-exposed `save_skill` tool
+  against an agent/LLM-supplied argument — different trust boundaries, so identical confinement
+  isn't actually appropriate here. No functional change; a doc comment now records this rationale
+  on `validate_output_path` (#318).
+- **`specs/constitution.md`**: generalized the untrusted-source-echo guard in section V beyond
+  the YAML-parser-specific footnote it was scoped to in ADR-341 §3.5/§8. States as a general
+  principle that error text derived from parsing untrusted input must not echo verbatim source
+  excerpts into any LLM/client-facing error surface, independent of which specific parser or
+  dependency is in use, so a future parser swap or new parsing path is checked against this rule
+  up front rather than discovered ad hoc. Cross-references ADR-341 as the originating finding
+  (#351).
 
-- **`mcp-execution-cli`**: `generate` now prints a "Next step: run 'npm install' in the
-  output directory before type-checking the generated package" hint after a successful
-  export, in the text and pretty output formats and as a new `next_step` field in the JSON
-  result. Not emitted in `--dry-run`, since nothing has been written to disk yet (#257).
+### Breaking
 
-- **`mcp-execution-introspector`**: new `test-fixtures`-gated dependency on
-  `rmcp/transport-streamable-http-server` and dev-dependencies on `axum` and `tokio-util`,
-  backing an in-process Streamable HTTP test server used to exercise the new HTTP/SSE
-  discovery path end-to-end (tool listing, handshake metadata, header propagation, and
-  connect/discover timeouts).
+- **`mcp-execution-codegen`**: `GeneratedCode::add_file` now returns
+  `Result<(), mcp_execution_core::Error>` instead of `()`. Adding a file at a path already
+  present in the collection now returns `Error::DuplicateGeneratedFilePath` instead of silently
+  overwriting the earlier entry, so a future gap in reserved-name handling (like #312) fails
+  loudly instead of losing a generated file with no signal to the caller. All in-tree call sites
+  (`mcp-codegen`'s own generator, `mcp-files`'s `FilesBuilder`) have been updated.
 
-- **`mcp-execution-cli`**: new dependency on `url` (already resolved transitively via
-  `rmcp`→`reqwest`, so no new crate enters the dependency tree), used to parse Http/Sse URLs
-  into a safe server-id slug.
+- **`mcp-execution-core`**: `Error::ResourceLimitExceeded.resource` changed from `String` to the
+  new closed `pub enum error::ResourceKind` (see the `### Changed` entry above for the full
+  variant list and rationale). Source-breaking for any downstream consumer that constructs
+  `Error::ResourceLimitExceeded { resource: ... }` with a string literal, or pattern-matches/reads
+  `.resource` expecting a `String` (#317).
+- **`mcp-execution-files`**: `FilesError::ResourceLimitExceeded.resource` changed from `String`
+  to the new closed `pub enum FilesResourceKind` (see the `### Changed` entry above for the full
+  variant list and rationale). Source-breaking for any downstream consumer that constructs
+  `FilesError::ResourceLimitExceeded { resource: ... }` with a string literal, or
+  pattern-matches/reads `.resource` expecting a `String` (#343).
+- **`mcp-execution-skill`**: `impl From<mcp_execution_core::metadata::ToolMetadata> for
+  ParsedToolFile` removed (see the `### Changed` entry above for the replacement). Both types are
+  publicly re-exported, so this is source-breaking for any downstream consumer that relied on
+  `ToolMetadata::into::<ParsedToolFile>()`/`ParsedToolFile::from(tool_metadata)`; `ParsedToolFile`
+  itself is unaffected and still constructible via its (unchanged) public fields (#342).
+- **`mcp-execution-core`**: `metadata::ServerMetadata.server_id` changed from `String` to
+  `ServerId`, and `metadata::ToolMetadata.name` changed from `String` to `ToolName` (see the
+  `### Changed` entry above for the wire-format-compatibility note). Source-breaking for any
+  downstream consumer that constructs `ServerMetadata`/`ToolMetadata` struct literals with string
+  fields, or compares `.server_id`/`.name` against a `String`/`&str` (#317).
+- **`mcp-execution-core`**: `cli::ExitCode::from_i32` now returns `Option<ExitCode>` instead of
+  an infallible `ExitCode`, rejecting values outside `0..=255` — this crate's own chosen range for
+  a valid exit code (matching every named const `ExitCode` already defines), not a universal
+  OS-level ceiling (`std::process::exit` truncates to 8 bits on Unix, but delivers the full `i32`
+  on Windows via `ExitProcess`) — instead of silently accepting a value that could be misleading
+  once actually reported. No in-tree caller existed outside this module's own tests/doctests
+  (#317).
+- **`mcp-execution-core`**: `ServerConfig::command()` now returns `Option<&str>` instead of `&str`
+  with an empty string standing in for "not applicable" on `Http`/`Sse` transports, mirroring
+  `ServerConfig::url()` (already `Option<&str>`, `None` for `Stdio`). All in-tree callers
+  (`mcp-introspector`'s `spawn_introspection_child`/`fallback_server_name`, `mcp-cli`'s tests)
+  updated (#317).
 
-- **`mcp-execution-codegen`**: generated tool wrappers now pass `tsc --noEmit`. The `Params`
-  declaration in `tool.ts.hbs` is emitted as a `type` alias instead of an `interface`, since
-  interfaces are never structurally assignable to `callMCPTool`'s `Record<string, unknown>`
-  parameter without an explicit index signature. The wrapper's return statement now casts
-  `callMCPTool`'s `unknown` result to the tool's `Result` type, since `unknown` is never
-  assignable to a concrete type without a cast regardless of declaration kind (#176).
-  Note: this cast satisfies the compiler but does not validate the runtime shape — the
-  `Result` type stays declared as `Record<string, unknown>` even though `callMCPTool` can
-  also return a bare `string` (text content) or an array (JSON-list payloads); widening
-  `Result` to match reality is tracked as a follow-up, out of scope for this fix.
+- **`mcp-execution-files`**: `FilesError::is_not_found()`, `is_not_directory()`,
+  `is_invalid_path()`, and `is_io_error()`, and `FilePath::is_dir_path()` removed — none had any
+  real (non-test/non-doctest) call site anywhere in the workspace; `mcp-cli` and `mcp-server`
+  both propagate `FilesError` opaquely via `anyhow`, without ever naming it. Mirrors the
+  resolution of the identical dead-predicate pattern in `mcp_execution_core::Error` (#199).
+  `FilesError::is_resource_limit_exceeded()` is unaffected (#202).
+
+- **`mcp-execution-core`**: `ServerConfigBuilder::build()` now returns
+  `Result<ServerConfig, Error>` instead of an infallible `ServerConfig` (#177). Security
+  validation (shell metacharacters, forbidden environment variables, URL scheme, header
+  safety, timeout bounds — everything `validate_server_config` checks) now runs inside
+  `build()` itself, so a `ServerConfig` built through the builder can no longer
+  be constructed without having already passed it; previously `build()` only checked
+  structural completeness (command/url presence), leaving `validate_server_config` as a
+  separate call callers had to remember to invoke before spawning a process. This is a
+  builder-level guarantee, not a type-level one — every `ServerConfig` field is `pub` and the
+  type derives `Deserialize`, so a config assembled by other means (a struct literal, or
+  deserializing untrusted JSON directly) is not covered by it. Every in-tree caller
+  (`mcp-cli`, `mcp-server`, `mcp-introspector`) has been updated; `Introspector::discover_server`
+  still re-validates its `config` argument as defense in depth, since it cannot assume every
+  caller went through the builder.
+
+- **`mcp-execution-cli`**: `McpServerEntry` no longer has `command`/`args`/`env` fields
+  directly; they now live under a new `transport: McpTransport` field (`Stdio { command, args,
+  env, cwd }` / `Http { url, headers }` / `Sse { url, headers }`), since a single stdio-shaped
+  struct could not represent the http/sse `mcp.json` entries fixed below. `build_server_config`
+  now takes a `TransportArgs` (built via `TransportArgs::from_flags`) plus the two timeout
+  overrides, replacing its previous nine positional parameters; `introspect::run` and
+  `generate::run` keep their existing flat parameter lists and build `TransportArgs`
+  internally.
+
+- **`mcp-execution-cli`**: `resolve_server_config`'s ten same-typed positional parameters
+  (`from_config`, `server`, `args`, `env`, `cwd`, `http`, `sse`, `headers`,
+  `connect_timeout_secs`, `discover_timeout_secs`) are now bundled into a single
+  `RawServerArgs` struct, which `introspect::run`/`generate::run` also take instead of
+  forwarding the same ten values positionally — superseding the "keep their existing flat
+  parameter lists" note above; `runner::dispatch` now builds `RawServerArgs` from each
+  `Commands` variant's already-named fields instead of re-listing them positionally. Several
+  of these parameters share a type and sit adjacent in the old signatures (`http`/`sse` most
+  notably), so a future reorder or insertion could previously compile cleanly while silently
+  swapping which transport a value was routed to; the struct's named-field construction removes
+  that risk. `RawServerArgs` is `pub`, not `pub(crate)`, because `introspect::run`/
+  `generate::run` are themselves `pub` in the `pub mod commands` — this widens the crate's
+  public API surface, though `mcp-execution-cli` is pre-1.0 with no known downstream library
+  consumers depending on this shape (#286).
+
+- **`mcp-execution-server`**: `introspect_server`'s `output_dir` parameter changed meaning from
+  an absolute target directory (any path the caller supplied was used verbatim) to a directory
+  *relative to* `~/.claude/servers/{server_id}/`, as part of the path-confinement fix below
+  (#216). A caller previously passing an absolute `output_dir` now gets `INVALID_PARAMS`.
+
+- **`mcp-execution-cli`**: `commands::common::get_mcp_server`/`list_mcp_servers` downgraded
+  from `pub` to `pub(crate)`, and `load_mcp_config`/`load_mcp_config_from`/
+  `list_mcp_servers_from` downgraded to private — none had callers outside the crate; the
+  first two are still used cross-module by `commands::server`, the rest only within
+  `commands::common` itself (#276).
+
+- **`mcp-execution-core`**: `ServerConfigBuilder::try_build()` removed — use `build()`, which
+  has returned `Result<ServerConfig, Error>` since #177 and runs identical validation; the
+  alias left the workspace's two builders with divergent surfaces where `FilesBuilder` exposes
+  only `build()` (#187).
+
+- **`mcp-execution-core`**: `Error::ResourceNotFound` and `Error::ConfigError` variants plus
+  their `is_not_found()`/`is_config_error()` predicates removed — never constructed by
+  production code; each crate owns its own error type for these conditions
+  (`mcp_files::FilesError::FileNotFound`, rmcp's `McpError` in `mcp-server`, `anyhow` in
+  `mcp-cli`), and `ServerConfigBuilder` uses the more precise `ValidationError` (#199).
+  `mcp_files::FilesError` is a different type; its own analogous dead predicates were removed
+  separately, see the `mcp-execution-files` entry above (#202).
+
+- **`mcp-execution-server`**: `StateManager::store` now returns `Result<Uuid, StateError>`
+  instead of an infallible `Uuid`, rejecting new sessions once the pending-generation table is
+  at capacity (see the resource-exhaustion fix below, #198).
+
+- The standalone `runtime/` directory (published as the `mcp-execution-runtime` npm package) has
+  been removed entirely (#261). It was a stale, unhardened fork of the canonical generated
+  bridge template (`_runtime/mcp-bridge.ts`, rendered from
+  `crates/mcp-codegen/templates/progressive/runtime-bridge.ts.hbs`): it had no server-config
+  validation, no request-id correlation (it resolved on any incoming `id`), no request timeout,
+  and no `structuredContent` handling at all (its `isError` branch existed but shared the same
+  unguarded `content[0]` defect fixed below for the generated bridge in #255), and it could not
+  structurally stay in sync since the generated bridge's forbidden-characters/env-var lists are
+  rendered from `mcp-execution-core`'s Rust constants at generation time. It was not referenced
+  by any root/npm workspace, cargo `include`, or publish step. Anyone depending on the
+  `mcp-execution-runtime` package directly must switch to the bridge generated by
+  `mcp-execution-cli generate`.
+
+- **`mcp-execution-cli`**: `common::build_server_config` and `common::load_server_from_config`
+  are now `pub(crate)` instead of `pub`, demoted to match `resolve_server_config` (introduced
+  for #179), their only remaining caller, which is itself `pub(crate)`. Since `commands` is a
+  `pub mod` in `lib.rs`, this removes both functions from the library crate's public API — a
+  breaking change for anyone depending on them directly. This addresses only the two functions
+  named in #266; other still-`pub`, zero-external-caller functions in `common.rs`
+  (`get_mcp_server`, `load_mcp_config`, `load_mcp_config_from`, `list_mcp_servers`,
+  `list_mcp_servers_from`) are out of scope here and unaffected. Their doctests, which could no
+  longer exercise a `pub(crate)` item from outside the crate, were removed;
+  `build_server_config`'s example scenario remains covered by the existing
+  `test_build_server_config_stdio` unit test (#266).
+
+- **`mcp-execution-codegen`**: `ToolContext::short_description` changed from `Option<String>` to
+  `String`. The only constructor (`ProgressiveGenerator::create_tool_context`) always populated
+  it — falling back to the tool's own description when no categorization short description was
+  available — so `None` was a state the type could represent but the pipeline could never
+  actually produce; the field now reflects that guarantee structurally instead of leaving every
+  consumer to re-check an `Option` that was never `None` in practice. `ToolCategorization::keywords`
+  changed from a comma-joined `String` to `Vec<String>`, removing the ad hoc
+  `split(',').map(str::trim)` re-parsing this forced on its one real consumer
+  (`create_tool_metadata`'s `_meta.json` sidecar keywords); JSDoc rendering (the `.ts` header
+  comment, `index.ts`'s tool listing) now joins the vector with `", "` at the point it needs a
+  display string, via a new `render_keywords_for_jsdoc` helper. `mcp-execution-server`'s
+  `generate_with_categorization`, which converts the wire-format `CategorizedTool::keywords`
+  (still a comma-separated `String` — that shape is part of the tool's MCP-facing JSON schema)
+  into a `ToolCategorization`, now does the comma-splitting exactly once, at that boundary,
+  instead of the old duplicated re-parse further downstream (#316).
+
+- **`mcp-execution-codegen`**: `BridgeContext`'s `forbidden_chars`/`forbidden_env_names`/
+  `forbidden_env_prefix` fields are now private, with read-only `forbidden_chars()`/
+  `forbidden_env_names()`/`forbidden_env_prefix()` accessors. Previously being `pub` let
+  `BridgeContext { forbidden_chars: vec![], .. }` compile and silently bypass the hand-written
+  `Default` impl's invariant that these lists are never empty — an empty `forbidden_chars` would
+  render a bridge whose `validateCommandString` accepts every shell metacharacter, fail-open on
+  exactly the check it exists to enforce. `BridgeContext::default()` is now the only way to
+  construct a valid instance. `Deserialize` is no longer derived: nothing in this codebase
+  deserializes a `BridgeContext` from external input, and templates only ever render it via
+  `Serialize` (#315).
+
+- **`mcp-execution-core`**: `ServerId::new`/`ToolName::new` changed from
+  `pub fn new(id: impl Into<String>) -> Self` /
+  `pub fn new(name: impl Into<String>) -> Self`
+  to `pub fn new(id: impl Into<String>) -> Result<Self, ServerIdError>` /
+  `pub fn new(name: impl Into<String>) -> Result<Self, ToolNameError>`,
+  enforcing at construction that the value is a single non-empty path segment (no `..`, no
+  path separator, no root/prefix component) via the same `path::validate_path_segment` check
+  `mcp-skill`/`mcp-server` already used on raw `server_id: &str` values. Previously neither
+  type enforced any invariant despite the module doc's newtype-pattern claim, and callers
+  re-implemented ad hoc checks before construction (`mcp-introspector`'s length check ahead of
+  `ToolName::new`, `mcp-skill`'s own `validate_server_id`, `path::validate_path_segment` called
+  independently on a raw `server_id: &str` never on a `ServerId`). The `From<String>`/`From<&str>`
+  impls for both types are removed, and `Deserialize` is now routed through `new` via
+  `#[serde(try_from = "String")]` (an `impl TryFrom<String>` delegating to `new` backs it) —
+  `new` is the only construction path left, including through `Deserialize`, so the invariant
+  cannot be bypassed by an infallible conversion or a direct-derive deserialize. This closes a
+  concrete gap found in review: `mcp_execution_introspector::ServerInfo`/`ToolInfo` both derive
+  `Deserialize` and hold a `ServerId`/`ToolName` field directly, so before this fix,
+  `serde_json::from_str::<ServerInfo>(...)` with a hostile `id`/tool `name` (e.g. containing
+  `..` or a path separator) produced a `ServerId`/`ToolName` that had never been validated —
+  the exact class of bypass `#[serde(try_from = ...)]` closes here and the one #313 (below)
+  closes for `ServerConfig`. `mcp-skill::validate_server_id`'s stricter `[a-z0-9-]`-charset +
+  length rule is unchanged and still layers on top of this baseline for its own contract.
+  Every call site across the workspace has been updated to handle the new `Result`, including
+  `mcp-introspector::build_tool_info`, which now hard-fails the entire `discover_server` call
+  (via `Error::ValidationError`) if any tool's name isn't a valid path segment (e.g. contains
+  `/`) — consistent with, and using the same `?`-propagation mechanism as, that function's
+  pre-existing hard-fail-on-first-violation handling of oversized tool names/descriptions/
+  schemas; a single malformed tool name is not skipped-with-a-warning while the rest of the
+  server's tools are still returned (#287).
+
+- **`mcp-execution-core`**: `ServerConfig`'s per-transport fields (`command`/`args`/`env`/`cwd`
+  for stdio; `url`/`headers` for http/sse) are no longer flat, always-present fields alongside
+  a separate `transport: TransportType` discriminant — they now live inside a new `transport:
+  Transport` enum (`Transport::Stdio { command, args, env, cwd }` /
+  `Transport::Http { url, headers }` / `Transport::Sse { url, headers }`), replacing
+  `TransportType`. The illegal combination (e.g. `args` populated on an `Http` config, or a
+  `Stdio` config with no `command`) is now unrepresentable rather than merely unvalidated.
+  `ServerConfig`'s fields are also now private, and its `Deserialize` impl is hand-written to
+  run `validate_server_config` before returning — closing the gap noted in #177 where a struct
+  literal or `serde_json::from_str::<ServerConfig>` could skip validation entirely, since
+  `build()`'s validation was previously only a builder-level guarantee. `command()`/`args()`/
+  `env()`/`cwd()`/`url()`/`headers()` accessor methods keep their pre-#313 signatures (an empty
+  default for the transport that doesn't carry that field), so most call sites are unaffected;
+  code matching directly on the old `TransportType` (`mcp-core::command`,
+  `mcp-introspector::discover_server`, `mcp-server`) now matches on `Transport`'s
+  data-carrying variants instead. `validate_size_bounds` is split into
+  `validate_stdio_size_bounds`/`validate_network_size_bounds`, each checking only the fields
+  its own variant has, since the cross-transport bypass they used to guard against (issue #198
+  S2/N1) is now structurally impossible. The builder's `http_transport`/`sse_transport`
+  setters no longer write a dummy sentinel command to avoid a panic on an unused field, since
+  that field no longer exists on a non-stdio config. Every construction/pattern-match site
+  across the workspace has been updated (#313).
+
+  **Wire-format note:** the `transport` JSON key is now a mandatory discriminant when
+  deserializing a `ServerConfig` directly (`serde_json::from_str::<ServerConfig>`). Previously
+  `transport` was `#[serde(default)]` on the old flat field (defaulting to `Stdio`), so
+  `serde_json::from_str::<ServerConfig>("{}")` deserialized successfully (and only failed
+  later, at `validate_server_config` time, over the resulting empty `command`). With
+  `transport` driving which `Transport` variant to deserialize into, omitting it is now a
+  deserialization error (`missing field` from serde's internally-tagged-enum handling) rather
+  than a validation error surfaced afterward. This only affects direct `ServerConfig`
+  deserialization; `mcp-cli`'s `mcp.json` format is a distinct schema
+  (`McpServerEntry`/`McpTransport`, with its own hand-written `Deserialize` and an optional
+  `"type"` key inferred from `command`/`url` when absent) and is unaffected by this change.
+
+- **`mcp-execution-cli`**: `generate`'s `--name` override now rejects a value outside
+  `[a-z0-9-]` outright via `validate_server_id` instead of silently slugifying it into a
+  best-effort directory name (see the `### Fixed` entry above, #311). A caller that previously
+  relied on `--name` being auto-slugified (e.g. passing `My Server!`) now gets a hard error
+  instead of a generated `my-server` directory; existing callers already passing a valid
+  `[a-z0-9-]` id are unaffected.
+
+- **`mcp-execution-cli`**: `commands::server::ServerEntry.status` and `ServerInfo.status` changed
+  from `pub status: String` to `pub status: ServerStatus`, a new `pub`, closed, two-variant enum
+  (`Available`/`Unavailable`) replacing the previously untyped string (see the `### Fixed` entry
+  above, #318). Source-breaking for any downstream consumer of this crate as a library that
+  constructs `ServerEntry`/`ServerInfo` directly or pattern-matches/compares `.status` as a
+  `String`. `ServerStatus` derives `Serialize` with `#[serde(rename_all = "lowercase")]`, so CLI
+  JSON/pretty output is unchanged.
 
 ## [0.8.0] - 2026-07-09
 
@@ -2124,6 +2104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   startup, it writes the environment variable value and working directory it observed to that
   file, closing a coverage gap flagged during review of #146 (#153).
 
+- **`mcp-execution-codegen`**: extended the JSDoc sanitization regression test coverage added in
+  a prior PR with nested-array schema descriptions and a truncation-boundary injection case (#103).
+
 ### Documentation
 
 - **`mcp-execution-core`**: documented the decision to permanently reject a `0` connect/discover
@@ -2131,6 +2114,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server block this tool's non-interactive CLI and MCP-server invocations forever, which is the
   exact denial-of-service exposure these timeouts were introduced to close. No behavior change;
   resolves the open question left by #136 (#145).
+
+- **`mcp-execution-codegen`**: documented that `ToolContext.input_schema` always holds the
+  JSDoc-sanitized schema, and added a regression test locking in that invariant (#102).
+
+---
 
 ### Security
 
@@ -2302,18 +2290,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   manually) is not fatal but is now logged via `tracing::warn!` instead of being silently dropped.
   The `skill` CLI command's log line also no longer implies a raw file count; it reports the number
   of tools verified against the sidecar (#154, #155).
-
-### Testing
-
-- **`mcp-execution-codegen`**: extended the JSDoc sanitization regression test coverage added in
-  a prior PR with nested-array schema descriptions and a truncation-boundary injection case (#103).
-
-### Documentation
-
-- **`mcp-execution-codegen`**: documented that `ToolContext.input_schema` always holds the
-  JSDoc-sanitized schema, and added a regression test locking in that invariant (#102).
-
----
 
 ## [0.7.2] - 2026-07-09
 
@@ -3553,7 +3529,8 @@ Phase 6 (Optimization) is currently OPTIONAL and DEFERRED because:
 
 ---
 
-[Unreleased]: https://github.com/bug-ops/mcp-execution/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/bug-ops/mcp-execution/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/bug-ops/mcp-execution/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/bug-ops/mcp-execution/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/bug-ops/mcp-execution/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/bug-ops/mcp-execution/compare/v0.9.0...v0.10.0

@@ -42,6 +42,8 @@ This project adheres to a code of conduct that we expect all contributors to fol
 - Rust nightly toolchain (for formatting)
 - cargo-nextest (faster test execution)
 - cargo-llvm-cov (code coverage)
+- cargo-sort (CI checks the dependency order in `Cargo.toml`)
+- TypeScript (`tsc`, for the tests that type-check generated code; they skip without it locally and fail in CI)
 
 ### Development Setup
 
@@ -71,21 +73,31 @@ cargo install cargo-nextest
 # Code coverage tool
 cargo install cargo-llvm-cov
 
+# Cargo.toml dependency order check
+cargo install cargo-sort
+
 # Optional: Security audit tools
 cargo install cargo-deny cargo-audit
 
 # Optional: Performance profiling
-cargo install cargo-flamegraph
+cargo install flamegraph
+```
+
+To use the same TypeScript version as CI, install it from the committed lockfile and put it on `PATH`:
+
+```bash
+npm ci --prefix .github/tools --ignore-scripts
+export PATH="$PWD/.github/tools/node_modules/.bin:$PATH"
 ```
 
 4. **Verify installation:**
 
 ```bash
 # Run all tests
-cargo nextest run --workspace
+cargo nextest run --all-features --workspace
 
 # Run doc tests
-cargo test --doc --workspace
+cargo test --doc --all-features --workspace
 
 # Check code formatting
 cargo +nightly fmt --all -- --check
@@ -107,13 +119,13 @@ If all commands pass, you're ready to contribute!
 Key requirements:
 
 1. **Strong Types Over Primitives**
-   - Use `ServerId`, `ToolName`, `SessionId` instead of raw `String`
+   - Use `ServerId`, `ServerSlug`, `ToolName` instead of raw `String`
    - Create newtype wrappers for domain-specific values
    - Example: `pub struct ToolName(String);`
 
 2. **Error Handling**
    - Use `thiserror` for library crates (mcp-execution-core, mcp-execution-codegen, etc.)
-   - Use `anyhow` ONLY in CLI crates (mcp-cli)
+   - Use `anyhow` only in binaries: `mcp-execution-cli` and the `mcp-execution` entry point (`crates/mcp-server/src/main.rs`)
    - All errors must implement `std::error::Error`
 
 3. **Public Types Must Be:**
@@ -122,12 +134,13 @@ Key requirements:
    - Well-documented with examples
 
 4. **Safety**
-   - Zero `unsafe` blocks (current status: 0 unsafe)
-   - Any `unsafe` code requires detailed documentation and justification
+   - The workspace denies `unsafe_code`
+   - The existing exceptions are platform calls and test-only environment changes; each carries a lint attribute with a `reason`
+   - A new exception needs the same, plus a `// SAFETY:` comment on each block
 
 5. **Formatting**
    - Use nightly rustfmt: `cargo +nightly fmt --all`
-   - Configuration in `rustfmt.toml`
+   - Default rustfmt settings; the repository has no `rustfmt.toml`
 
 6. **Lints**
    - Workspace-level lints in `Cargo.toml`
@@ -140,11 +153,14 @@ Key requirements:
 # Format code with nightly rustfmt
 cargo +nightly fmt --all
 
+# Check the dependency order in Cargo.toml files
+cargo sort --check --workspace --order package,lints,workspace,lib,bin,features,dependencies,build-dependencies,dev-dependencies
+
 # Run clippy with pedantic lints
 cargo clippy --all-targets --all-features --workspace -- -D warnings
 
 # Ensure no warnings in documentation
-cargo doc --no-deps --all-features --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --workspace
 ```
 
 ### Testing Requirements
@@ -180,7 +196,7 @@ mod tests {
 
 #### Integration Tests
 
-- Place in workspace-level `tests/` directory
+- Place in the `tests/` directory of the crate under test (`crates/<name>/tests/`)
 - Test end-to-end workflows
 - Use `tempfile` for filesystem operations
 - Clean up resources in tests
@@ -189,19 +205,19 @@ mod tests {
 
 ```bash
 # Run all tests with nextest (fast, recommended)
-cargo nextest run --workspace
+cargo nextest run --all-features --workspace
 
 # Run doc tests (nextest doesn't support these)
-cargo test --doc --workspace
+cargo test --doc --all-features --workspace
 
-# Run specific test
-cargo nextest run --test test_name
+# Run a specific test by name
+cargo nextest run --all-features --workspace -E 'test(test_name)'
 
-# Run tests with logging output
-cargo nextest run --workspace -- --nocapture
+# Run tests with their output shown
+cargo nextest run --all-features --workspace --no-capture
 
 # Run tests for specific crate
-cargo nextest run -p mcp-execution-codegen
+cargo nextest run --all-features -p mcp-execution-codegen
 ```
 
 #### Code Coverage
@@ -237,43 +253,30 @@ open target/llvm-cov/html/index.html
 //! # Examples
 //!
 //! ```
-//! use mcp_execution_codegen::Generator;
+//! use mcp_execution_codegen::package::PackageGenerator;
 //!
-//! let gen = Generator::new();
+//! let generator = PackageGenerator::new().unwrap();
 //! ```
 ```
 
 2. **Function documentation:**
 ```rust
-/// Generates TypeScript code for an MCP tool.
-///
-/// Creates a standalone TypeScript file that can be executed
-/// directly via Node.js CLI.
-///
-/// # Arguments
-///
-/// * `tool` - The MCP tool definition
-/// * `options` - Code generation options
-///
-/// # Returns
-///
-/// Returns the generated TypeScript code as a `String`.
+/// Validates `text` and keeps it unchanged.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - Tool schema is invalid
-/// - Template rendering fails
+/// Returns an error if `text` is blank or longer than
+/// `MAX_SKILL_DESCRIPTION_LENGTH` characters.
 ///
 /// # Examples
 ///
 /// ```
-/// use mcp_execution_codegen::{Generator, Tool};
+/// use mcp_execution_skill::SkillDescription;
 ///
-/// let tool = Tool::new("my-tool");
-/// let code = Generator::generate(&tool)?;
+/// assert!(SkillDescription::new("Acme tools").is_ok());
+/// assert!(SkillDescription::new(" ").is_err());
 /// ```
-pub fn generate(tool: &Tool, options: &Options) -> Result<String> {
+pub fn new(text: &str) -> Result<Self, SkillDescriptionError> {
     // ...
 }
 ```
@@ -282,18 +285,17 @@ pub fn generate(tool: &Tool, options: &Options) -> Result<String> {
 ```rust
 /// Unique identifier for an MCP server.
 ///
-/// Server IDs must be valid directory names and are used
-/// to organize generated code files.
+/// A server ID names a directory on disk, so the constructor
+/// rejects values that are not a single safe path segment.
 ///
 /// # Examples
 ///
 /// ```
 /// use mcp_execution_core::ServerId;
 ///
-/// let id = ServerId::from("github");
+/// let id = ServerId::new("github").unwrap();
 /// assert_eq!(id.as_str(), "github");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerId(String);
 ```
 
@@ -306,8 +308,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --workspace
 # Open documentation in browser
 cargo doc --open
 
-# Check for missing documentation
-cargo rustdoc -- -D missing_docs
+# Check one crate for missing documentation
+cargo rustdoc -p mcp-execution-core --lib -- -D missing_docs
 ```
 
 ### Dependency Cooldown
@@ -420,8 +422,9 @@ We use [Conventional Commits](https://www.conventionalcommits.org/) format:
 - `codegen`: mcp-execution-codegen crate
 - `introspector`: mcp-execution-introspector crate
 - `files`: mcp-execution-files crate
+- `skill`: mcp-execution-skill crate
 - `server`: mcp-execution-server crate
-- `cli`: mcp-cli crate
+- `cli`: mcp-execution-cli crate
 - `deps`: Dependency updates
 - `docs`: Documentation
 - `ci`: CI/CD workflows
@@ -475,10 +478,11 @@ git checkout -b fix/issue-123
 cargo +nightly fmt --all
 
 # Run all quality checks
+cargo sort --check --workspace --order package,lints,workspace,lib,bin,features,dependencies,build-dependencies,dev-dependencies
 cargo clippy --all-targets --all-features --workspace -- -D warnings
-cargo nextest run --workspace
-cargo test --doc --workspace
-cargo doc --no-deps --all-features --workspace
+cargo nextest run --all-features --workspace --no-fail-fast
+cargo test --doc --all-features --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --workspace
 ```
 
 4. **Create pull request:**
@@ -502,18 +506,19 @@ cargo doc --no-deps --all-features --workspace
 
 6. **CI Checks:**
 
-All PRs must pass:
-- Formatting check (nightly rustfmt)
-- Clippy lints (all targets, all features)
-- Tests on Linux, macOS, Windows
-- Tests on stable and beta Rust
-- Code coverage upload to codecov
+All pull requests must pass the `CI Success` job, which covers:
+- Formatting (nightly rustfmt), `Cargo.toml` dependency order, Clippy and the documentation build
+- Build, tests and doctests on Linux, macOS and Windows (stable Rust), and on Linux with beta Rust
+- CLI tests with Node.js 26, Bun and Deno
+- Code coverage, uploaded to codecov
 - MSRV check (Rust 1.100)
 - Security audit (cargo-deny)
-- Documentation build
+- [Lockfile publish age](#lockfile-age-check)
 - Benchmark build
+- Semver check against the latest release tag (a breaking change fails it once that tag is `v1.0.0` or later)
+- Publish dry run, when manifests, `Cargo.lock`, license files, the CI or release workflow, or `.github/scripts/` change
 
-A pull request that changes only files under `specs/`, or `CHANGELOG*`, `LICENSE*` and `SECURITY*` files in the repository root, skips these checks (a root `LICENSE*` change still runs the publish dry run). Changes to READMEs, `CONTRIBUTING.md`, `examples/` and `.github/` Markdown run everything, because tests read those files. The `crates/*/LICENSE-*` links also run everything: the `LICENSE*` exclusion matches only the repository root.
+A pull request that changes only files under `specs/`, or `CHANGELOG*`, `LICENSE*` and `SECURITY*` files in the repository root, skips these checks (a root `LICENSE*` change still runs the publish dry run). Changes to READMEs, `CONTRIBUTING.md`, `examples/` and `.github/` Markdown run the checks, because tests read those files. The `crates/*/LICENSE-*` links also run them: the `LICENSE*` exclusion matches only the repository root.
 
 7. **Review Process:**
    - Maintainers will review your PR
@@ -538,10 +543,10 @@ The project includes Criterion benchmarks for performance-critical code.
 cargo bench --workspace
 
 # Run specific benchmark
-cargo bench --bench codegen_benchmarks
+cargo bench -p mcp-execution-codegen --bench code_generation
 
 # Run with profiling (for flamegraphs)
-cargo bench --bench codegen_benchmarks -- --profile-time=5
+cargo bench -p mcp-execution-codegen --bench code_generation -- --profile-time=5
 
 # Build benchmarks only (fast, for CI)
 cargo bench --no-run --profile bench-fast --workspace
@@ -559,22 +564,22 @@ cargo bench --no-run --profile bench-fast --workspace
 2. **Benchmark Structure:**
 
 ```rust
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use std::hint::black_box;
 
-fn benchmark_tool_generation(c: &mut Criterion) {
-    c.bench_function("generate_10_tools", |b| {
+use criterion::{Criterion, criterion_group, criterion_main};
+use mcp_execution_files::FilesBuilder;
+
+fn benchmark_vfs_build(c: &mut Criterion) {
+    c.bench_function("build_one_file_vfs", |b| {
         b.iter(|| {
-            // Setup
-            let generator = Generator::new();
-            let tools = create_test_tools(10);
-
-            // Benchmark (use black_box to prevent optimization)
-            black_box(generator.generate_all(&tools))
+            FilesBuilder::new()
+                .add_file("/mcp-tools/tool.ts", black_box("export {};"))
+                .build()
         });
     });
 }
 
-criterion_group!(benches, benchmark_tool_generation);
+criterion_group!(benches, benchmark_vfs_build);
 criterion_main!(benches);
 ```
 
@@ -592,46 +597,49 @@ criterion_main!(benches);
 ```
 mcp-execution/
 ├── crates/
-│   ├── mcp-execution-core/          # Foundation: types, traits, errors
-│   ├── mcp-execution-introspector/  # MCP server analysis (uses rmcp SDK)
-│   ├── mcp-execution-codegen/       # TypeScript code generation
-│   ├── mcp-execution-files/         # Virtual filesystem
-│   ├── mcp-execution-server/        # MCP server for generation
-│   └── mcp-cli/           # CLI application
-├── examples/              # Usage examples
-├── docs/adr/              # Architecture Decision Records
-└── tests/                 # Integration tests
+│   ├── mcp-core/          # mcp-execution-core: types, errors, validation
+│   ├── mcp-introspector/  # mcp-execution-introspector: MCP client (rmcp)
+│   ├── mcp-codegen/       # mcp-execution-codegen: TypeScript generation
+│   ├── mcp-files/         # mcp-execution-files: virtual filesystem and export
+│   ├── mcp-skill/         # mcp-execution-skill: SKILL.md and saved scripts
+│   ├── mcp-server/        # mcp-execution-server: MCP server (binary `mcp-execution`)
+│   └── mcp-cli/           # mcp-execution-cli: CLI application
+├── examples/              # Usage guides and a sample mcp.json
+└── specs/                 # Specifications; decision records in specs/decisions/
 ```
+
+Directory names are shorter than package names: pass the package name to `cargo -p`. Integration tests live in each crate's `tests/` directory.
 
 ### Dependency Graph
 
-**No circular dependencies allowed:**
+Each crate depends only on the crates listed after the arrow (dev-dependencies are not shown). Do not introduce a cycle.
 
 ```
-mcp-cli → {mcp-execution-server, mcp-execution-codegen, mcp-execution-introspector, mcp-execution-files, mcp-execution-core}
-mcp-execution-server → {mcp-execution-codegen, mcp-execution-introspector, mcp-execution-files, mcp-execution-core}
-mcp-execution-codegen → {mcp-execution-files, mcp-execution-core}
-mcp-execution-introspector → {rmcp, mcp-execution-core}
-mcp-execution-files → mcp-execution-core
+mcp-execution-cli          → {core, introspector, codegen, files, skill}
+mcp-execution-server       → {core, introspector, codegen, files, skill}
+mcp-execution-files        → {core, codegen}
+mcp-execution-codegen      → {core, introspector}
+mcp-execution-introspector → {core}
+mcp-execution-skill        → {core}
+mcp-execution-core         → (no workspace crates)
 ```
 
 ### Key Technologies
 
-- **rmcp 3.5+**: Official Rust MCP SDK (critical dependency)
-- **Tokio**: Async runtime
-- **Handlebars**: Template engine for code generation
-- **Criterion**: Benchmarking framework
-- **cargo-nextest**: Fast test runner
+- **rmcp**: official Rust MCP SDK (critical dependency)
+- **Tokio**: async runtime
+- **Handlebars**: templates for the generated code and skills
+- **jiff**: timestamps
+- **Criterion**: benchmarks
+- **cargo-nextest**: test runner
 
-### Architecture Decision Records
+Versions and features are declared in the workspace [`Cargo.toml`](Cargo.toml).
 
-Before making architectural changes, check existing ADRs in `docs/adr/`:
+### Specifications and Decision Records
 
-- ADR-004: Use rmcp official SDK
-- ADR-010: Simplify to progressive loading only
-- (See `docs/adr/` for complete list)
+Read [`specs/README.md`](specs/README.md) first: it describes the data flow and links the specification of each crate. A change to public API, behavior, error conditions or a cross-crate contract updates the affected `specs/<block>/spec.md` in the same change.
 
-If proposing significant architectural changes, create a new ADR.
+Before making architectural changes, check the records in [`specs/decisions/`](specs/decisions/). Record a significant new decision there as `ADR-<issue>-<slug>.md`.
 
 ---
 
@@ -646,7 +654,7 @@ If proposing significant architectural changes, create a new ADR.
 ### Useful Resources
 
 - [Microsoft Rust Guidelines](https://microsoft.github.io/rust-guidelines/agents/all.txt)
-- [MCP Specification](https://spec.modelcontextprotocol.io/)
+- [MCP Specification](https://modelcontextprotocol.io/specification)
 - [rmcp Documentation](https://docs.rs/rmcp)
 - [Criterion Benchmarking](https://bheisler.github.io/criterion.rs/book/)
 - [Conventional Commits](https://www.conventionalcommits.org/)

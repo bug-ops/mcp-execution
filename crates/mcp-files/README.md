@@ -60,10 +60,11 @@ use mcp_execution_files::FilesBuilder;
 use mcp_execution_codegen::{GeneratedCode, GeneratedFile};
 
 let mut code = GeneratedCode::new();
-code.add_file(GeneratedFile {
-    path: "createIssue.ts".to_string(),
-    content: "export function createIssue() {}".to_string(),
-});
+code.add_file(GeneratedFile::new(
+    "createIssue.ts".to_string(),
+    "export function createIssue() {}".to_string(),
+))
+.unwrap();
 
 let vfs = FilesBuilder::from_generated_code(code, "/servers/github")
     .build()
@@ -77,25 +78,44 @@ assert!(vfs.exists("/servers/github/createIssue.ts"));
 
 ### Export to Disk
 
-```rust
-use mcp_execution_files::{FilesBuilder, ExportOptions};
+```rust,no_run
+use mcp_execution_files::{ExportOptions, FilesBuilder};
 use std::path::Path;
 
 let fs = FilesBuilder::new()
-    .add_file("/github/createIssue.ts", "// code")
-    .build()
-    .unwrap();
+    .add_file("/createIssue.ts", "// code")
+    .build()?;
+
+// The target is one server's directory; its parent must exist
+let target = Path::new("/home/user/.claude/servers/github");
 
 // Default options (atomic writes enabled)
-fs.export_to_filesystem(Path::new("~/.claude/servers"))?;
+fs.export_to_filesystem(target)?;
 
 // Or with custom options
 let options = ExportOptions::default().with_atomic_writes(false);
-fs.export_to_filesystem_with_options(Path::new("~/.claude/servers"), &options)?;
+fs.export_to_filesystem_with_options(target, &options)?;
+# Ok::<(), mcp_execution_files::FilesError>(())
 ```
 
+> [!CAUTION]
+> Export replaces the target directory as a whole: files already there that the virtual filesystem
+> does not hold are removed. Never pass a shared directory such as `~/.claude/servers` itself.
+
 > [!NOTE]
-> Export validates paths to prevent directory traversal attacks.
+> Paths are used as given (`~` is not expanded) and are validated against directory traversal.
+> `ExportOptions::with_confine_to` additionally requires the target to resolve inside a base
+> directory.
+
+### Parallel Export
+
+The `parallel` feature (off by default) adds `FileSystem::export_to_filesystem_parallel`, which
+writes files with [rayon](https://docs.rs/rayon):
+
+```toml
+[dependencies]
+mcp-execution-files = { version = "0.13", features = ["parallel"] }
+```
 
 ## Features
 
@@ -112,16 +132,18 @@ fs.export_to_filesystem_with_options(Path::new("~/.claude/servers"), &options)?;
 | `FileSystem` | In-memory virtual filesystem |
 | `FilesBuilder` | Builder for constructing FileSystem |
 | `FilePath` | Validated file path (newtype) |
-| `FileEntry` | File entry with path and content |
+| `FileEntry` | Content and size of one file |
 | `ExportOptions` | Options for disk export |
 | `FilesError` | Error type for file operations |
+| `FilesResourceKind` | Which export limit was exceeded |
 
 ## Performance
 
-| Operation | Target | Achieved |
-|-----------|--------|----------|
-| VFS export | <10ms | **1.2ms** (8.3x faster) |
-| Memory (1000 files) | <256MB | **~2MB** |
+Export and virtual filesystem timings come from the Criterion benchmarks; reproduce them with:
+
+```bash
+cargo bench --profile bench-fast -p mcp-execution-files
+```
 
 ## Related Crates
 

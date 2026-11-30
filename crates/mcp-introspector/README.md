@@ -21,7 +21,7 @@ cargo add mcp-execution-introspector
 
 ### Basic Introspection
 
-```rust
+```rust,no_run
 use mcp_execution_introspector::Introspector;
 use mcp_execution_core::{ServerId, ServerConfig};
 
@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .arg("-y".to_string())
         .arg("@modelcontextprotocol/server-github".to_string())
         .env("GITHUB_TOKEN".to_string(), "ghp_xxx".to_string())
-        .build();
+        .build()?;
 
     let info = introspector.discover_server(server_id, &config).await?;
 
@@ -52,12 +52,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Accessing Tool Schemas
 
-```rust
-let info = introspector.discover_server(server_id, &config).await?;
+```rust,no_run
+use mcp_execution_introspector::ServerInfo;
 
-for tool in &info.tools {
-    println!("Tool: {}", tool.name);
-    println!("Schema: {}", serde_json::to_string_pretty(&tool.input_schema)?);
+fn print_schemas(info: &ServerInfo) -> Result<(), serde_json::Error> {
+    for tool in &info.tools {
+        println!("Tool: {}", tool.name);
+        println!("Schema: {}", serde_json::to_string_pretty(&tool.input_schema)?);
+    }
+    Ok(())
 }
 ```
 
@@ -67,12 +70,14 @@ for tool in &info.tools {
 ### Transport Support
 
 ```rust
+use mcp_execution_core::ServerConfig;
+
 // npx-based servers (stdio)
 let config = ServerConfig::builder()
     .command("npx".to_string())
     .arg("-y".to_string())
     .arg("@modelcontextprotocol/server-github".to_string())
-    .build();
+    .build()?;
 
 // Docker-based servers (stdio)
 let config = ServerConfig::builder()
@@ -80,14 +85,15 @@ let config = ServerConfig::builder()
     .arg("run".to_string())
     .arg("-i".to_string())
     .arg("--rm".to_string())
-    .arg("ghcr.io/org/mcp-execution-server".to_string())
-    .build();
+    .arg("ghcr.io/github/github-mcp-server".to_string())
+    .build()?;
 
 // HTTP/SSE servers
 let config = ServerConfig::builder()
     .http_transport("https://api.example.com/mcp".to_string())
     .header("Authorization".to_string(), "Bearer token".to_string())
-    .build();
+    .build()?;
+# Ok::<(), mcp_execution_core::Error>(())
 ```
 
 > [!NOTE]
@@ -96,13 +102,44 @@ let config = ServerConfig::builder()
 > bound the streamable-HTTP response, matching `rmcp`'s own default explicitly rather than
 > relying on it implicitly.
 
+### Calling a Tool
+
+`Introspector::connect` opens a `Session` with the same validation, transports and bounds as
+discovery:
+
+```rust,no_run
+use mcp_execution_core::helper_protocol::ResultSource;
+use mcp_execution_core::{ServerConfig, ServerId, ToolName};
+use mcp_execution_introspector::{CallTimeout, Introspector, ToolCall};
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = ServerConfig::builder()
+        .command("github-mcp-server".to_string())
+        .build()?;
+    let session = Introspector::new()
+        .connect(ServerId::new("github")?, &config)
+        .await?;
+
+    let tool = ToolName::new("list_issues")?;
+    let call = ToolCall::new(&tool, serde_json::Map::new(), ResultSource::Content);
+    let timeout = CallTimeout::new(Duration::from_secs(60))?;
+    let outcome = session.call_tool(call, timeout).await?;
+    println!("{outcome:?}");
+
+    session.close().await;
+    Ok(())
+}
+```
+
 ## Features
 
-- **Official SDK**: Uses [rmcp](https://docs.rs/rmcp) 3.5 for MCP communication (handshake requests protocol 2026-07-28)
+- **Official SDK**: Uses [rmcp](https://docs.rs/rmcp) 3.12 for MCP communication (handshake requests protocol 2026-07-28)
 - **Tool Discovery**: Extract all tools from any MCP server
 - **Schema Extraction**: Get JSON schemas for tool parameters
 - **Capability Detection**: Discover tools, resources, prompts support
-- **Caching**: Store discovered server information
+- **Tool Calls**: A `Session` calls tools and classifies each reply
 - **Security**: Command validation prevents injection attacks
 
 ## Types Reference
@@ -113,15 +150,18 @@ let config = ServerConfig::builder()
 | `ServerInfo` | Discovered server metadata and tools |
 | `ToolInfo` | Tool name, description, and JSON schema |
 | `ServerCapabilities` | Flags for tools, resources, prompts support |
+| `Session` | Live connection to one server (`Introspector::connect`) |
+| `ToolCall`, `CallTimeout` | One invocation and its timeout (1-600 seconds) |
+| `ToolCallOutcome` | Value, empty result, tool error or RPC error |
 
 ## How It Works
 
 1. **Validate Config** — Check server configuration for security issues
-2. **Spawn Process** — Start MCP server via stdio transport
-3. **Connect** — Establish rmcp client connection
-4. **Query** — Use `ServiceExt::list_all_tools()` to get tools
-5. **Extract** — Parse tool definitions and schemas
-6. **Cache** — Store information for later retrieval
+2. **Connect** — Start the server process (stdio) or open an HTTP connection, then run the rmcp handshake
+3. **Query** — List tools page by page, stopping as soon as the tool limit is exceeded
+4. **Extract** — Parse tool definitions and schemas within size limits
+
+`Introspector` holds no state: every call connects again.
 
 ## Related Crates
 

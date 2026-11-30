@@ -141,11 +141,11 @@ mcp-execution-cli stats github
 mcp-execution-cli drift --from-config github
 ```
 
-`~/policy.json` for the dry run lists the calls allowed to execute, for example `{"reads":["github/list_issues"]}`; every other call is skipped.
+`~/policy.json` for the dry run lists the calls allowed to execute, for example `{"version":1,"reads":["github/list_issues"]}`; every other call is skipped.
 
 > **Warning:** `run` is not a sandbox. Scripts run with your user privileges, they cannot read their own stdin under `run`, and `--restrict` narrows network access only on Node.js 25 and later.
 
-After upgrading `mcp-execution-cli`, regenerate every server (`generate` again): the generated bridge and the metadata schema changed. A tool file run directly with `node` finds the helper through `MCP_EXECUTION_CLI` or `PATH`.
+When upgrading from a release before 0.12.0, regenerate every server (`generate` again): 0.12.0 changed the generated bridge and the metadata schema. A tool file run directly with `node` finds the helper through `MCP_EXECUTION_CLI` or `PATH`.
 
 ## File Structure After Generation
 
@@ -218,8 +218,9 @@ mcp-execution-cli introspect docker \
 
 The `mcp-execution` binary provides an MCP server with 5 tools for SDK generation:
 
-```bash
-# Add to your mcp.json
+Add to your `mcp.json`:
+
+```json
 {
   "mcpServers": {
     "mcp-execution": {
@@ -245,8 +246,9 @@ The `mcp-execution` binary provides an MCP server with 5 tools for SDK generatio
 User: "Generate the SDK for GitHub"
 
 Claude uses:
-1. introspect_server(server_id: "github") → Discovers 40 tools
-2. save_categorized_tools(session_id: "...", categorizations: [...]) → Writes files
+1. introspect_server(server_id: "github", command: "docker",
+     args: ["run", "-i", "--rm", "ghcr.io/github/github-mcp-server"]) → Discovers 40 tools
+2. save_categorized_tools(session_id: "...", categorized_tools: [...]) → Writes files
 3. generate_skill(server_id: "github") → Creates skill context
 4. save_skill(server_id: "github", content: "...") → Saves SKILL.md
 ```
@@ -304,7 +306,7 @@ cargo bench --profile bench-fast -p mcp-execution-codegen -p mcp-execution-files
 - Check environment variables are set correctly
 - Ensure Node.js is 22.18.0 or newer (23.6.0 or newer on the 23 line): `node --version`
 - Run `mcp-execution-cli setup`: it also reports whether the helper binary is found; set `MCP_EXECUTION_CLI` to its path if it is not on `PATH`
-- A "schema version ... regenerate" error means the directory predates this release: run `generate` again
+- A "schema version ... regenerate" error means the directory was generated before 0.12.0: run `generate` again
 
 **"Exit code 6 from `run`"**
 - The script exited non-zero or was killed by a signal; read the `script_status` line and the call summary. Exit 4 is the runner's own timeout
