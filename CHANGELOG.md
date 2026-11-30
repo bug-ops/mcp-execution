@@ -13,10 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`mcp-execution-cli`**: a policy or saved script swapped for a FIFO is refused instead of blocking the command; issue #745
-- **`mcp-execution-cli`, `-codegen`, `-server`**: more messages use the singular noun for a count of one; issue #741
-- **CI**: pull requests changing only `specs/` or root changelog, license and security files skip the check chain; issue #743
-- **Tests**: the CLI test watchdog kills and reaps a hung child process; issue #742
+- **`mcp-execution-cli`**: a policy or saved script swapped for a FIFO is refused instead of blocking the command; issue #745 (#755)
+- **`mcp-execution-cli`, `-codegen`, `-server`**: more messages use the singular noun for a count of one; issue #741 (#755)
+- **CI**: pull requests changing only `specs/` or root changelog, license and security files skip the check chain; issue #743 (#755)
+- **Tests**: the CLI test watchdog kills and reaps a hung child process; issue #742 (#755)
 - **`mcp-execution-codegen`, `-cli`, `-introspector`**: a count of one takes the singular noun in the `index.ts` header, the `stats` line and discovery logs; issue #731 (#746)
 - **`mcp-execution-cli`**: `run --save` and policy files are checked and size-limited on the opened file; issue #730 (#746)
 - **`mcp-execution-skill`**: `scripts list` and `scripts check` check the opened script file and read at most `MAX_SCRIPT_BYTES` from it; issue #721 (#732)
@@ -27,9 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **CI**: Dependabot auto-merge is limited to Cargo patch and minor updates; GitHub Actions and npm updates are merged by hand; issue #744
-- **CI**: the semver check blocks once the baseline release tag is 1.0.0 or later; issue #686
-- **Release**: the 1.0 contract settles MSRV raises (minor release) and the saved-script header version; issue #669
+- **CI**: Dependabot auto-merge is limited to Cargo patch and minor updates; GitHub Actions and npm updates are merged by hand; issue #744 (#755)
+- **CI**: the semver check blocks once the baseline release tag is 1.0.0 or later; issue #686 (#755)
+- **Release**: the 1.0 contract settles MSRV raises (minor release) and the saved-script header version; issue #669 (#755)
 - **`mcp-execution-core`, `-server`**: **breaking** `chrono` is replaced by `jiff`; public timestamps are `jiff::Timestamp` and serialized fractions drop trailing zeros; issue #734 (#746)
 - **CI**: TypeScript is pinned through `.github/tools/package-lock.json`; issue #737 (#746)
 - **Workspace**: code uses APIs available since Rust 1.100; issue #733 (#746)
