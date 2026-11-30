@@ -1135,8 +1135,8 @@ with `cargo semver-checks`.
 - *Detail*: [[NFR-mcp-execution-2026-07-27#12. 1.0 Contract Requirements]] (`NFR-COM-030` to `NFR-COM-056`,
   `NFR-COM-070` to `NFR-COM-072`) and the section "1.0 Public API Contract" of each block spec (`FR-047.1` to
   `FR-047.7`).
-- *Decisions*: OD-1, OD-2 (a), OD-4 (c) and OD-5 (a) are decided; OD-3 (MSRV against semver) is open; see the
-  NFR section 12.7.
+- *Decisions*: OD-1, OD-2 (a), OD-3 (a), OD-4 (c) and OD-5 (a) are decided; the saved-script header keeps
+  `v` = 1 for the 1.x line; see the NFR section 12.7.
 - *Source*: [[BRD-mcp-execution-2026-07-27]], FR-047
 
 **FR-048** (#670): The system shall keep the documented commands, flags, exit-code values and `--format json`
@@ -1248,7 +1248,7 @@ written) and the in-memory-only session table in `mcp-execution-server`
 | FR-029 | Test (unit, symlink-at-boundary scenarios) | Fresh-resolution-per-write and boundary-symlink rejection both confirmed | Passing |
 | FR-030 to FR-035 | Test (acceptance, unit, tsc and node runs of generated code) | Criteria in [[codegen/spec#13. Script-First Capabilities (implemented, #556)]] and the core, introspector, skill and cli specs | Passing |
 | FR-036 to FR-046 | Test (acceptance tests of the script-first work, unit tests, fixtures) | Criteria are stated per requirement in [[#3.2.8 Script-First Capabilities]] and in the block specs | Passing, with the deferrals listed in 3.2.8 |
-| FR-047 to FR-049 | Per-requirement methods in [[NFR-mcp-execution-2026-07-27#12.8 Verification and traceability]] (rustdoc listing, `cargo semver-checks`, golden fixtures, binary-level tests, release workflow gates) | Criteria are the acceptance column of `NFR-COM-030` to `NFR-COM-072` and `NFR-MNT-040` to `NFR-MNT-049` | Planned (target 1.0.0); five open decisions |
+| FR-047 to FR-049 | Per-requirement methods in [[NFR-mcp-execution-2026-07-27#12.8 Verification and traceability]] (rustdoc listing, `cargo semver-checks`, golden fixtures, binary-level tests, release workflow gates) | Criteria are the acceptance column of `NFR-COM-030` to `NFR-COM-072` and `NFR-MNT-040` to `NFR-MNT-049` | Planned (target 1.0.0); no open decisions |
 
 > [!note]
 > "Passing" reflects the existing, already-implemented test suite this SRS

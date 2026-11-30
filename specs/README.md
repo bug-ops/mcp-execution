@@ -131,7 +131,7 @@ sections 16 to 19.
 - Proposed: `specs/decisions/ADR-581-code-mode-interoperability.md` (#581), on how the
   project relates to the host's code mode; its investigation is deferred.
 - Accepted: `specs/decisions/ADR-670-1-0-api-wire-release-contract.md` (#670), the 1.0 API, wire-format, CLI,
-  MSRV and release contract; the stable crate set and OD-1, OD-2, OD-4 and OD-5 are decided, OD-3 is open.
+  MSRV and release contract; the stable crate set and OD-1 to OD-5 are all decided.
 
 `mcp-server` and `mcp-cli` are **parallel front doors** onto the same lower
 four crates (`introspector`/`codegen`/`files`/`skill`) — they do not depend
@@ -333,14 +333,18 @@ else is internal (`NFR-COM-031`, `NFR-COM-032`).
 | Release pipeline and `cargo semver-checks` | `NFR-MNT-040` to `NFR-MNT-049` | NFR section 12.6 |
 
 **Decided (2026-11-25):** OD-1 rename of the "progressive" names (#680); OD-2 (a) exact-match wire versions for the
-whole 1.x line; OD-4 (c) foreign types (#678); OD-5 (a) minimal `cli` and `server` surface (#675). **Open (Ask First):**
-OD-3, MSRV against semver for libraries. See [[NFR-mcp-execution-2026-07-27#12.7 Open decisions (Ask First)]].
+whole 1.x line; OD-4 (c) foreign types (#678); OD-5 (a) minimal `cli` and `server` surface (#675). **Decided
+(2026-11-30):** OD-3 (a), an MSRV raise is not breaking (minor release, recorded under `Changed`); the saved-script
+header keeps `v` = 1 for the 1.x line and any format change is a major release. See
+[[NFR-mcp-execution-2026-07-27#12.7 Open decisions (Ask First)]].
 
 The API freeze items (#674 to #680) and the release pipeline (#672, `NFR-MNT-040` to `NFR-MNT-044`) are implemented.
 The pipeline now waits for `CI Success` of the tagged `master` commit and publishes with its own ordering script
 (#728); that graph has not run in GitHub Actions yet. The rehearsal (`NFR-MNT-049`) was the `v0.12.0` release on the
-former graph. Still open before the tag include #686 (blocking semver check) and #706 (crates.io trusted publishers
-and the `release` environment).
+former graph, and it is treated as the trial release (`NFR-MNT-049`). The semver check blocks once the baseline
+release tag is 1.0.0 or later (#686), and the crates.io `release` environment item (#706) is closed. Not yet done
+before the tag: confirm that the semver step reaches all seven crates (NFR section 12.6; #747, related to #669, not a
+sub-issue).
 
 ## See Also
 

@@ -21,7 +21,7 @@ use mcp_execution_core::untrusted::{
     wrap_untrusted_block,
 };
 use mcp_execution_core::{
-    HomeDirError, ServerConfig, ServerId, ServerSlug, ServersDir, SkillsDir,
+    HomeDirError, ServerConfig, ServerId, ServerSlug, ServersDir, SkillsDir, counted,
     resolve_confined_existing, sanitize_path_for_error, write_confined_file,
 };
 use mcp_execution_files::FilesBuilder;
@@ -1369,13 +1369,16 @@ fn validate_categorized_tools<'p>(
     if categorized_tools.len() > max_allowed_tools {
         return Err(McpError::invalid_params(
             format!(
-                "categorized_tools has {} entries but at most {} are allowed \
-                 (min of {} introspected tools and the {} tool-file cap; \
+                "categorized_tools has {} but at most {max_allowed_tools} {} allowed \
+                 (min of {} and the {MAX_TOOL_FILES} tool-file cap; \
                  duplicates are not allowed)",
-                categorized_tools.len(),
-                max_allowed_tools,
-                introspected_tool_count,
-                MAX_TOOL_FILES,
+                counted(categorized_tools.len(), "entry", "entries"),
+                if max_allowed_tools == 1 { "is" } else { "are" },
+                counted(
+                    introspected_tool_count,
+                    "introspected tool",
+                    "introspected tools"
+                ),
             ),
             None,
         ));
@@ -2917,6 +2920,33 @@ mod tests {
         let err = result.expect_err("more entries than introspected tools must be rejected");
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("at most 2 are allowed"));
+    }
+
+    #[tokio::test]
+    async fn test_save_categorized_tools_entry_cap_message_agrees_with_one() {
+        let service = GeneratorService::new();
+        let session_id = service
+            .state
+            .store(pending_with_tool_count(1))
+            .await
+            .unwrap();
+
+        let params = SaveCategorizedToolsParams {
+            session_id,
+            categorized_tools: vec![categorized_tool("tool0"), categorized_tool("tool0")],
+        };
+
+        let err = service
+            .save_categorized_tools(Parameters(params), CancellationToken::new())
+            .await
+            .expect_err("more entries than introspected tools must be rejected");
+
+        assert!(
+            err.message
+                .contains("at most 1 is allowed (min of 1 introspected tool and"),
+            "{}",
+            err.message
+        );
     }
 
     /// The entry-count cap must also hold when a (possibly hostile) target
