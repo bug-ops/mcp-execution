@@ -700,8 +700,8 @@ impl PackageGenerator<'_> {
         )?;
 
         tracing::debug!(
-            "Generated index.ts with {} categorizations",
-            categorizations.len()
+            "Generated index.ts with {}",
+            counted(categorizations.len(), "categorization", "categorizations")
         );
 
         Ok(())

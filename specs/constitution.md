@@ -43,7 +43,7 @@ related:
 
 ## II. Technology Stack
 
-- Language: Rust, edition 2024, MSRV 1.100 (`Cargo.toml` `workspace.package`; rolling policy: stable minus two, raised in a minor release; 1.100 is a one-time exception that ends when Rust 1.102 is stable, see `NFR-POR-012`; how a raise relates to library semver from 1.0.0 is open decision OD-3 in [[NFR-mcp-execution-2026-07-27#12.5 MSRV and semver]]).
+- Language: Rust, edition 2024, MSRV 1.100 (`Cargo.toml` `workspace.package`; rolling policy: stable minus two, raised in a minor release; 1.100 is a one-time exception that ends when Rust 1.102 is stable, see `NFR-POR-012`; an MSRV raise is not a breaking change of the library crates: a minor release only, never a patch, recorded under `### Changed` (OD-3 (a)), see [[NFR-mcp-execution-2026-07-27#12.5 MSRV and semver]]).
 - Async runtime: `tokio` throughout.
 - MCP protocol: `rmcp` (official Rust SDK), both as client (`mcp-introspector`)
   and server (`mcp-server`).

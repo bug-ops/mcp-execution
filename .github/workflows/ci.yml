@@ -23,8 +23,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Detect whether the diff touches anything beyond documentation so the full
-  # check chain can be skipped on docs-only changes. Workflow file changes
+  # Detect whether the diff touches anything beyond `specs/`, CHANGELOG, LICENSE and
+  # SECURITY files, so the full check chain can be skipped on such changes. Other
+  # Markdown counts as code because tests read it. Workflow file changes
   # always force the full chain to run, since they could be the thing that's
   # broken. Scheduled runs (weekly security audit) have no meaningful diff to
   # compare against, so they run every job gated on `run-checks`, but not the
@@ -49,15 +50,13 @@ jobs:
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          # With the default `some`, '**' matches everything and exclusions do nothing.
+          predicate-quantifier: 'some-with-excludes'
           filters: |
             code:
               - '**'
-              - '!**/*.md'
               - '!specs/**'
-              - '!docs/**'
-              - '!README*'
               - '!CHANGELOG*'
-              - '!CONTRIBUTING*'
               - '!LICENSE*'
               - '!SECURITY*'
             workflows:
@@ -471,11 +470,12 @@ jobs:
       - name: Publish dry run (workspace)
         run: cargo publish --workspace --dry-run --locked
 
-  # Semver compatibility against the latest release tag before HEAD. Only the
-  # semver-checks step is non-blocking (a failed checkout or tag lookup still fails the
-  # job): before 1.0 a breaking change is allowed against 0.x, so this only surfaces tool
-  # or baseline failures until the 1.0.0 baseline exists, when `continue-on-error` is
-  # removed.
+  # Semver compatibility against the latest release tag before HEAD. The semver-checks step
+  # blocks from a 1.0.0 baseline; against a 0.x baseline a breaking change is allowed.
+  # Dependencies are resolved without Cargo.lock, on both sides, so every registry
+  # requirement must be met by a version older than the publish-age cooldown. A yank, or a
+  # fix that needs a younger requirement, is unblocked only by a temporary `exclude` of the
+  # affected crates (see the comment above the step).
   semver:
     name: Semver Check
     needs: [changes]
@@ -502,16 +502,46 @@ jobs:
             echo "::error::no release tag precedes HEAD"
             exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          workspace_version="$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          # `(( ))` runs command substitutions found in a value, and Cargo.toml comes from the PR.
+          if [[ ! "$workspace_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::the workspace version is not MAJOR.MINOR.PATCH[-PRERELEASE]"
+            exit 1
+          fi
+          workspace_major="${workspace_version%%.*}"
+          tag_version="${tag#v}"
+          tag_major="${tag_version%%.*}"
+          blocking=true
+          if [[ "$tag_major" == 0 ]]; then blocking=false; fi
+          # An unchanged version would be checked as a patch release, so check it as a minor
+          # one. Empty lets cargo-semver-checks derive the type from the version change.
+          release_type=
+          if [[ "$workspace_version" == "$tag_version" ]]; then
+            release_type=minor
+          elif (( workspace_major > tag_major )); then
+            release_type=major
+          fi
+          {
+            echo "tag=$tag"
+            echo "blocking=$blocking"
+            echo "release-type=$release_type"
+          } >> "$GITHUB_OUTPUT"
 
       # Baseline override (#650): a registry baseline is rejected by the cooldown in
       # .cargo/config.toml for 7 days after a release, and lifting the cooldown would
       # lift it for every dependency this job compiles.
+      #
+      # `exclude` (one comma-separated string) needs maintainer approval. Put one comment line
+      # per excluded crate above the key, and remove the entry when its comment says:
+      #   # Temporary (#<issue>, approved <date>): <crate>: <dep> <version> too new or yanked; remove from <date + 7 days>
+      #   # Temporary (#<issue>, approved <date>): <crate> added after the baseline; remove after v<next release>
       - name: Run cargo-semver-checks
-        continue-on-error: true
+        # A missing `blocking` output leaves the step blocking.
+        continue-on-error: ${{ steps.baseline.outputs.blocking == 'false' }}
         uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
         with:
           baseline-rev: ${{ steps.baseline.outputs.tag }}
+          release-type: ${{ steps.baseline.outputs.release-type }}
 
   # Newest Node.js, Bun and Deno: the alternative-runtime tests must run here, so
   # MCP_EXECUTION_REQUIRE_ALT_RUNTIMES (the name defined by `REQUIRE_ALT_RUNTIMES_ENV` in
@@ -631,9 +661,9 @@ jobs:
       contents: read
     steps:
       - name: Check all jobs
-        # `skipped` is acceptable on pull requests and other branches: on docs-only
-        # diffs the gated jobs skip themselves via the `changes` job's outputs, and
-        # this status check must still report success. The release publishes on the
+        # `skipped` is acceptable on pull requests and other branches: on diffs limited
+        # to the skip paths of `changes` the gated jobs skip themselves, and this status
+        # check must still report success. The release publishes on the
         # result of a master push, so there every job must be `success`.
         env:
           MASTER_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}

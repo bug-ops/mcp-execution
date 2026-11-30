@@ -10,7 +10,7 @@ tags:
 created: 2026-11-25
 status: accepted
 decided: 2026-11-25
-decided-by: user (stable crate set, OD-1, OD-2, OD-4, OD-5, per-tool digest deferral and its withdrawal); OD-3 open
+decided-by: user (stable crate set, OD-1, OD-2, OD-3, OD-4, OD-5, per-tool digest deferral and its withdrawal)
 related:
   - "[[../constitution]]"
   - "[[../README]]"
@@ -25,9 +25,9 @@ related:
 > [!important]
 > Decision record for #670 (parent #669, API freeze #673 with #674 to #680).
 >
-> **Status: accepted, one point open.** Decided on 2026-11-25 by the user: all seven workspace crates are stable
-> 1.x libraries, and the decisions of section 3. Only OD-3 (MSRV against semver) is open. The numbered requirements
-> are in [[../NFR-mcp-execution-2026-07-27#12. 1.0 Contract Requirements]].
+> **Status: accepted.** Decided on 2026-11-25 by the user: all seven workspace crates are stable
+> 1.x libraries, and the decisions of section 3. OD-3 (MSRV against semver) and the saved-script header version were
+> decided on 2026-11-30. The numbered requirements are in [[../NFR-mcp-execution-2026-07-27#12. 1.0 Contract Requirements]].
 
 ## 1. Context
 
@@ -57,8 +57,8 @@ part of the CLI contract (`NFR-COM-065`).
 | OD-4 | D2 | Foreign types (#678) | (c): `rmcp::ServerHandler` on the server only; core drops `log_filter`, the `tracing-filter` feature and `tracing-subscriber`; the cap policy is the `#[doc(hidden)]` `core::cli::RmcpLogCap` (workspace-internal, no copied helper); `handlebars` errors are boxed; `serde`, `serde_json`, `schemars`, `jiff`, and `clap`/`anyhow` on `cli`, are accepted. **Amended 2026-11-29 (#734, section 3.2):** `jiff` replaces the `chrono` accepted on 2026-11-25 |
 | OD-1 | D3 | Rename "progressive" (#680) | (a): module `package`, `PackageGenerator`, `templates/package/`, flag `--servers-dir`, `examples/generated-package-usage.md`; no shim |
 | none | D4 | Per-tool digests (#683) | Deferred past 1.0; if added, an optional `_meta.json` v3 field (`NFR-COM-053`); post-1.0 work in #688. **Amended 2026-11-25 (section 3.1):** landed before 1.0.0 |
-| OD-2 | OD-2 | Wire compatibility window | (a): exact match for 1.x, a bump only in a major, additive optional fields inside a version. Not decided: whether the saved-script header gets a version before 1.0.0 |
-| OD-3 | none | MSRV raise against semver | **Open.** The recommendation stays (a); meanwhile the rolling rule recorded under `Changed` holds |
+| OD-2 | OD-2 | Wire compatibility window | (a): exact match for 1.x, a bump only in a major, additive optional fields inside a version. Saved-script header (decided 2026-11-30): `v` = 1, read by exact match for the whole 1.x line; any format change, including a new `v`, is a major release |
+| OD-3 | none | MSRV raise against semver | (a), decided 2026-11-30: an MSRV raise is not breaking; a minor release only, never a patch, at most stable minus two (the 1.100 exception stands), recorded under `Changed` |
 
 Also decided with the API freeze: the server-id slug rule `[a-z0-9-]{1,64}` is frozen with no hyphen-position rule
 (#677, [[../core/spec]]).
@@ -98,9 +98,10 @@ change of `mcp-execution-core` and `mcp-execution-server`.
 ## 4. Consequences
 
 - The decisions above are implemented with the API freeze (#673, #674 to #680) and the release pipeline (#672).
-- Still open before the 1.0.0 tag include #686 (the `semver` job becomes blocking at the baseline) and #706
-  (crates.io trusted publishers do not require the `release` environment).
-- The `cargo semver-checks` job of #679 exists; its step is non-blocking until the 1.0.0 baseline.
+- The `cargo semver-checks` job of #679 blocks once the baseline release tag is 1.0.0 or later (#686,
+  `NFR-MNT-046`). The `release` environment item of the crates.io trusted publishers (#706) is closed.
+- Not yet done before the 1.0.0 tag: the confirmation that the semver step reaches all seven crates (NFR section
+  12.6; #747, related to #669, not a sub-issue).
 
 ## 5. See Also
 

@@ -362,6 +362,32 @@ The version is exact (`MAJOR.MINOR.PATCH`, optionally with `-pre` or `+build`): 
 
 A Dependabot security pull request can bring in a young version and fail this check. Commit the exemption on that branch; Dependabot then stops rebasing the pull request.
 
+#### Manifest Requirement Age
+
+Every registry version requirement in a `Cargo.toml` must be met by a version published at least 7 days ago. The "Semver Check" CI job resolves the manifests without `Cargo.lock` under the cooldown and otherwise reports that a version "is too new". This fails the job once the baseline release tag is `v1.0.0` or later; with a 0.x baseline the error shows only in the job log.
+
+Take an urgent fix into `Cargo.lock` only, with the override command above and a [lockfile age exemption](#lockfile-age-check). Raise the requirement in a later pull request, once that version is 7 days old.
+
+#### When Semver Check Cannot Resolve
+
+This happens when a fix needs a raised requirement right away (a new major or 0.y minor version), or when a yank leaves only too-new versions. The only way to unblock it is a temporary `exclude` of the affected crates in the semver step of `.github/workflows/ci.yml`, and a maintainer must approve it first.
+
+`exclude` is one comma-separated string. Above the key, add one comment line per excluded crate, and remove the entry when that comment says:
+
+```yaml
+# Temporary (#<issue>, approved <date>): <crate>: <dep> <version> too new or yanked; remove from <date + 7 days>
+```
+
+A new workspace crate is excluded the same way until the first release that contains it:
+
+```yaml
+# Temporary (#<issue>, approved <date>): <crate> added after the baseline; remove after v<next release>
+```
+
+#### Dependabot Pull Requests
+
+Only Cargo patch and minor pull requests are merged automatically, after CI. Review and merge GitHub Actions and npm (`.github/tools`) pull requests by hand: Dependabot security updates skip the 7-day cooldown.
+
 ---
 
 ## Submitting Changes
@@ -486,6 +512,8 @@ All PRs must pass:
 - Security audit (cargo-deny)
 - Documentation build
 - Benchmark build
+
+A pull request that changes only files under `specs/`, or `CHANGELOG*`, `LICENSE*` and `SECURITY*` files in the repository root, skips these checks (a root `LICENSE*` change still runs the publish dry run). Changes to READMEs, `CONTRIBUTING.md`, `examples/` and `.github/` Markdown run everything, because tests read those files. The `crates/*/LICENSE-*` links also run everything: the `LICENSE*` exclusion matches only the repository root.
 
 7. **Review Process:**
    - Maintainers will review your PR

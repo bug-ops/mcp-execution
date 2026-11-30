@@ -808,6 +808,8 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 - **Header** (ADR-579 option A, JSON in a leading block comment of `<name>.ts`): required keys `v` (must be 1), `name`,
   `description`, `tools` (`"server/tool"` strings), `writes` (`read_only` or `writes`); optional `parameters`
   (`[{name, description}]`); unknown keys refused; all tools on one server.
+  `v` is read by exact match for the whole 1.x line; any format change, including a new `v`, is a major release
+  (`NFR-COM-054`).
 - **Types and API** (`scripts.rs`, additive to the frozen W0 signatures): `RecipeName` is 1 to 64 of `[a-z0-9-]` with
   no leading hyphen and is not a Windows device name (`ScriptError::InvalidName`, #701); `parse_header(&str) ->
   Result<ScriptHeader, ScriptError>` is the one header parser used by `save`, `list`, `check` and by `run --save`
@@ -1000,7 +1002,7 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 | `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `SaveSkillResult`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample` | tool parameter and result types | Also the schema of the `mcp-execution` server tools (`NFR-COM-066`) |
 | `resolve_skill_output_path`, `skill_directory_name`, `OutputPathError` | confinement | |
 | `ParsedParameter`, `ParsedToolFile`, `ScanError`, `ScanResult`, `SkillMetadataError`, `TemplateError` | parser and template types | |
-| module `scripts` | saved scripts | `RecipeName`, `ToolRef`, `WriteIntent`, `Overwrite`, `ScriptParameter`, `ScriptHeader`, `ScriptError`, `ScriptListing`, `MissingTool`, `CheckReport`, `InvalidScript`, `InvalidScriptReason`, `parse_header`, bounds; the header is a persisted format (`NFR-COM-050`, unversioned today, OD-2) |
+| module `scripts` | saved scripts | `RecipeName`, `ToolRef`, `WriteIntent`, `Overwrite`, `ScriptParameter`, `ScriptHeader`, `ScriptError`, `ScriptListing`, `MissingTool`, `CheckReport`, `InvalidScript`, `InvalidScriptReason`, `parse_header`, bounds; the header is a persisted format (`NFR-COM-050`), versioned by `v` = 1, exact match for 1.x (`NFR-COM-054`) |
 | bounds | constants | `MAX_SKILL_NAME_LENGTH`, `MAX_SKILL_DESCRIPTION_LENGTH`, `MAX_USE_CASE_HINT_LENGTH`, `MAX_USE_CASE_HINTS`, `MAX_FILE_SIZE`, `MAX_FRONTMATTER_SIZE`, `MAX_TOOL_FILES`, `MAX_SERVER_ID_LENGTH` |
 
 ### Foreign types (`NFR-COM-044`)

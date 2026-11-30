@@ -39,27 +39,41 @@ pub(crate) enum FollowedReadError {
 
 /// Reads a file the user named, following links on purpose, to at most `limit` bytes.
 ///
-/// Type and size are judged on the opened handle. Opening a FIFO blocks, so callers refuse a
-/// non-file by its path metadata first.
+/// Type and size are judged on the opened handle. On Unix the open is non-blocking, so a FIFO
+/// swapped in after a caller's own path check is refused instead of waiting for a writer.
 pub(crate) async fn read_followed_file(
     path: PathBuf,
     limit: u64,
 ) -> std::result::Result<Vec<u8>, FollowedReadError> {
-    let read = move || {
-        let file = std::fs::File::open(path).map_err(|_| FollowedReadError::Unreadable)?;
-        let meta = file.metadata().map_err(|_| FollowedReadError::Unreadable)?;
-        if !meta.is_file() {
-            return Err(FollowedReadError::NotFile);
-        }
-        match read_bounded(file, limit).map_err(|_| FollowedReadError::Unreadable)? {
-            BoundedBytes::Complete(bytes) => Ok(bytes),
-            BoundedBytes::Truncated(_) => Err(FollowedReadError::TooLarge),
-        }
-    };
+    let read = move || read_followed_file_blocking(&path, limit);
     match tokio::task::spawn_blocking(read).await {
         Ok(outcome) => outcome,
         Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
         Err(_) => Err(FollowedReadError::Unreadable),
+    }
+}
+
+fn read_followed_file_blocking(
+    path: &Path,
+    limit: u64,
+) -> std::result::Result<Vec<u8>, FollowedReadError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| FollowedReadError::Unreadable)?;
+    let meta = file.metadata().map_err(|_| FollowedReadError::Unreadable)?;
+    if !meta.is_file() {
+        return Err(FollowedReadError::NotFile);
+    }
+    match read_bounded(file, limit).map_err(|_| FollowedReadError::Unreadable)? {
+        BoundedBytes::Complete(bytes) => Ok(bytes),
+        BoundedBytes::Truncated(_) => Err(FollowedReadError::TooLarge),
     }
 }
 
@@ -503,6 +517,29 @@ mod tests {
                 read_followed_file(temp.path().to_path_buf(), 4).await,
                 Err(FollowedReadError::NotFile)
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_read_of_a_fifo_without_a_writer_does_not_block() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+
+        for path in [fifo, link] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(read_followed_file_blocking(&path, 4)));
+            let outcome = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("opening a FIFO blocked");
+            assert_eq!(outcome, Err(FollowedReadError::NotFile));
         }
     }
 

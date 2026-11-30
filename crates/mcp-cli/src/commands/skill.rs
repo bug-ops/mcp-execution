@@ -291,8 +291,8 @@ async fn scan_server_tools(tool_dir: &Path, server: &str) -> Result<ScanResult> 
     // actual `.ts` file on disk by `scan_tools_directory` (issue #154) — not a
     // raw sidecar entry count.
     info!(
-        "Verified {} tool files against sidecar",
-        scan_result.tools.len()
+        "Verified {} against sidecar",
+        counted(scan_result.tools.len(), "tool file", "tool files")
     );
 
     Ok(scan_result)

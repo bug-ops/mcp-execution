@@ -894,13 +894,14 @@ Questions only the maintainer can answer, raised by the planned direction:
 - [ ] Does the documentation check also cover unknown subcommands and flags in
   fenced blocks, or only commands that exist? (#563)
 
-Open decisions of the 1.0 contract (Ask First, with options and recommendations in
+Decisions of the 1.0 contract (formerly Ask First, with options and recommendations in
 [[NFR-mcp-execution-2026-07-27#12.7 Open decisions (Ask First)]]):
 
 - [x] Is the `progressive` name renamed before 1.0.0? Yes (OD-1 (a), #680).
-- [x] Wire-format compatibility window? Exact match for the 1.x line (OD-2 (a)); whether the saved-script header
-  gets a version is still open.
-- [ ] Is an MSRV raise a breaking change of the library crates, or a minor-release change? (OD-3)
+- [x] Wire-format compatibility window? Exact match for the 1.x line (OD-2 (a)); the saved-script header keeps `v` = 1,
+  and any format change to it is a major release.
+- [x] Is an MSRV raise a breaking change of the library crates, or a minor-release change? A minor-release change
+  (OD-3 (a)).
 - [x] Which foreign types may stay in public signatures? OD-4 (c) (#678)
 - [x] Intended public surface of the `cli` and `server` library crates? Minimal (OD-5 (a), #675).
 

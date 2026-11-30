@@ -9,6 +9,8 @@
 use anyhow::Result;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 #[cfg(unix)]
+use mcp_execution_core::counted;
+#[cfg(unix)]
 use mcp_execution_core::sanitize_path_for_error;
 use serde::Serialize;
 #[cfg(unix)]
@@ -209,8 +211,12 @@ fn print_pretty_summary(result: &SetupResult) {
         if result.servers_dir_found {
             if result.files_made_executable > 0 {
                 println!(
-                    "✓ Made {} TypeScript files executable",
-                    result.files_made_executable
+                    "✓ Made {} executable",
+                    counted(
+                        result.files_made_executable,
+                        "TypeScript file",
+                        "TypeScript files"
+                    )
                 );
             }
             if result.skipped_entries > 0 {

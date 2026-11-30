@@ -247,7 +247,8 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
    `mcp_execution_skill::MAX_TOOL_FILES` so this stage can never generate more
    tool files than `generate_skill` will later accept — bounded by the true
    introspected tool count, not by the lookup's size, since an ambiguous key is
-   excluded from the map); a name that doesn't resolve to any raw tool (unknown,
+   excluded from the map; the entry-cap error agrees its nouns and verb with a count of one,
+   as in `at most 1 is allowed`, #741); a name that doesn't resolve to any raw tool (unknown,
    or an ambiguous display key — two distinguishable error messages); a name
    that resolves to a raw tool a previous entry in the same call already
    claimed; any field (`name`/`category`/`keywords`/`short_description`) over

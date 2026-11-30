@@ -490,10 +490,10 @@ fn format_success(result: &GenerationResult, output_format: OutputFormat) -> Res
     Ok(match output_format {
         OutputFormat::Json => serde_json::to_string_pretty(result)?,
         OutputFormat::Text => format!(
-            "Server: {} ({})\nGenerated {} tool files\nOutput: {}\nNext step: {NPM_INSTALL_HINT}",
+            "Server: {} ({})\nGenerated {}\nOutput: {}\nNext step: {NPM_INSTALL_HINT}",
             escape_display(&result.server_name),
             result.server_id,
-            result.tool_count,
+            counted(result.tool_count, "tool file", "tool files"),
             result.output_path
         ),
         _ => format!(
@@ -659,6 +659,20 @@ mod tests {
 
         let output = format_success(&result, OutputFormat::Text).unwrap();
         assert!(output.contains("Server: \"Test Server\" (test)"));
+    }
+
+    #[test]
+    fn test_format_success_text_uses_singular_for_one_tool_file() {
+        let result = GenerationResult {
+            server_id: "test".to_string(),
+            server_name: "Test Server".to_string(),
+            tool_count: 1,
+            output_path: "/path/to/output".to_string(),
+            next_step: NPM_INSTALL_HINT.to_string(),
+        };
+
+        let output = format_success(&result, OutputFormat::Text).unwrap();
+        assert!(output.contains("Generated 1 tool file\n"), "{output}");
     }
 
     #[test]

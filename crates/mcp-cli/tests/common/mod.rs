@@ -59,25 +59,25 @@ impl Out {
     }
 }
 
-/// Runs `cmd` to completion, killing it at `limit`. Standard input is piped from `stdin` when
-/// given; otherwise whatever the caller already set on `cmd` is kept (`Sandbox` commands start
-/// with a null stdin).
+/// Runs `cmd` to completion, killing and reaping it before failing at `limit`. Standard input is
+/// piped from `stdin` when given; otherwise whatever the caller already set on `cmd` is kept
+/// (`Sandbox` commands start with a null stdin).
 pub fn run_with_watchdog(cmd: &mut Command, stdin: Option<&str>, limit: Duration) -> Out {
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
-    let mut child = cmd.spawn().expect("spawn process");
+    let mut child = KillOnDrop(cmd.spawn().expect("spawn process"));
     if let Some(text) = stdin {
-        let mut pipe = child.stdin.take().expect("stdin piped");
+        let mut pipe = child.0.stdin.take().expect("stdin piped");
         let text = text.to_string();
         std::thread::spawn(move || {
             let _ = pipe.write_all(text.as_bytes());
         });
     }
-    let mut out_pipe = child.stdout.take().expect("stdout piped");
-    let mut err_pipe = child.stderr.take().expect("stderr piped");
+    let mut out_pipe = child.0.stdout.take().expect("stdout piped");
+    let mut err_pipe = child.0.stderr.take().expect("stderr piped");
     let out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = out_pipe.read_to_end(&mut buf);
@@ -89,7 +89,7 @@ pub fn run_with_watchdog(cmd: &mut Command, stdin: Option<&str>, limit: Duration
         buf
     });
     let code = loop {
-        if let Some(status) = child.try_wait().expect("poll child") {
+        if let Some(status) = child.0.try_wait().expect("poll child") {
             break status.code();
         }
         assert!(
