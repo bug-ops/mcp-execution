@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - **Dependencies**: `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, and the yanked `pin-project-lite` 0.2.17 is replaced (#763)
-- **Dependencies**: the yanked `serde`, `serde_core` and `serde_derive` 1.0.229 are replaced with 1.0.230
+- **Dependencies**: the yanked `serde`, `serde_core` and `serde_derive` 1.0.229 are replaced with 1.0.230 (#775)
 
 ## [0.13.0] - 2026-11-30
 
