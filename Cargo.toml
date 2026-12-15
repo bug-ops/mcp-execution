@@ -51,7 +51,7 @@ unicode-security = "0.1"
 url = "2"
 uuid = "1.29"
 which = "8.0"
-windows-sys = "0.61"
+windows-sys = "0.101"
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
