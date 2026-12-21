@@ -68,6 +68,7 @@ multiple_crate_versions = { level = "allow", priority = 10 }           # Transit
 needless_borrows_for_generic_args = { level = "allow", priority = 10 } # Only trivial hits in test fixtures (e.g. `&format!(...)`), not worth the churn
 nursery = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+significant_drop_tightening = { level = "allow", priority = 10 }      # Nursery lint; since the rmcp 3.16 / tokio 1.55 update it fires on sessions that waiting()/close() already consume, where the suggested drop() does not compile
 unwrap_used = "deny"
 
 [profile.release]
