@@ -20,15 +20,15 @@ workspace = true
 [features]
 parallel = ["dep:rayon"]
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dependencies]
 mcp-execution-codegen.workspace = true
 mcp-execution-core.workspace = true
 rayon = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
