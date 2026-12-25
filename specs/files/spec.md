@@ -38,7 +38,7 @@ such that:
 ```rust
 // crate root
 pub use builder::FilesBuilder;
-pub use filesystem::{ExportOptions, FileSystem};
+pub use filesystem::{ExportOptions, FileSystem, ReplacePolicy};
 pub use types::{FileEntry, FilePath, FilesError, FilesResourceKind, Result};
 
 pub struct FilePath(String); // validated: absolute ('/'-prefixed), no "..", no empty/"." components, Unix-style on all platforms
@@ -73,10 +73,18 @@ impl FileSystem {
     pub fn export_to_filesystem_parallel(&self, base_path: impl AsRef<Path>) -> Result<()>;
 }
 
-pub struct ExportOptions { pub atomic: bool, confine_to: Option<PathBuf> } // atomic default true; confine_to default None
+#[non_exhaustive]
+pub enum ReplacePolicy { Always /* default */, GeneratedPackageOnly }
+impl ReplacePolicy {
+    pub fn check(self, target: impl AsRef<Path>) -> Result<()>; // writes nothing
+}
+
+// atomic default true; replace_policy default Always; confine_to default None
+pub struct ExportOptions { pub atomic: bool, replace_policy: ReplacePolicy, confine_to: Option<PathBuf> }
 impl ExportOptions {
     pub const fn new() -> Self;
     pub const fn with_atomic_writes(mut self, atomic: bool) -> Self;
+    pub const fn with_replace_policy(mut self, policy: ReplacePolicy) -> Self;
     pub fn with_confine_to(mut self, base_dir: impl Into<PathBuf>) -> Self;
 }
 
@@ -135,22 +143,29 @@ single-file "group" swap the shared base directory wholesale in
    - Creates a fresh sibling temp directory via `tempfile::Builder`
      (prefix `.{target-stem}.staging-...`), canonicalizes it.
    - Pre-creates every directory the file set needs, in one pass.
-3. Writes every file into the staging directory
-   (`write_file_atomic` per file: temp-file → `fsync` → rename, when
-   `options.atomic`) — the temp file is opened through a symlink guard
-   rather than a plain create; see
-   [[#Symlink guard (`write_file_atomic`)]].
+3. Writes every file in place into the staging directory (`write_staged_file`;
+   no temp file or rename, since the directory is invisible until step 4),
+   opened through a symlink guard rather than a plain create; see
+   [[#Symlink guard]]. With `options.atomic` each file gets a plain sync
+   (`rustix::fs::fsync` on Unix, `File::sync_all` elsewhere), then on Unix
+   one `File::sync_all` (`F_FULLFSYNC` on macOS) on the last written file
+   flushes the drive cache for the whole export (#833; before, one full flush
+   per file dominated export time on macOS). Without `options.atomic` nothing
+   is synced.
 4. `publish_staged_export`: renames the staging directory into `target`.
    - If `target` doesn't exist yet: a single `rename`.
-   - If it does: `target` is moved aside to a unique `.{stem}.stale-{pid}-{nanos}-{seq}`
+   - If it does: `options.replace_policy` is checked (see
+     [[#Replace policy]]), then `target` is moved aside to a unique `.{stem}.stale-{pid}-{nanos}-{seq}`
      sibling first (a directory rename can't replace a non-empty
      destination on any supported platform), the staged directory is
      renamed into `target`, then the displaced original is removed.
      If the *second* rename fails, the displaced original is renamed
-     **back** into `target` — so a caller of `swap_into_place` never
-     observes `target` missing, except across the narrow window between
-     the two renames if the process is killed there (see
-     [[#Non-goals / accepted gaps]]).
+     **back** into `target`. If that rollback fails too, the export returns
+     `FilesError::RollbackFailed`, which names the `.stale-*` sibling holding
+     the previous content and carries both I/O errors (#817); a later export
+     of the same target may sweep that sibling. Apart from this error,
+     `target` is missing after a failed or killed export only if the process
+     dies between the two renames (see [[#Non-goals / accepted gaps]]).
 5. On any failure before step 4 completes, the staging `TempDir`'s own
    `Drop` removes the partial tree — `target` is never touched.
 
@@ -158,6 +173,22 @@ This gives **per-call atomicity for a single `export_to_filesystem` call**,
 and (via `FilesBuilder::build_and_export`, see below)
 **per-top-level-group atomicity** for a multi-group batch — not
 whole-batch atomicity across groups.
+
+### Replace policy
+
+Publishing deletes everything at `target`. With
+`ReplacePolicy::GeneratedPackageOnly` (#789) an existing `target` is replaced
+only if it is an empty directory, or a directory whose `_meta.json` the core
+reader `read_server_metadata` accepts, or refuses solely as `SchemaMismatch` or
+`TooLarge` while `_runtime/mcp-bridge.ts` is a file (so older packages and
+packages with an oversized sidecar can be regenerated; a sidecar whose content
+was not validated proves nothing on its own). Anything else, including a regular file, a missing, symlinked or
+malformed sidecar, fails with `FilesError::NotAGeneratedPackage` and nothing at
+`target` changes. A symlinked `target` is judged by what it points at.
+`ReplacePolicy::check` applies the same rule without writing, for early failure
+and previews. The default, `Always`, keeps the replace-anything behavior for
+library callers and `build_and_export`. The check precedes the first rename and
+is not atomic with it.
 
 ### Stale-artifact sweep
 
@@ -189,9 +220,10 @@ check is unavailable through `export_to_filesystem` (which always uses
 layer behind its primary guard (sanitizing the server-id-derived directory
 name) — see [[../cli/spec#generate]].
 
-### Symlink guard (`write_file_atomic`)
+### Symlink guard
 
-`write_file_atomic`'s temp file (`path.tmp`) sits at a predictable location
+`write_file_atomic` (the bare top-level files of `build_and_export`: temp file →
+`sync_all` → rename) uses a temp file (`path.tmp`) at a predictable location
 a co-located attacker process could pre-plant as a symlink before this call
 creates it; opening it via a plain `fs::File::create` would make the write
 land on whatever that symlink points to instead of inside the staging
@@ -210,8 +242,7 @@ the temp path is still opened and truncated normally; only a symlink at
 that exact path is rejected.
 
 The same primitive guards the other two predictable-path writes in this
-crate: `write_file_atomic`'s direct (`atomic == false`) branch opens the
-target itself through it (issue #506), and `touch_dir`'s
+crate: `write_staged_file` opens each staged file through it (issue #506), and `touch_dir`'s
 `.mtime-touch-{pid}` marker file instead unlinks any pre-existing entry
 (without following it) and creates the marker with `create_new` (`O_EXCL`),
 since a marker never needs truncation: a planted symlink or hardlink can
@@ -219,8 +250,7 @@ neither redirect the write nor have its target truncated (issue #505).
 
 ### Non-goals / accepted gaps
 
-- On non-Unix platforms, the symlink guard on `write_file_atomic`'s
-  temp-file open is a check-then-open, not an atomic kernel-level
+- On non-Unix platforms, the symlink guard on these opens is a check-then-open, not an atomic kernel-level
   rejection — there is no `O_NOFOLLOW` equivalent combinable with
   `create`+`truncate`. A symlink planted by a racing process in the gap
   between the `symlink_metadata` check and the open is not caught. Unix
@@ -277,7 +307,9 @@ pub enum FilesError {
     InvalidPath { path },
     PathNotAbsolute { path },
     InvalidPathComponent { path },
-    IoError { path, source: std::io::Error },
+    IoError { path, source: std::io::Error }, // every I/O failure of an export (#816)
+    RollbackFailed { path, displaced, source: std::io::Error, rollback: std::io::Error }, // #817
+    NotAGeneratedPackage { path }, // #789, ReplacePolicy::GeneratedPackageOnly
     HomeDirectory { source: HomeDirError },   // #657: base_path ~ expansion failed
     ResourceLimitExceeded { resource: FilesResourceKind, actual, limit }, // is_resource_limit_exceeded()
     PathEscapesBase { path, base },
@@ -326,7 +358,8 @@ is outside the base" (#311).
   by a per-`output_dir` lock — see [[../server/spec#save_categorized_tools]]).
 - **Used by** `mcp-cli generate` (via
   `FilesBuilder::from_generated_code(code, "/").build()` then
-  `vfs.export_to_filesystem_with_options(output_path, &ExportOptions::new().with_confine_to(base_dir))`
+  `vfs.export_to_filesystem_with_options(output_path, ..)` with `with_confine_to(base_dir)` and
+  `with_replace_policy(ReplacePolicy::GeneratedPackageOnly)`
   — one server's tree per call, not the shared-root `build_and_export` path,
   with the confinement check as a second defense-in-depth layer behind
   sanitizing the server-id-derived directory name — see
@@ -421,6 +454,7 @@ fixed file; each follows the rule above in the same pull request
 | Item | Kind | Notes |
 |------|------|-------|
 | `FilesBuilder`, `FileSystem`, `ExportOptions` | builder and export | `build_and_export`, `export_to_filesystem` |
+| `ReplacePolicy` | export policy | Used with `ExportOptions::with_replace_policy` (#789) |
 | `FileEntry`, `FilePath` | types | `FilePath` is a validated newtype |
 | `FilesError`, `FilesResourceKind`, `Result` | errors | `FilesError::HomeDirectory` exists since #657 |
 | `MAX_EXPORT_FILES`, `MAX_EXPORT_BYTES` | bounds | Equal to the code-generation bounds ([[#10. Export Bounds Follow the Code-Generation Bounds (#566, #567, #482)]]) |
@@ -432,7 +466,7 @@ None beyond the `serde` implementations, if any.
 
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
-`#[non_exhaustive]`: `FilesError`, `FilesResourceKind`, `ExportOptions` (built with `new`/`default` and its `with_*`
+`#[non_exhaustive]`: `FilesError`, `FilesResourceKind`, `ReplacePolicy`, `ExportOptions` (built with `new`/`default` and its `with_*`
 methods). `FileEntry` has private fields, so it needs no attribute.
 
 ### docs.rs build and packaging (#681)

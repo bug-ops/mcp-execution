@@ -3,7 +3,8 @@
 //! Provides shared functionality for building server configurations from CLI arguments
 //! and loading MCP server definitions from `~/.claude/mcp.json`.
 
-use anyhow::{Context, Result};
+use crate::formatters::escape_error_text;
+use anyhow::{Context, Result, anyhow};
 use mcp_execution_core::helper_protocol::RUN_MARKER_ENV;
 use mcp_execution_core::metadata::{
     METADATA_FILE_NAME, MetadataReadError, ServerMetadata, read_server_metadata,
@@ -17,9 +18,12 @@ use mcp_execution_core::{
 pub use mcp_execution_core::{ServersDir, SkillsDir};
 use mcp_execution_skill::MAX_SERVER_ID_LENGTH;
 use serde::Deserialize;
-use std::collections::HashMap;
+use serde_json::Value;
+use serde_json::error::Category;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::Duration;
 use tracing::{debug, warn};
 use url::Url;
@@ -34,9 +38,91 @@ const FALLBACK_SERVER_ID_SLUG: &str = "http-server";
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpConfig {
-    /// Map of server name → server configuration entry.
-    #[serde(default)]
-    pub mcp_servers: HashMap<String, McpServerEntry>,
+    /// Map of server name → server configuration entry, ordered by name.
+    #[serde(default, deserialize_with = "deserialize_entries")]
+    pub mcp_servers: BTreeMap<String, ConfigEntry>,
+}
+
+/// One `mcp.json` entry: usable, or the reason this tool cannot use it.
+///
+/// The file is shared with other MCP clients, so an unsupported entry must not
+/// make the other entries unusable.
+pub type ConfigEntry = std::result::Result<McpServerEntry, UnsupportedEntry>;
+
+/// Why an `mcp.json` entry cannot be used by this tool.
+///
+/// No variant holds a value from the entry other than a short transport name or
+/// a known field name, so it is safe to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnsupportedEntry {
+    /// The entry is not a JSON object.
+    NotAnObject,
+    /// `type` is not `stdio`, `http` or `sse`; holds it when it is a short identifier.
+    Transport(Option<String>),
+    /// A known field holds a value of the wrong JSON type.
+    MistypedField(Option<String>),
+    /// The fields do not form a valid transport.
+    InvalidShape(String),
+}
+
+impl fmt::Display for UnsupportedEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAnObject => f.write_str("entry is not a JSON object"),
+            Self::Transport(Some(tag)) => write!(f, "unsupported transport type \"{tag}\""),
+            Self::Transport(None) => f.write_str("unsupported transport type"),
+            Self::MistypedField(Some(field)) => {
+                write!(f, "field \"{field}\" has a value of the wrong type")
+            }
+            Self::MistypedField(None) => f.write_str("a field has a value of the wrong type"),
+            Self::InvalidShape(message) => f.write_str(message),
+        }
+    }
+}
+
+fn deserialize_entries<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, ConfigEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = BTreeMap::<String, Value>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|(name, value)| (name, parse_entry(&value)))
+        .collect())
+}
+
+/// Parses one entry without ever repeating its values: serde's own type errors quote them.
+fn parse_entry(value: &Value) -> ConfigEntry {
+    let Some(fields) = value.as_object() else {
+        return Err(UnsupportedEntry::NotAnObject);
+    };
+    if let Some(tag) = fields.get("type")
+        && Option::<TransportTag>::deserialize(tag).is_err()
+    {
+        let printable = tag.as_str().filter(|tag| {
+            tag.len() <= 32
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        });
+        return Err(UnsupportedEntry::Transport(printable.map(str::to_string)));
+    }
+    let raw = RawMcpServerEntry::deserialize(value)
+        .map_err(|_| UnsupportedEntry::MistypedField(mistyped_field(fields)))?;
+    McpServerEntry::try_from(raw).map_err(UnsupportedEntry::InvalidShape)
+}
+
+/// Finds the field that fails on its own. Unknown fields accept any value, so
+/// only a known field name can be returned.
+fn mistyped_field(fields: &serde_json::Map<String, Value>) -> Option<String> {
+    fields.iter().find_map(|(key, value)| {
+        let single = Value::Object(std::iter::once((key.clone(), value.clone())).collect());
+        RawMcpServerEntry::deserialize(&single)
+            .is_err()
+            .then(|| key.clone())
+    })
 }
 
 /// Canonical in-crate representation of an MCP server's transport.
@@ -137,8 +223,8 @@ impl TransportTag {
 /// Flat, all-optional serde landing zone for a raw `mcp.json` server entry.
 ///
 /// Every field is optional so that stdio, http, and sse shapes can share one
-/// deserialization pass; [`McpServerEntry`]'s manual `Deserialize` converts
-/// this via `TryFrom` and raises precise, field-naming errors for
+/// deserialization pass; `parse_entry` converts this into a [`McpServerEntry`]
+/// via `TryFrom` and raises precise, field-naming errors for
 /// cross-field violations that a derived `Deserialize` can't express (e.g.
 /// "http entries must not set `command`"). Unknown keys land in `extra`
 /// rather than hard-failing, since `~/.claude/mcp.json` is shared with other
@@ -168,7 +254,7 @@ struct RawMcpServerEntry {
     connect_timeout_secs: Option<u64>,
     discover_timeout_secs: Option<u64>,
     #[serde(flatten)]
-    extra: HashMap<String, serde_json::Value>,
+    extra: HashMap<String, Value>,
 }
 
 /// Debug-formats an `extra`-style unknown-fields map with keys visible and
@@ -177,7 +263,7 @@ struct RawMcpServerEntry {
 /// `extra` holds arbitrary JSON from a shared `mcp.json` this project
 /// doesn't validate — treated as secret-shaped for the same reason
 /// [`RedactedMapValues`] treats `env`/`headers` values that way.
-struct RedactedExtra<'a>(&'a HashMap<String, serde_json::Value>);
+struct RedactedExtra<'a>(&'a HashMap<String, Value>);
 
 impl fmt::Debug for RedactedExtra<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -300,15 +386,23 @@ impl TryFrom<RawMcpServerEntry> for McpServerEntry {
     }
 }
 
-impl<'de> Deserialize<'de> for McpServerEntry {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawMcpServerEntry::deserialize(deserializer)?;
-        raw.try_into().map_err(serde::de::Error::custom)
-    }
+/// serde's type errors quote values from the file, so those report only the position; its
+/// syntax errors are fixed strings.
+fn parse_error(error: serde_json::Error) -> anyhow::Error {
+    let cause = if error.classify() == Category::Data {
+        anyhow!(
+            "unexpected value type at line {} column {}",
+            error.line(),
+            error.column()
+        )
+    } else {
+        anyhow::Error::new(error)
+    };
+    cause.context("failed to parse MCP config JSON")
 }
+
+/// One command can load `mcp.json` more than once.
+static WARN_UNSUPPORTED: Once = Once::new();
 
 /// Loads MCP configuration from the given path.
 ///
@@ -317,12 +411,25 @@ impl<'de> Deserialize<'de> for McpServerEntry {
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be read or the JSON is malformed.
+/// Returns an error if the file cannot be read or the JSON is malformed. An
+/// unsupported entry is not an error: it is kept as [`ConfigEntry`]'s `Err` case and
+/// logged by the first load of the process.
 fn load_mcp_config_from(path: &Path) -> Result<McpConfig> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read MCP config from {}", path.display()))?;
 
-    serde_json::from_str(&content).context("failed to parse MCP config JSON")
+    let config: McpConfig = serde_json::from_str(&content).map_err(parse_error)?;
+    WARN_UNSUPPORTED.call_once(|| {
+        for (name, entry) in &config.mcp_servers {
+            if let Err(reason) = entry {
+                warn!(
+                    "skipping unsupported server '{}' in mcp.json: {reason}",
+                    escape_error_text(name)
+                );
+            }
+        }
+    });
+    Ok(config)
 }
 
 /// Loads MCP configuration from `~/.claude/mcp.json`.
@@ -354,16 +461,29 @@ pub fn mcp_config_path() -> Result<PathBuf> {
         .join("mcp.json"))
 }
 
-/// Lists all servers defined in the given `mcp.json` file.
+/// Whether there is a file at the `mcp.json` path `path`.
+///
+/// Only a missing file counts as absent: a path that cannot be inspected is not an empty
+/// configuration (#819).
+///
+/// # Errors
+///
+/// Returns an error naming `path` if it cannot be inspected.
+pub fn mcp_config_exists(path: &Path) -> Result<bool> {
+    path.try_exists()
+        .with_context(|| format!("failed to read MCP config from {}", path.display()))
+}
+
+/// Lists all servers defined in the given `mcp.json` file, ordered by name.
 ///
 /// Returns an empty list when the file does not exist — the primary testable
 /// entry point for the "fresh machine" code path (no config file yet).
 ///
 /// # Errors
 ///
-/// Returns an error if the file exists but cannot be read or parsed.
-fn list_mcp_servers_from(path: &Path) -> Result<Vec<(String, McpServerEntry)>> {
-    if !path.exists() {
+/// Returns an error if the path cannot be inspected, or the file cannot be read or parsed.
+fn list_mcp_servers_from(path: &Path) -> Result<Vec<(String, ConfigEntry)>> {
+    if !mcp_config_exists(path)? {
         return Ok(Vec::new());
     }
     let config = load_mcp_config_from(path)?;
@@ -385,7 +505,7 @@ fn list_mcp_servers_from(path: &Path) -> Result<Vec<(String, McpServerEntry)>> {
 ///
 /// Returns an error if the home directory cannot be determined, or the config
 /// file exists but cannot be read or parsed.
-pub fn list_mcp_servers() -> Result<Vec<(String, McpServerEntry)>> {
+pub fn list_mcp_servers() -> Result<Vec<(String, ConfigEntry)>> {
     list_mcp_servers_from(&mcp_config_path()?)
 }
 
@@ -461,8 +581,8 @@ pub fn get_mcp_server_entry(name: &str) -> Result<(ServerId, McpServerEntry)> {
 ///
 /// # Errors
 ///
-/// Returns an error if the named server is not present in `config`, or its name is not a valid
-/// [`ServerId`].
+/// Returns an error if the named server is not present in `config`, its entry is unsupported, or
+/// its name is not a valid [`ServerId`].
 pub fn lookup_server_entry(config: &McpConfig, name: &str) -> Result<(ServerId, McpServerEntry)> {
     let entry = config
         .mcp_servers
@@ -473,7 +593,10 @@ pub fn lookup_server_entry(config: &McpConfig, name: &str) -> Result<(ServerId, 
                  Hint: ensure the server is defined in ~/.claude/mcp.json under \"mcpServers\""
             )
         })?
-        .clone();
+        .clone()
+        .map_err(|reason| {
+            anyhow::anyhow!("server '{name}' in ~/.claude/mcp.json is not supported: {reason}")
+        })?;
 
     let server_id = ServerId::new(name).with_context(|| {
         format!("server '{name}' in ~/.claude/mcp.json is not a valid server id")
@@ -565,6 +688,23 @@ pub fn build_core_config(entry: &McpServerEntry) -> Result<ServerConfig> {
     }
 
     Ok(builder.build()?)
+}
+
+/// Parses repeated `--env`/`--header` arguments, refusing a name given twice.
+///
+/// The error names neither the key nor the value, since either may be a secret.
+fn parse_key_values(items: &[String], kind: &str) -> Result<HashMap<String, String>> {
+    let mut pairs = HashMap::with_capacity(items.len());
+    for item in items {
+        let (key, value) = parse_key_value(item, kind)?;
+        if pairs.insert(key, value).is_some() {
+            return Err(CoreError::InvalidArgument(format!(
+                "duplicate {kind} name: each name may be given only once"
+            ))
+            .into());
+        }
+    }
+    Ok(pairs)
 }
 
 /// Parses a single `KEY=VALUE` CLI argument (used for `--env` and `--header`).
@@ -696,32 +836,20 @@ impl TryFrom<TransportArgs> for McpTransport {
                 args,
                 env,
                 cwd,
-            } => {
-                let env = env
-                    .iter()
-                    .map(|s| parse_key_value(s, "environment variable"))
-                    .collect::<Result<HashMap<_, _>>>()?;
-                Ok(Self::Stdio {
-                    command,
-                    args,
-                    env,
-                    cwd: cwd.map(PathBuf::from),
-                })
-            }
-            TransportArgs::Http { url, headers } => {
-                let headers = headers
-                    .iter()
-                    .map(|s| parse_key_value(s, "header"))
-                    .collect::<Result<HashMap<_, _>>>()?;
-                Ok(Self::Http { url, headers })
-            }
-            TransportArgs::Sse { url, headers } => {
-                let headers = headers
-                    .iter()
-                    .map(|s| parse_key_value(s, "header"))
-                    .collect::<Result<HashMap<_, _>>>()?;
-                Ok(Self::Sse { url, headers })
-            }
+            } => Ok(Self::Stdio {
+                command,
+                args,
+                env: parse_key_values(&env, "environment variable")?,
+                cwd: cwd.map(PathBuf::from),
+            }),
+            TransportArgs::Http { url, headers } => Ok(Self::Http {
+                url,
+                headers: parse_key_values(&headers, "header")?,
+            }),
+            TransportArgs::Sse { url, headers } => Ok(Self::Sse {
+                url,
+                headers: parse_key_values(&headers, "header")?,
+            }),
         }
     }
 }
@@ -743,7 +871,7 @@ impl TryFrom<TransportArgs> for McpTransport {
 /// # Errors
 ///
 /// Returns an error if environment variables or headers are not in
-/// `KEY=VALUE` format, or if the resulting [`ServerConfig`] fails security
+/// `KEY=VALUE` format or repeat a name, or if the resulting [`ServerConfig`] fails security
 /// validation (shell metacharacters, forbidden environment variables,
 /// invalid URL scheme, unsafe headers, or out-of-bounds timeouts).
 pub fn build_server_config(
@@ -985,6 +1113,50 @@ fn metadata_error(error: MetadataReadError, server: &ServerId) -> anyhow::Error 
     }
 }
 
+/// Collects formatted log output in memory for assertions.
+#[cfg(test)]
+pub mod log_capture {
+    use std::sync::{Arc, Mutex};
+
+    /// A `tracing_subscriber` writer whose output the test reads back.
+    #[derive(Clone, Default)]
+    pub struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        /// Installs a subscriber writing here for the current thread, until the guard drops.
+        #[must_use]
+        pub fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let sink = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || sink.clone())
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        /// Everything logged so far.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the output is not UTF-8 or a writer panicked.
+        #[must_use]
+        pub fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
 /// Gate for unit tests that change process-global state (environment variables, signals).
 ///
 /// Such tests are safe only when every test runs in its own process, which `cargo nextest` does.
@@ -1152,6 +1324,19 @@ mod tests {
         }
     }
 
+    fn entry<'a>(config: &'a McpConfig, name: &str) -> &'a McpServerEntry {
+        config.mcp_servers[name]
+            .as_ref()
+            .expect("entry is supported")
+    }
+
+    /// Loads an entry that must be unsupported and returns the printed reason.
+    fn unsupported_reason(entry_json: &str) -> String {
+        let file = create_test_config(&format!(r#"{{"mcpServers": {{"x": {entry_json}}}}}"#));
+        let config = load_mcp_config_from(file.path()).unwrap();
+        config.mcp_servers["x"].as_ref().unwrap_err().to_string()
+    }
+
     #[test]
     fn test_load_mcp_config_from_valid() {
         let json = r#"{"mcpServers": {"github": {"command": "node", "args": ["server.js"]}}}"#;
@@ -1179,7 +1364,7 @@ mod tests {
         let file = create_test_config(json);
 
         let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = &config.mcp_servers["minimal"];
+        let entry = entry(&config, "minimal");
         match &entry.transport {
             McpTransport::Stdio {
                 command, args, env, ..
@@ -1221,6 +1406,45 @@ mod tests {
         let result = load_mcp_config_from(file.path());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("parse MCP config"));
+    }
+
+    #[test]
+    fn unsupported_entries_are_warned_about_once_per_process() {
+        if !process_per_test("unsupported_entries_are_warned_about_once_per_process") {
+            return;
+        }
+        let file = create_test_config(r#"{"mcpServers": {"w": {"type": "ws", "url": "ws://x"}}}"#);
+        let logs = log_capture::LogBuffer::default();
+        let _guard = logs.capture();
+
+        load_mcp_config_from(file.path()).unwrap();
+        load_mcp_config_from(file.path()).unwrap();
+
+        let output = logs.contents();
+        assert_eq!(
+            output.matches("skipping unsupported server 'w'").count(),
+            1,
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn config_parse_errors_report_the_position_and_never_a_value() {
+        for (content, kind) in [
+            (r#"{"mcpServers":"dummy-secret"}"#, "unexpected value type"),
+            (r#""dummy-secret""#, "unexpected value type"),
+            (r#"{"mcpServers": dummy-secret}"#, "expected value"),
+            (r#"{"mcpServers": "#, "EOF while parsing"),
+        ] {
+            let file = create_test_config(content);
+
+            let message = format!("{:#}", load_mcp_config_from(file.path()).unwrap_err());
+
+            assert!(message.contains("parse MCP config"), "{message}");
+            assert!(message.contains(kind), "{message}");
+            assert!(message.contains("at line 1 column"), "{message}");
+            assert!(!message.contains("dummy-secret"), "{message}");
+        }
     }
 
     // ── config-load vs. name-lookup error distinction (#479) ──
@@ -1290,15 +1514,15 @@ mod tests {
         assert_eq!(config.mcp_servers.len(), 3);
 
         assert_matches!(
-            config.mcp_servers["local"].transport,
+            entry(&config, "local").transport,
             McpTransport::Stdio { .. }
         );
         assert_matches!(
-            config.mcp_servers["remote-http"].transport,
+            entry(&config, "remote-http").transport,
             McpTransport::Http { .. }
         );
         assert_matches!(
-            config.mcp_servers["remote-sse"].transport,
+            entry(&config, "remote-sse").transport,
             McpTransport::Sse { .. }
         );
     }
@@ -1311,53 +1535,135 @@ mod tests {
 
         let config = load_mcp_config_from(file.path()).unwrap();
         assert_matches!(
-            config.mcp_servers["remote"].transport,
+            entry(&config, "remote").transport,
             McpTransport::Http { .. }
         );
     }
 
     #[test]
     fn test_load_mcp_config_http_entry_missing_url_errors_naming_url() {
-        let json = r#"{"mcpServers": {"remote": {"type": "http"}}}"#;
-        let file = create_test_config(json);
-
-        let result = load_mcp_config_from(file.path());
-        assert!(result.is_err());
-        // anyhow's `Display` only prints the outermost context; the field
-        // name lives in the wrapped serde_json error, so inspect the chain.
-        assert!(format!("{:#}", result.unwrap_err()).contains("url"));
+        assert!(unsupported_reason(r#"{"type": "http"}"#).contains("url"));
     }
 
     #[test]
     fn test_load_mcp_config_entry_with_neither_command_nor_type_errors() {
-        let json = r#"{"mcpServers": {"broken": {}}}"#;
-        let file = create_test_config(json);
-
-        let result = load_mcp_config_from(file.path());
-        assert!(result.is_err());
-        let msg = format!("{:#}", result.unwrap_err());
-        assert!(msg.contains("command"));
-        assert!(msg.contains("url"));
+        for json in [r"{}", r#"{"disabled": true}"#] {
+            let reason = unsupported_reason(json);
+            assert!(reason.contains("command"), "{reason}");
+            assert!(reason.contains("url"), "{reason}");
+        }
     }
 
     #[test]
     fn test_load_mcp_config_http_entry_with_command_errors() {
-        let json = r#"{"mcpServers": {"bad": {"type": "http", "url": "https://x.com", "command": "node"}}}"#;
-        let file = create_test_config(json);
-
-        let result = load_mcp_config_from(file.path());
-        assert!(result.is_err());
-        assert!(format!("{:#}", result.unwrap_err()).contains("command"));
+        let json = r#"{"type": "http", "url": "https://x.com", "command": "node"}"#;
+        assert!(unsupported_reason(json).contains("command"));
     }
 
     #[test]
     fn test_load_mcp_config_stdio_entry_with_url_errors() {
-        let json = r#"{"mcpServers": {"bad": {"command": "node", "url": "https://x.com"}}}"#;
+        let json = r#"{"command": "node", "url": "https://x.com"}"#;
+        assert!(unsupported_reason(json).contains("url"));
+    }
+
+    #[test]
+    fn unsupported_entries_leave_the_other_entries_usable() {
+        let json = r#"{"mcpServers": {
+            "ok": {"command": "echo"},
+            "ws": {"type": "ws", "url": "ws://x"},
+            "streamable": {"type": "streamable-http", "url": "https://x"},
+            "off": {"disabled": true},
+            "text": "nonsense"
+        }}"#;
         let file = create_test_config(json);
 
-        let result = load_mcp_config_from(file.path());
-        assert!(result.is_err());
-        assert!(format!("{:#}", result.unwrap_err()).contains("url"));
+        let config = load_mcp_config_from(file.path()).unwrap();
+
+        assert!(lookup_server_entry(&config, "ok").is_ok());
+        for (name, reason) in [
+            ("ws", "unsupported transport type \"ws\""),
+            (
+                "streamable",
+                "unsupported transport type \"streamable-http\"",
+            ),
+            ("off", "must set either"),
+            ("text", "not a JSON object"),
+        ] {
+            let error = lookup_server_entry(&config, name).unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn unsupported_reason_never_repeats_an_entry_value() {
+        let secret = "sk-verySECRETtoken";
+        for json in [
+            format!(r#"{{"command": "node", "env": "TOKEN={secret}"}}"#),
+            format!(r#"{{"command": "node", "args": "{secret}"}}"#),
+            format!(r#"{{"type": "Bearer {secret}"}}"#),
+            format!(r#""{secret}""#),
+        ] {
+            let reason = unsupported_reason(&json);
+            assert!(!reason.contains(secret), "{reason}");
+        }
+    }
+
+    #[test]
+    fn unsupported_reason_names_the_mistyped_field() {
+        let reason = unsupported_reason(r#"{"command": "node", "args": "x"}"#);
+        assert_eq!(reason, "field \"args\" has a value of the wrong type");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_mcp_servers_from_reports_an_uninspectable_path() {
+        let file = create_test_config("{}");
+        let below_a_file = file.path().join("mcp.json");
+
+        let error = list_mcp_servers_from(&below_a_file).unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains(&below_a_file.display().to_string()),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn list_mcp_servers_from_orders_by_name() {
+        let json = r#"{"mcpServers": {
+            "d": {"command": "node"}, "b": {"type": "ws"},
+            "c": {"command": "node"}, "a": {"command": "node"}
+        }}"#;
+        let file = create_test_config(json);
+
+        let names: Vec<String> = list_mcp_servers_from(file.path())
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+
+        assert_eq!(names, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn repeated_env_or_header_name_is_refused_without_echoing_it() {
+        for transport in [
+            stdio_transport("docker", vec![], vec!["X_A=one", "X_A=two"], None),
+            http_transport("https://example.com/mcp", vec!["X-A=one", "X-A=two"]),
+            sse_transport("https://example.com/sse", vec!["X-A=one", "X-A=two"]),
+        ] {
+            let error = build_server_config(transport, None, None).unwrap_err();
+
+            assert_matches!(
+                error.downcast_ref::<CoreError>(),
+                Some(CoreError::InvalidArgument(message))
+                    if message.starts_with("duplicate")
+                        && !message.contains("X_A")
+                        && !message.contains("X-A")
+                        && !message.contains("two")
+            );
+        }
     }
 
     #[test]
@@ -1369,7 +1675,7 @@ mod tests {
 
         let config = load_mcp_config_from(file.path()).unwrap();
         assert_matches!(
-            config.mcp_servers["github"].transport,
+            entry(&config, "github").transport,
             McpTransport::Stdio { .. }
         );
     }
@@ -2100,7 +2406,7 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].0, "github");
         assert_matches!(
-            servers[0].1.transport,
+            servers[0].1.as_ref().expect("supported").transport,
             McpTransport::Stdio { ref command, .. } if command == "node");
     }
 
@@ -2119,7 +2425,7 @@ mod tests {
         let file = create_test_config(json);
 
         let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = &config.mcp_servers["github"];
+        let entry = entry(&config, "github");
         assert_eq!(entry.connect_timeout_secs, None);
         assert_eq!(entry.discover_timeout_secs, None);
 
@@ -2138,7 +2444,7 @@ mod tests {
         let file = create_test_config(json);
 
         let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = &config.mcp_servers["github"];
+        let entry = entry(&config, "github");
         assert_eq!(entry.connect_timeout_secs, Some(5));
         assert_eq!(entry.discover_timeout_secs, Some(90));
 
@@ -2156,7 +2462,7 @@ mod tests {
         let file = create_test_config(json);
 
         let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = &config.mcp_servers["remote"];
+        let entry = entry(&config, "remote");
 
         let server_config = build_core_config(entry).unwrap();
         assert_eq!(server_config.url(), Some("https://api.example.com/mcp"));
@@ -2172,7 +2478,7 @@ mod tests {
         let file = create_test_config(json);
 
         let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = &config.mcp_servers["local"];
+        let entry = entry(&config, "local");
 
         let server_config = build_core_config(entry).unwrap();
         assert_eq!(server_config.cwd(), Some(&PathBuf::from("/tmp/workdir")));

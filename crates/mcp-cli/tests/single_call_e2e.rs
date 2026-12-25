@@ -2,7 +2,7 @@
 //! script the helper channel (fd 0 socketpair on Unix, named pipe on Windows), and a generated
 //! tool call travels bridge -> channel -> helper -> fixture server and back.
 //!
-//! Requires the `test-fixtures` feature and Node.js 22.18+. The tests run on every platform, so
+//! Requires the `test-fixtures` feature and Node.js 24.7+. The tests run on every platform, so
 //! the Windows named pipe is covered in CI.
 
 #![cfg(feature = "test-fixtures")]

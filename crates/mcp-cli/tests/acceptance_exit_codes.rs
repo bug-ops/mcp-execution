@@ -5,7 +5,7 @@
 //!
 //! There is no per-call timeout flag for `call`, so the timeout case uses the connect timeout.
 //!
-//! Requires the `test-fixtures` feature and Node.js 22.18+ for the `run` cases.
+//! Requires the `test-fixtures` feature and Node.js 24.7+ for the `run` cases.
 
 #![cfg(feature = "test-fixtures")]
 

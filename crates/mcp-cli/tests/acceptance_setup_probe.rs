@@ -22,7 +22,7 @@ use common::{
 };
 use serde_json::{Value, json};
 
-const CAVEAT: &str = "run, --typecheck and --restrict need Node.js 22.18.0 (23.6.0 on the 23 line)";
+const CAVEAT: &str = "run, --typecheck and --restrict need Node.js 24.7.0";
 
 struct Fakes {
     sb: Sandbox,

@@ -52,7 +52,7 @@ pub use state::StateManager;
 pub use types::{CategorizedTool, GeneratedServerInfo, IntrospectServerParams,
     IntrospectServerResult, IntrospectedToolSummary, ListGeneratedServersParams,
     ListGeneratedServersResult, PendingGeneration, SaveCategorizedToolsParams,
-    SaveCategorizedToolsResult, ToolGenerationError};
+    SaveCategorizedToolsResult};
 // re-exported from mcp_execution_skill for the generate_skill/save_skill tools:
 pub use mcp_execution_skill::{GenerateSkillParams, GenerateSkillResult,
     SaveSkillParams, SaveSkillResult, SkillCategory, SkillDescription, SkillDescriptionError,
@@ -93,11 +93,11 @@ pub const MAX_TOTAL_PENDING_BYTES: usize; // = 4 * per-session-estimate (see bel
 
 pub struct PendingGeneration {
     pub server_id: ServerId, pub server_info: ServerInfo, pub config: ServerConfig,
-    pub output_dir_override: Option<PathBuf>, pub created_at: Timestamp, pub expires_at: Timestamp, // jiff::Timestamp
+    pub created_at: Timestamp, pub expires_at: Timestamp, // jiff::Timestamp
 }
 impl PendingGeneration {
     pub const DEFAULT_TIMEOUT_MINUTES: i64 = 30;
-    pub fn new(server_id, server_info, config, output_dir_override, clock: &dyn Clock) -> Self;
+    pub fn new(server_id, server_info, config, clock: &dyn Clock) -> Self;
     pub fn is_expired(&self, clock: &dyn Clock) -> bool; // strict `>`, not `>=`
 }
 ```
@@ -136,7 +136,7 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
 
 ### `introspect_server`
 
-`IntrospectServerParams { server_id, command, args, env, output_dir: Option<PathBuf>, connect_timeout_secs: Option<u64>, discover_timeout_secs: Option<u64> }`
+`IntrospectServerParams { server_id, command, args, env, connect_timeout_secs: Option<u64>, discover_timeout_secs: Option<u64> }`
 → `IntrospectServerResult { server_id, server_name, tools_found, tools: Vec<IntrospectedToolSummary>, session_id: Uuid, expires_at: jiff::Timestamp }`.
 
 - `expires_at` is required, with schema `{type: string, format: date-time}`, and is serialized as RFC 3339 UTC with
@@ -159,10 +159,9 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
   The same holds for `generate_skill` and `save_skill` (`tests/acceptance_server_slug.rs`). Semantic validation
   inside a handler (output directory, session, confinement, content) still returns `invalid_params`. The tracing
   span's `server_id` field is recorded only for a valid id.
-- `output_dir`, if given, is checked with the cheap, I/O-free
-  `relative_subpath` (rejects absolute/`..`) — **not** the full
-  filesystem-touching confinement walk, which is deliberately deferred to
-  `save_categorized_tools` (see [[#Output directory resolution]]).
+- There is no `output_dir` parameter (removed, breaking, #799): a package is always written to
+  `~/.claude/servers/{server_id}/`, the only place `list_generated_servers`, `generate_skill`, the CLI's `run`/`stats`
+  and `mcp:{server_id}` imports look. A client that still sends `output_dir` has it ignored.
 - Introspection itself races `Introspector::discover_server` against the
   request's `CancellationToken` via `tokio::select! { biased; ... }` (see
   [[#Per-resource locking]]).
@@ -181,7 +180,8 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
 ### `save_categorized_tools`
 
 `SaveCategorizedToolsParams { session_id: Uuid, categorized_tools: Vec<CategorizedTool> }`
-→ `SaveCategorizedToolsResult { success, files_generated, output_dir, categories: HashMap<String,usize>, errors: Vec<ToolGenerationError> }`.
+→ `SaveCategorizedToolsResult { files_generated, output_dir, categories: HashMap<String,usize> }`, returned only when
+the whole package was written; a failure is an MCP error (#823).
 
 1. `state.take_if(session_id, validate)` — validates in place and consumes the session
    only if `validate` succeeds, without ever deep-cloning it (issue #378; see
@@ -258,12 +258,15 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
    field, given the already-sanitized display name rather than the raw one).
 3. `generate_and_export` runs the rest of the pipeline against the now-owned
    `pending`, **borrowed** (not consumed) so the caller can hand it back on failure:
-   resolves and confines `output_dir` fresh, right here — not from any value cached
+   resolves and confines the output directory `{server_id}/` fresh, right here — not from any value cached
    on the session — via `output_dir::resolve_output_dir` (see [[#Output directory
    resolution]]); `PackageGenerator::generate_with_categories` →
    `FilesBuilder::from_generated_code(code, "/")` → `vfs.file_count()` captured;
    exports inside `spawn_blocking`, holding a **per-`output_dir`** lock for the
-   duration (see [[#Per-resource locking]]).
+   duration (see [[#Per-resource locking]]). The export uses `ReplacePolicy::GeneratedPackageOnly`
+   ([[../files/spec]], #789): an existing `{server_id}/` that is neither empty nor a generated package is left
+   untouched and the call fails with `invalid_params`, saying to move or remove it; every other export failure is
+   `internal_error`. Both redact the home directory in the paths they name.
 4. **Any `Err` returned from step 3 - `output_dir` resolution, codegen, VFS build,
    the `spawn_blocking` join, or export - calls `state.restore(session_id, pending,
    size_bytes)` before returning that same error** (issue #379); a result-
@@ -323,9 +326,10 @@ rejected). Confinement is delegated to the read-only
 (catches even a non-existent target and a Windows root-without-prefix path
 like `\pwn\evil`), then, if the joined path exists, re-checked via
 canonicalization against the canonicalized root (catches a symlink planted
-inside it). Nothing is created. A path whose metadata cannot be read (dangling symlink,
-non-directory or unreadable parent) is treated as missing and lists as empty, as the
-previous `exists()`-based check did. Since issue #404, the scan is raced against client-issued
+inside it). Nothing is created. Only a missing file or directory (a dangling symlink included) lists as empty: a
+base directory, or an entry with a server-id name, that exists but cannot be read, or a non-directory in the path,
+is an `internal_error` naming the redacted path, never an empty list or a `tool_count` of 0 (#819). An entry whose
+name is not a server id is skipped without being inspected. Since issue #404, the scan is raced against client-issued
 cancellation via the same `tokio::select! { biased; ... }` pattern as
 `introspect_server`/`generate_skill` (`biased` so cancellation
 deterministically wins over an in-progress poll). The scan itself
@@ -335,14 +339,15 @@ always-present re-export entry point, matched case-insensitively against
 `INDEX_FILE_NAME` for consistency with `disambiguate_output_filename`'s own
 handling of `index` — issue #477), `catalog.ts` (`CATALOG_FILE_NAME`, the
 type-only signature catalog of #566, matched the same way; it is not a tool,
-FR-032.10), and the subdirectory's mtime as `generated_at`. `_`-prefixed
+FR-032.10). `_`-prefixed
 `.ts` files are counted: the generator prefixes a digit-leading tool name with
 `_` (`_1st_tool.ts`), and the runtime files live under `_runtime/`, a directory,
 so they never reach this filter (issue #598).
 
 `GeneratedServerInfo::generated_at` is `Option<jiff::Timestamp>`, with schema
-`{type: [string, null], format: date-time}`, not required, in the same wire form as `expires_at`. It is `None` when
-the modification time cannot be read or lies outside `Timestamp`'s range (#734).
+`{type: [string, null], format: date-time}`, not required, in the same wire form as `expires_at`. It is
+`provenance.generated_at` of the directory's `_meta.json`, read with `read_server_metadata`, and `None` when that file
+is absent or unreadable. The directory's mtime is not used: `npm install` changes it (#826).
 
 Only directories whose name passes `ServerSlug::new` are listed (`My_Dir`, `.cache` or a reserved device name are
 skipped silently): generation only creates slug-named directories, and `GeneratedServerInfo::id` is a `ServerSlug`
@@ -354,7 +359,7 @@ The production defaults come from the core `ServersDir`/`SkillsDir` resolvers (c
 `servers_base_dir()` / `skills_base_dir()`, which return `Result<PathBuf, McpError>`. When the home directory is unknown or
 relative the tool fails with an MCP internal error `cannot resolve the default directory: <HomeDirError text>` and writes
 nothing; there is no `./.claude` fallback. Client-facing error text never contains a raw home path (#653): paths go through
-`sanitize_path_for_error` (`~/.claude/servers/<id>`), including "Server directory not found" and "No tool files found"; the
+`sanitize_path_for_error` (`~/.claude/servers/<id>`), including "Server directory not found" and "No tools are recorded"; the
 `HomeDirError` reason is a fixed text. An unresolvable home (`Unknown`, its own text) and a relative one (`NotAbsolute`, "the
 home directory is not an absolute path") are MCP internal errors (-32603) `cannot resolve the default directory: <reason>`;
 a `~name` `servers_dir` is invalid input, MCP `invalid_params` (-32602), with the fixed text "invalid servers_dir: a '~name' path (another user's home) is not supported".
@@ -383,6 +388,10 @@ not carry the path (an `@` a skill host would read as a mention is refused, #725
 server-directory check and precedes the scan. The prompt carries this absolute path, home directory included, to the
 client: it is an instruction the reader must be able to run, not error text (#653). Without `servers_dir` the prompt is
 unchanged.
+
+The response omits `GenerateSkillResult::categories` (breaking, #835): `generation_prompt` already lists every tool by
+category, and the whole response enters the calling model's context. Detail the prompt does not state (such as
+`optional_params`) is in the signature catalog it points at. `example_tools` (at most 5) stays.
 
 When `servers_dir` is given, the response also carries that absolute path in a `servers_dir` key (breaking, #724,
 [[../skill/spec]] §6); without it the key is absent. The result is returned as text content, with no published output
@@ -520,7 +529,7 @@ data-loss race `mcp-files`'s own age-gated artifact sweep is the final
 backstop against.
 
 The table uses **identity-checked eviction** (`Arc::ptr_eq`) after use —
-`output_dir` is caller-supplied, so without eviction the map
+`output_dir` follows the caller-supplied `server_id`, so without eviction the map
 grows unboundedly; an unconditional `remove` keyed by value alone is a
 TOCTOU bug (it could evict a fresh handle a *third*, concurrent caller
 already inserted after a *second* caller's own eviction).
@@ -540,42 +549,24 @@ structured fields) but not log message text.
 
 ## 6. Output Directory Resolution (`output_dir.rs`)
 
-Mirrors `mcp-skill`'s `resolve_skill_output_path` for a directory target
-rather than a file. Since #395, both share the same filesystem walk —
-`mcp_execution_core::resolve_confined_path` (see
-[[../core/spec#`confinement` module (`src/confinement.rs`)]]) — with the
-absolute-path/`..` pre-check and the terminal-component choice staying local
-to each crate:
+Shares `mcp_execution_core::resolve_confined_path` with `mcp-skill`'s `resolve_skill_output_path` (#395; see
+[[../core/spec#`confinement` module (`src/confinement.rs`)]]).
 
-- `relative_subpath` (I/O-free) is all `introspect_server` runs — reject
-  fast, commit to nothing, create nothing.
-- `resolve_output_dir` (filesystem-touching: creates and confinement-checks
-  every intermediate directory, symlink-strict at `server_id`'s own
-  directory) is called **only from `save_categorized_tools`**, as the first
-  step of the post-consume pipeline (see step 3 in
-  [[#save_categorized_tools]]) — not once at `introspect_server` time with
-  the result cached on the session. Caching it would leave a window (up to
-  the full 30-minute session lifetime) in which a symlink planted after
-  resolution is never re-checked, and would create directories for any
-  `introspect_server` call regardless of whether a matching
-  `save_categorized_tools` ever follows. Running it after the session is
-  already consumed (rather than before, as an earlier version of this fix
-  had it) is safe specifically because a failure here now triggers
-  `state.restore` (issue #379) exactly like any other post-consume pipeline
-  failure, so it costs nothing in retriability. Internally it calls
-  `resolve_confined_path` with `ConfinementTarget::Directory(name)` as the
-  terminal target and maps `ConfinementError` onto `OutputDirError` via a
-  total `From` impl (see §9) — `ConfinementError::WrongTargetKind` becomes
+- `resolve_output_dir(base_dir, server_id)` returns `base_dir/server_id`. It validates `server_id` with
+  `ServerSlug::new`, creates `base_dir` and the server's directory when missing, and rejects a server directory that
+  is a symlink or not a directory. No subdirectory can be chosen (#799). `ConfinementError` maps onto
+  `OutputDirError` via a total `From` impl (see §9); `ConfinementError::WrongTargetKind` becomes
   `OutputDirError::NotADirectory`, the only renamed variant.
-- The **final** target directory is confinement-checked but deliberately
-  **not created** here — `FileSystem::export_to_filesystem` publishes it
-  atomically via a staged rename, and pre-creating it would defeat that
-  atomicity on a first-time `generate`.
+- It is called **only from `save_categorized_tools`**, as the first step of the post-consume pipeline (step 3 in
+  [[#save_categorized_tools]]), not at `introspect_server` time: a cached result would leave a symlink planted during
+  the session's lifetime unchecked, and an `introspect_server` call alone creates no directory. A failure there
+  restores the session (#379).
+- `relative_subpath` (I/O-free) rejects an absolute or `..`-containing `base_dir` of `list_generated_servers`.
 
 Every `OutputDirError` variant that echoes a rejected path/segment/`server_id`
 back in its message does so through `mcp_execution_core::untrusted::sanitize_untrusted_inline`
 at construction time, not the raw caller-supplied text (issue #461) —
-closing a path where a hostile `server_id` or `output_dir` segment
+closing a path where a hostile `server_id` or `base_dir` segment
 containing `&`/`<`/`>`/control/bidi characters could otherwise reach this
 project's (partly LLM-facing) error text unescaped. `resolve_output_dir`
 applies this at the `InvalidServerId` construction site; the
@@ -587,8 +578,8 @@ delegates the read-only confinement walk to
 `mcp_execution_core::resolve_confined_existing` (issue #486; see
 [[../core/spec#`confinement` module (`src/confinement.rs`)]]), mapping
 `ConfinementError` through the same `From` impl as `resolve_output_dir`.
-`OutputDirError` is exhaustively matched at two call sites, so it must stay
-fully constructible/matchable outside the confinement module.
+Two call sites inside the crate match `OutputDirError` exhaustively, so a new variant forces a decision at both;
+for downstream crates the enum is `#[non_exhaustive]` (#824).
 
 ## 7. Prompt Injection Defense
 
@@ -610,11 +601,13 @@ doubling-growth buffer.
 
 Additionally gates **request** admission (not notifications/responses,
 which always flow) behind a `Semaphore` of `MAX_CONCURRENT_REQUESTS` = 8,
-since `rmcp` 2.2.0 spawns an unbounded `tokio::spawn` per inbound request
+since `rmcp` 3.16 spawns an unbounded `tokio::spawn` per inbound request
 with no concurrency knob of its own. A bounded decode-ahead queue (also
 capped at 8) lets the stream keep decoding notifications/responses behind
 an as-yet-unadmitted request rather than stalling the whole connection
-behind it (FIFO admission order preserved). `RecoveringCodec` folds a
+behind it (FIFO admission order preserved). `RecoveringCodec<RoleServer>`,
+the decoder shared with the client side ([[../introspector/spec]] section 4,
+#814), folds a
 malformed/oversized/skipped line into a logged-and-continued outcome rather
 than a terminal stream error, closing a `tokio_util` "stranded buffered
 request" stall (issue #273) that could otherwise leave a valid,
@@ -638,8 +631,8 @@ That warn's `reason` field is formatted through `SanitizedCodecError`, a
 through `mcp_execution_core::untrusted::sanitize_untrusted_text` (control
 characters replaced with a space, capped at `MAX_UNTRUSTED_FIELD_LEN`)
 rather than formatting the error directly (issue #415). This is
-defense-in-depth, not a fix for a path reachable with the pinned `rmcp`
-3.1.2: `serde_json`'s `unknown variant` error interpolates the offending
+defense-in-depth, not a fix for a path reachable with the locked `rmcp`
+3.16: `serde_json`'s `unknown variant` error interpolates the offending
 value verbatim via `Display`, not `Debug`, but `RxJsonRpcMessage`'s
 request/notification payload types are themselves `#[serde(untagged)]`, so
 a mismatched inner variant's real error — including any attacker-controlled
@@ -674,22 +667,9 @@ than silently ignoring them.
 `PossibleValuesParser`/`ignore_case = true` pattern `mcp-cli`'s `--format`
 uses (`--help` lists both possible values; case-insensitivity comes from
 clap, not manual lowercasing). `None` means "flag not passed, consult
-`MCP_EXECUTION_LOG_FORMAT`". Two functions extracted out of `main` (rather
-than inlined) so tests can assert the environment variable is actually
-consulted, not only that the pure `mcp-core` helpers work given a
-hand-built input:
-- `resolve_log_format(&ServerArgs) -> LogFormat` reads
-  `MCP_EXECUTION_LOG_FORMAT` itself (`std::env::var(LOG_FORMAT_ENV_VAR).ok()`)
-  and delegates precedence/fallback to the same pure `LogFormat::resolve`
-  `mcp-core`'s `cli` module exposes to `mcp-cli`.
-- `log_format_env_is_invalid(&ServerArgs) -> bool` independently reads the
-  same environment variable and answers "should `main` warn about it" —
-  `false` whenever the flag was passed (matching `resolve`'s own
-  precedence) or the env value is unset/valid, `true` only for a non-empty
-  value `LogFormat::is_invalid_env_value` rejects. Kept separate from
-  `resolve_log_format`'s return value rather than folded into a tuple,
-  since an earlier `(LogFormat, Option<String>)` shape carried a value no
-  production caller ever logged.
+`MCP_EXECUTION_LOG_FORMAT`". `main` resolves it with
+`LogFormat::from_flag_and_env`, shared with `mcp-cli` (#815, [[../core/spec]]),
+and passes the returned `rejected_env_value` to `warn_on_rejected_log_format`.
 
 Logging setup mirrors `mcp-cli`'s `runner::init_logging` `.boxed()`
 pattern: the writer-configured `fmt::layer().with_writer(std::io::stderr).with_target(true)`
@@ -710,7 +690,7 @@ by `SanitizedCodecError` rather than by omitting the value outright, since
 that value (a codec error's `Display`) carries diagnostic content worth
 keeping, unlike the rejected-env-var case above.
 
-Issue #421: `rmcp` 3.1.2's own transport layer logs raw, unsanitized peer input at `debug` level
+Issue #421: `rmcp` 3.16's own transport layer logs raw, unsanitized peer input at `debug` level
 (`rmcp::transport::async_rw`'s parse-failure line embeds the offending line verbatim) — this fires
 inside this binary's own decode path *before* §8's `SanitizedCodecError` mitigation ever sees it,
 so a broad `RUST_LOG=debug` streams untrusted peer text into the log unfiltered. `main.rs`'s `log_filter(env) -> Result<(EnvFilter, Targets)>` returns the base filter
@@ -720,10 +700,11 @@ so a broad `RUST_LOG=debug` streams untrusted peer text into the log unfiltered.
 or not `RUST_LOG` is set.
 
 **AND filter (#702).** An event is emitted only if the base filter enables it **and** the cap does. The cap is a
-`Targets` filter parsed from `cap_filter_directives(&base.to_string())`: `rmcp` at `info`, plus the base filter's
+`Targets` filter parsed from `cap_filter_directives(&base.to_string())`: `rmcp` at `info` and its HTTP client
+transport at `error` ([[../core/spec]]), plus the base filter's
 `rmcp::` target directives (without span or field parts) as exemptions. `cap_filter_directives` returns a `trace`
-default, which the binary replaces with the base filter's max level hint. Each binary also clamps every cap directive to
-that hint, so the combined hint follows the base filter at every level (`error` gives ERROR, `warn` gives WARN) (#713).
+default; `rmcp_log_cap_targets!` (#815) replaces it with the base filter's max level hint and clamps every cap directive
+to that hint, so the combined hint follows the base filter at every level (`error` gives ERROR, `warn` gives WARN) (#713).
 Consequences:
 
 | `RUST_LOG` | `rmcp` events emitted |
@@ -778,7 +759,7 @@ environment's fault — I/O failure, task join error, serialization failure).
   resolve_skill_output_path, extract_skill_metadata,
   MAX_TOOL_FILES}`, `mcp-core::{ServerConfig, ServerId,
   sanitize_path_for_error, ServerSlug, ServerIdSlugError,
-  untrusted::*, confinement::{ConfinementError, ConfinementTarget,
+  untrusted::*, confinement::{ConfinementError,
   resolve_confined_path, resolve_confined_existing}}` (the `confinement::*`
   items: `resolve_confined_path` since #395 by `output_dir::resolve_output_dir`;
   `resolve_confined_existing` since #486 by `resolve_list_base_dir`, which also
@@ -890,7 +871,7 @@ not part of this package: they are deferred to #589 under epic #559, depend on t
 
 `GeneratorService` (module `service`) and the parameter and result types of the five tools (module `types`, re-exported
 at the root: `IntrospectServerParams`, `IntrospectServerResult`, `IntrospectedToolSummary`,
-`SaveCategorizedToolsParams`, `SaveCategorizedToolsResult`, `CategorizedTool`, `ToolGenerationError`,
+`SaveCategorizedToolsParams`, `SaveCategorizedToolsResult`, `CategorizedTool`,
 `ListGeneratedServersParams`, `ListGeneratedServersResult`, `GeneratedServerInfo`), plus the re-exported
 `GenerateSkill*`, `SaveSkill*`, `SkillCategory`, `SkillDescription`, `SkillDescriptionError`, `SkillMetadata`,
 `SkillTool`, `ToolExample`. `PendingGeneration` is
@@ -913,8 +894,15 @@ parameter and result types.
 
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
-`#[non_exhaustive]`: every parameter and result struct of the five tools, `CategorizedTool`, `ToolGenerationError`,
+`#[non_exhaustive]`: every parameter and result struct of the five tools, `CategorizedTool`,
 `IntrospectedToolSummary`, `GeneratedServerInfo` and `PendingGeneration`. Requests are built by deserialization.
+The error enums `OutputDirError` and `StateError` are `#[non_exhaustive]` too (#824); matches inside the crate stay
+exhaustive.
+
+Breaking changes before the tag: `IntrospectServerParams::output_dir`, `PendingGeneration::output_dir_override` and
+the `output_dir` arguments of `PendingGeneration::new` and `resolve_output_dir` are removed (#799), and the
+`generate_skill` response no longer carries `categories` (#835). `ToolGenerationError`, the `errors` and `success`
+fields of `SaveCategorizedToolsResult`, and `SaveSkillResult::success` with its `new` argument are removed (#823).
 
 ## 16. See Also
 

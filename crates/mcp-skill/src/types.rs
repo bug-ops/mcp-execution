@@ -256,6 +256,7 @@ pub struct GenerateSkillResult {
     pub server_description: Option<SkillDescription>,
 
     /// Tools grouped by category.
+    #[serde(default)]
     pub categories: Vec<SkillCategory>,
 
     /// Total tool count.
@@ -460,7 +461,7 @@ pub struct SaveSkillParams {
     pub overwrite: bool,
 }
 
-/// Result from saving a skill.
+/// Result from saving a skill, returned only when the file was written.
 ///
 /// # Examples
 ///
@@ -471,15 +472,12 @@ pub struct SaveSkillParams {
 ///     "name": "github", "description": "GitHub MCP skill", "section_count": 5, "word_count": 320,
 /// }))
 /// .unwrap();
-/// let result = SaveSkillResult::new(true, "SKILL.md".to_string(), false, metadata);
-/// assert!(result.success);
+/// let result = SaveSkillResult::new("SKILL.md".to_string(), false, metadata);
+/// assert!(!result.overwritten);
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct SaveSkillResult {
-    /// Whether save was successful.
-    pub success: bool,
-
     /// Path where skill was saved.
     pub output_path: String,
 
@@ -503,18 +501,12 @@ impl SaveSkillResult {
     ///     "name": "github", "description": "d", "section_count": 1, "word_count": 3,
     /// }))
     /// .unwrap();
-    /// let result = SaveSkillResult::new(true, "SKILL.md".to_string(), false, metadata);
-    /// assert!(result.success);
+    /// let result = SaveSkillResult::new("SKILL.md".to_string(), false, metadata);
+    /// assert_eq!(result.output_path, "SKILL.md");
     /// ```
     #[must_use]
-    pub const fn new(
-        success: bool,
-        output_path: String,
-        overwritten: bool,
-        metadata: SkillMetadata,
-    ) -> Self {
+    pub const fn new(output_path: String, overwritten: bool, metadata: SkillMetadata) -> Self {
         Self {
-            success,
             output_path,
             overwritten,
             metadata,

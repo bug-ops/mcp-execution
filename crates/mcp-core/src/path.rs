@@ -1,7 +1,7 @@
 //! Path sanitization and validation shared by path-confinement checks across the workspace.
 //!
 //! Confinement checks in `mcp-execution-skill` (`save_skill`'s `output_path`) and
-//! `mcp-execution-server` (`introspect_server`'s `output_dir`) report the offending path back
+//! `mcp-execution-server` (`list_generated_servers`'s `base_dir`) report the offending path back
 //! to the caller. [`sanitize_path_for_error`] is the one place that redaction happens, so both
 //! crates report errors with the same privacy guarantee. [`validate_path_segment`] backs
 //! `ServerId::new`/`ToolName::new`'s own baseline path-segment invariant; the stricter,
@@ -265,7 +265,7 @@ pub fn first_disallowed_identifier_char(s: &str) -> Option<char> {
 /// Returns `true` if `path` contains a `..` (parent-directory) component.
 ///
 /// Shared by every crate that confines a caller-supplied path to a base directory
-/// (`mcp-execution-skill`'s `output_path`, `mcp-execution-server`'s `output_dir`,
+/// (`mcp-execution-skill`'s `output_path`, `mcp-execution-server`'s `base_dir`,
 /// `mcp-execution-cli`'s skill commands), so the traversal check itself has one
 /// implementation rather than three copies that could silently drift apart.
 ///

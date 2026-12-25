@@ -406,7 +406,7 @@ fn write_file_atomic(base_path: &Path, vfs_path: &str, content: &str) -> Result<
         })?;
     }
 
-    crate::filesystem::write_file_atomic(&disk_path, content, true)
+    crate::filesystem::write_file_atomic(&disk_path, content)
 }
 
 #[cfg(test)]

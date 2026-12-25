@@ -1,7 +1,7 @@
 //! Acceptance test of the spill notice wording (#625): when the 8 MiB capture limit cut a
 //! stream, the notice says the file holds only the first bytes instead of the full output.
 //!
-//! Requires the `test-fixtures` feature (implied by `--all-features`) and Node.js 22.18+.
+//! Requires the `test-fixtures` feature (implied by `--all-features`) and Node.js 24.7+.
 
 #![cfg(feature = "test-fixtures")]
 

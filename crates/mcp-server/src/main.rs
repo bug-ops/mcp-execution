@@ -12,7 +12,7 @@
 //! mcp-execution
 //! ```
 //!
-//! Or configure in `~/.config/claude/mcp.json`:
+//! Or configure in `~/.claude/mcp.json`:
 //!
 //! ```json
 //! {
@@ -29,8 +29,11 @@ use clap::Parser;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
-use mcp_execution_core::cli::{LOG_FORMAT_ENV_VAR, LogFormat, RmcpLogCap};
+use mcp_execution_core::cli::{
+    LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap,
+};
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
+use mcp_execution_introspector::{DecodedFrame, RecoveringCodec};
 use mcp_execution_server::service::GeneratorService;
 use rmcp::RoleServer;
 use rmcp::ServiceExt;
@@ -45,25 +48,18 @@ use std::sync::Arc;
 use std::task::Poll;
 use tokio::io::AsyncRead;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_util::bytes::BytesMut;
-use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
+use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::PollSemaphore;
-use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Command-line arguments for the `mcp-execution` server binary.
-///
-/// Minimal by design: today, no in-repo `mcp.json` entry passes arguments to this server (see
-/// `examples/README.md`, `crates/mcp-server/README.md`), so adding `clap` here to gain
-/// `--log-format` is a deliberate, low-risk behavior change -- the binary now parses argv
-/// (gaining `--help`/`--version`, both written to stdout, harmless since the process exits
-/// immediately after) and rejects unknown arguments with exit code 2, rather than silently
-/// ignoring them as before.
 #[derive(Parser)]
 #[command(
     name = "mcp-execution",
     version,
-    about = "MCP server that generates a typed TypeScript SDK from MCP servers"
+    about = "MCP server that generates a typed TypeScript SDK from MCP servers",
+    long_about = None
 )]
 struct ServerArgs {
     /// Diagnostic log format: `text` (default) or `json`.
@@ -81,41 +77,15 @@ struct ServerArgs {
     log_format: Option<LogFormat>,
 }
 
-/// Resolves the effective log format from the parsed `--log-format` flag and the
-/// `MCP_EXECUTION_LOG_FORMAT` environment variable, mirroring `mcp-execution-cli`'s
-/// `runner::init_logging`. Kept as its own function (rather than inlined in `main`) so tests can
-/// assert the environment variable is actually consulted -- see
-/// `resolve_log_format_reads_env_var_when_flag_unset` -- rather than only exercising the pure
-/// `LogFormat::resolve` this delegates to.
-fn resolve_log_format(args: &ServerArgs) -> LogFormat {
-    let env_value = std::env::var(LOG_FORMAT_ENV_VAR).ok();
-    LogFormat::resolve(args.log_format, env_value.as_deref())
-}
-
-/// Whether `main` should warn about a rejected `MCP_EXECUTION_LOG_FORMAT` value: the flag was
-/// not passed (matching `LogFormat::resolve`'s own precedence -- a bad env value is not even
-/// inspected once the flag has decided, so it must not warn either) and the environment variable
-/// is set to a non-empty value [`LogFormat::is_invalid_env_value`] rejects. A separate function
-/// from [`resolve_log_format`] (rather than a second return value there) since production code
-/// needs only a yes/no answer, not the rejected value itself -- see [`LogFormat::resolve`]'s own
-/// doc comment on why that value isn't threaded through.
-fn log_format_env_is_invalid(args: &ServerArgs) -> bool {
-    args.log_format.is_none()
-        && std::env::var(LOG_FORMAT_ENV_VAR).is_ok_and(|raw| LogFormat::is_invalid_env_value(&raw))
-}
-
 /// Emits the fixed-message `WARN` log line for a rejected `MCP_EXECUTION_LOG_FORMAT` value.
-/// Deliberately takes no reference to the rejected value itself: interpolating external
-/// environment input into this line -- even truncated -- would open a log-injection vector,
-/// since this process has no `RedactingWriter` guarding its logs (see `main`'s comment on the
+/// Deliberately takes no reference to the rejected value itself, since this process has no
+/// `RedactingWriter` guarding its logs (see `main`'s comment on the
 /// `tracing_subscriber::registry()` setup). Extracted so a test can assert this actually fires
 /// on a rejected value, using the same `WarnCounter` subscriber pattern already established
 /// below for [`bounded_request_stream`]'s own warnings.
 fn warn_on_rejected_log_format(rejected: bool) {
     if rejected {
-        tracing::warn!(
-            "invalid value for {LOG_FORMAT_ENV_VAR} (expected 'text' or 'json'), falling back to text"
-        );
+        tracing::warn!("{REJECTED_LOG_FORMAT_ENV_WARNING}");
     }
 }
 
@@ -128,16 +98,7 @@ fn warn_on_rejected_log_format(rejected: bool) {
 /// Returns an error if the cap directives do not parse.
 fn log_filter(env: Option<EnvFilter>) -> Result<(EnvFilter, Targets)> {
     let base = env.unwrap_or_else(|| EnvFilter::new("info,mcp_execution_server=debug"));
-    let cap = RmcpLogCap::Info
-        .cap_filter_directives(&base.to_string())
-        .parse::<Targets>()?;
-    // Rebuilt and clamped: any cap level above the base's would raise the combined max level hint.
-    let hint = base.max_level_hint().unwrap_or(LevelFilter::TRACE);
-    let cap = cap
-        .into_iter()
-        .map(|(target, level)| (target, level.min(hint)))
-        .collect::<Targets>()
-        .with_default(hint);
+    let cap = mcp_execution_core::rmcp_log_cap_targets!(RmcpLogCap::Info, &base)?;
     Ok((base, cap))
 }
 
@@ -160,30 +121,26 @@ const MAX_REQUEST_LINE_SIZE: usize = 4 * 1024 * 1024;
 /// but not yet resolved) at once. Notifications and responses are never gated, so
 /// cancellation and completion signals always flow regardless of this cap.
 ///
-/// `rmcp` 2.2.0 spawns a bare `tokio::spawn` per inbound request (`spawn_service_task`
-/// in its `service.rs`) with no concurrency bound of its own and no config knob to add
-/// one, so admission is gated here instead, at the transport boundary this project
-/// owns. Per-request worst case costs bounding this choice: `introspect_server` holds a
-/// subprocess for up to 20 minutes (two caller-supplied timeouts, each capped at
-/// `MAX_TIMEOUT` 600s); `generate_skill` can peak near 500 MB (500 files x 1 MiB, see
-/// `mcp-skill`'s parser); `save_categorized_tools` holds a multi-MB VFS plus a
-/// blocking-pool thread. A single stdio client needs only low single-digit
-/// concurrency, so 8 is generous headroom while still capping the worst case.
+/// `rmcp` 3.16 spawns a bare `tokio::spawn` per inbound request (`spawn_service_task` in its
+/// `service.rs`) with no concurrency bound of its own and no config knob to add one, so
+/// admission is gated here, at the transport boundary this project owns. The costliest
+/// requests are `introspect_server`, which holds a subprocess for up to 20 minutes (two
+/// caller-supplied timeouts, each capped at `MAX_TIMEOUT` 600s), and
+/// `save_categorized_tools`, which holds a multi-MB VFS plus a blocking-pool thread.
+/// `generate_skill` reads one sidecar of at most 1 MiB and 1000 tools, a few MiB of heap. A
+/// single stdio client needs only low single-digit concurrency, so 8 is generous headroom
+/// while still capping the worst case.
 ///
-/// This bounds task count, not memory: 8 concurrent `generate_skill` calls peaks near
-/// 4 GB resident. [`bounded_request_stream`] additionally decodes up to
-/// `MAX_CONCURRENT_REQUESTS` further requests ahead of admission (see its doc comment),
-/// but a queued request has not executed yet, so it holds only its decoded message —
-/// bounded by `MAX_REQUEST_LINE_SIZE` (~4 MiB), not by a running handler's own working
-/// set. The combined worst case is therefore ~4 GB (8 running x ~500 MB) plus ~32 MiB
-/// (8 queued x ~4 MiB), not the ~16 requests' worth a naive doubling would suggest. This
-/// doubled task-count bound is an accepted trade-off, not an oversight: the threat model
-/// here is a local,
-/// already-trusted MCP client (e.g. Claude Code itself), not a remote or untrusted
-/// attacker, consistent with the security audit that motivated this cap rating the
-/// exposure P2 (arguably P3) with no remote reachability. If that threat model ever
-/// changes, lower this constant and/or the decode-ahead queue size, or replace the pure
-/// request-count admission with a byte-budget-based one.
+/// This bounds task count, not memory. [`bounded_request_stream`] additionally decodes up to
+/// `MAX_CONCURRENT_REQUESTS` further requests ahead of admission (see its doc comment), but a
+/// queued request has not executed yet, so it holds only its decoded message, bounded by
+/// `MAX_REQUEST_LINE_SIZE` (~4 MiB): about 32 MiB for a full queue on top of the running
+/// handlers. The doubled task-count bound is an accepted trade-off: the threat model here is a
+/// local, already-trusted MCP client (e.g. Claude Code itself), not a remote or untrusted
+/// attacker, consistent with the security audit that motivated this cap rating the exposure
+/// P2 (arguably P3) with no remote reachability. If that threat model ever changes, lower this
+/// constant and/or the decode-ahead queue size, or replace the pure request-count admission
+/// with a byte-budget-based one.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 
 /// Attaches an acquired concurrency permit to a decoded request so it is released once
@@ -216,30 +173,6 @@ fn attach_permit(
     message
 }
 
-/// Outcome of decoding one line through [`RecoveringCodec`]: either a successfully
-/// parsed message, a line that was rejected (oversized or malformed), or input the
-/// inner codec consumed without producing a message — e.g. a non-standard line its
-/// compatibility handling chooses to ignore, or another buffered chunk of an
-/// in-progress oversized-line discard. All three keep the stream going; only
-/// `Message` reaches admission or a caller.
-///
-/// `Message` is boxed because `RxJsonRpcMessage` is far larger than the other variants;
-/// an enum is sized by its largest variant, so without the `Box` every `DecodedFrame`
-/// value — even a `Skipped` one — would pay `RxJsonRpcMessage`'s size. `Malformed`
-/// carries the original [`JsonRpcMessageCodecError`] rather than a pre-rendered
-/// `String` so logging it stays as lazy as the `Err` path it replaced (formatted only
-/// if the log level is enabled) and so it can't grow past this enum's own size — a
-/// `Serde` error's `Display` is not bounded by anything this project controls, and
-/// could in principle embed attacker-controlled text approaching
-/// [`MAX_REQUEST_LINE_SIZE`]; see [`SanitizedCodecError`]'s doc comment for why that is
-/// not currently reachable with the pinned `rmcp` version, and why this code does not
-/// rely on it staying unreachable.
-enum DecodedFrame {
-    Message(Box<RxJsonRpcMessage<RoleServer>>),
-    Malformed(JsonRpcMessageCodecError),
-    Skipped,
-}
-
 /// Formats a [`JsonRpcMessageCodecError`] for the `tracing::warn!` that reports a
 /// dropped line, with control characters (including any embedded newline) replaced by
 /// a space and the result capped at [`MAX_UNTRUSTED_FIELD_LEN`].
@@ -250,7 +183,7 @@ enum DecodedFrame {
 /// *not* escape embedded control characters. If such an error ever reached a
 /// [`JsonRpcMessageCodecError::Serde`] here, a hostile stdin line could smuggle raw
 /// newlines (and other control characters) into its `Display` output and forge
-/// additional log lines in the plain-text log format. With the pinned `rmcp` 3.1.2,
+/// additional log lines in the plain-text log format. With the locked `rmcp` 3.16,
 /// this is not reachable in practice: `RxJsonRpcMessage<RoleServer>`'s request and
 /// notification payload types (`ClientRequest`/`ClientNotification`) are
 /// `#[serde(untagged)]`, so a mismatched inner variant's real error -- including any
@@ -286,166 +219,6 @@ impl fmt::Display for SanitizedCodecError<'_> {
             &self.0.to_string(),
             MAX_UNTRUSTED_FIELD_LEN,
         ))
-    }
-}
-
-/// Wraps [`JsonRpcMessageCodec`] so an outcome that would otherwise leave
-/// `tokio_util`'s `FramedImpl` believing the stream needs a fresh read — a recoverable
-/// decode failure, or the inner codec silently ignoring a non-standard line — is
-/// instead folded into an `Ok` item, so a request already sitting in the buffer right
-/// behind such a line is decoded on the very next poll instead of stalling until more
-/// bytes arrive (possibly forever, if the peer is otherwise idle; #273).
-///
-/// Two independent `FramedImpl` behaviors (`framed_impl.rs` in `tokio-util` 0.7.18)
-/// motivate this, both of which clear its internal `is_readable` flag so the poll
-/// after either one skips `decode()` and issues a real `poll_read` instead of
-/// rescanning the already-buffered bytes:
-/// - After a `Decoder::decode` `Err`, the *next* poll unconditionally clears
-///   `is_readable` while returning the mandatory sentinel `None`.
-/// - On *every* `Ok(None)`, `is_readable` is cleared unconditionally — including when
-///   the inner codec's own non-standard-message compatibility handling
-///   (`try_parse_with_compatibility` in rmcp's `async_rw.rs`) has already consumed and
-///   discarded a line via `Ok(None)` without decoding anything from it.
-///
-/// [`JsonRpcMessageCodecError::MaxLineLengthExceeded`] and `::Serde` mean "one bad
-/// line" and are folded to `Malformed`; unknown future non-exhaustive variants are
-/// folded the same way, consistent with these two. `::Io` means the underlying reader
-/// itself is broken (e.g. a closed or orphaned fd erroring on every poll) and is left
-/// as a real `Err` — `Decoder::Error = std::io::Error` makes this the only variant
-/// that can still surface that way — matching the prior `stdio()` transport's
-/// behavior on a read error; folding it too would spin the task at 100% CPU forever.
-/// An `Ok(None)` whose call left the buffer shorter than it started is folded to
-/// `Skipped`; an `Ok(None)` that left the buffer unchanged (no full line buffered yet)
-/// passes through unchanged, since that is the ordinary "need more bytes" case every
-/// `Decoder` uses. The wrapped codec instance is reused across calls (never
-/// reconstructed), since `MaxLineLengthExceeded`'s `is_discarding` skip-state lives
-/// inside it.
-///
-/// The buffer-shrink check is a behavioral inference about `JsonRpcMessageCodec`, not
-/// a contract `rmcp` or `tokio_util` documents or guarantees: it holds because the
-/// inner codec's current implementation always advances the buffer past any line it
-/// consumes, whether or not that line becomes a decoded item. A future `rmcp` version
-/// that instead tracked a consumed line via an internal cursor without shrinking the
-/// buffer would silently reopen the #273 gap `Skipped` closes here — re-verify this
-/// assumption against `JsonRpcMessageCodec::decode`'s implementation on any `rmcp`
-/// upgrade.
-///
-/// A blank or whitespace-only line makes the inner codec report
-/// [`JsonRpcMessageCodecError::Serde`] (it is not valid JSON), which `fold` would
-/// otherwise turn into `Malformed` and thus a `tracing::warn!` per line — the same
-/// log-volume amplification fixed for the introspector's symmetric decoder in #275/#282.
-/// `blank_scan_from`/`assume_mid_discard` and [`Self::peek_blank_line`] port that same
-/// read-only peek so such a `Serde` error is instead folded to the already-silent
-/// `DecodedFrame::Skipped` path.
-struct RecoveringCodec {
-    inner: JsonRpcMessageCodec<RxJsonRpcMessage<RoleServer>>,
-    /// Resumable cursor for [`Self::peek_blank_line`]: leading byte count already known
-    /// to contain no newline, so a long non-blank line built up over many small reads is
-    /// peeked once in total instead of re-scanned from the front on every call.
-    blank_scan_from: usize,
-    /// Set once the inner codec reports `MaxLineLengthExceeded` and cleared once it
-    /// reports a message or a `Serde` error. While set, the bytes at the front of `buf`
-    /// may still be the tail of an oversized line the inner codec is discarding rather
-    /// than a genuine next line, so the blank-line peek is not trusted — treating that
-    /// tail as blank could misattribute the following line's own parse error to
-    /// blank-line suppression instead of logging it.
-    assume_mid_discard: bool,
-}
-
-impl RecoveringCodec {
-    fn new(max_length: usize) -> Self {
-        Self {
-            inner: JsonRpcMessageCodec::new_with_max_length(max_length),
-            blank_scan_from: 0,
-            assume_mid_discard: false,
-        }
-    }
-
-    /// Read-only check for whether the *next* line the inner codec is about to consume
-    /// is empty or whitespace-only. Returns `Some(true/false)` once a full line (a `\n`
-    /// within `max_length + 1` bytes of the front of `buf`) is buffered; `None` if no
-    /// newline is in reach yet, in which case `scan_from` is advanced to the bound
-    /// already checked so the next call resumes instead of re-scanning. Never mutates
-    /// `buf`: all buffer consumption stays inside the inner codec, so this peek cannot
-    /// desynchronize its own line-scan state across split reads.
-    fn peek_blank_line(scan_from: &mut usize, max_length: usize, buf: &BytesMut) -> Option<bool> {
-        let bound = std::cmp::min(max_length.saturating_add(1), buf.len());
-        if *scan_from >= bound {
-            return None;
-        }
-        if let Some(offset) = buf[*scan_from..bound]
-            .iter()
-            .position(|&byte| byte == b'\n')
-        {
-            let newline_at = *scan_from + offset;
-            Some(buf[..newline_at].iter().all(u8::is_ascii_whitespace))
-        } else {
-            *scan_from = bound;
-            None
-        }
-    }
-
-    fn fold(
-        result: Result<Option<RxJsonRpcMessage<RoleServer>>, JsonRpcMessageCodecError>,
-        len_before: usize,
-        len_after: usize,
-        is_blank: bool,
-    ) -> std::io::Result<Option<DecodedFrame>> {
-        match result {
-            Ok(Some(message)) => Ok(Some(DecodedFrame::Message(Box::new(message)))),
-            Ok(None) if len_after < len_before => Ok(Some(DecodedFrame::Skipped)),
-            Ok(None) => Ok(None),
-            Err(JsonRpcMessageCodecError::Io(error)) => Err(error),
-            Err(JsonRpcMessageCodecError::Serde(_)) if is_blank => Ok(Some(DecodedFrame::Skipped)),
-            Err(other) => Ok(Some(DecodedFrame::Malformed(other))),
-        }
-    }
-
-    fn drive(
-        &mut self,
-        buf: &mut BytesMut,
-        decode_step: impl FnOnce(
-            &mut JsonRpcMessageCodec<RxJsonRpcMessage<RoleServer>>,
-            &mut BytesMut,
-        ) -> Result<
-            Option<RxJsonRpcMessage<RoleServer>>,
-            JsonRpcMessageCodecError,
-        >,
-    ) -> std::io::Result<Option<DecodedFrame>> {
-        let max_length = self.inner.max_length();
-        let is_blank = !self.assume_mid_discard
-            && Self::peek_blank_line(&mut self.blank_scan_from, max_length, buf).unwrap_or(false);
-
-        let len_before = buf.len();
-        let result = decode_step(&mut self.inner, buf);
-        let len_after = buf.len();
-        if len_after < len_before {
-            self.blank_scan_from = 0;
-        }
-        match &result {
-            Ok(Some(_)) | Err(JsonRpcMessageCodecError::Serde(_)) => {
-                self.assume_mid_discard = false;
-            }
-            Err(JsonRpcMessageCodecError::MaxLineLengthExceeded) => {
-                self.assume_mid_discard = true;
-            }
-            Ok(None) | Err(_) => {}
-        }
-
-        Self::fold(result, len_before, len_after, is_blank)
-    }
-}
-
-impl Decoder for RecoveringCodec {
-    type Item = DecodedFrame;
-    type Error = std::io::Error;
-
-    fn decode(&mut self, buf: &mut BytesMut) -> std::io::Result<Option<DecodedFrame>> {
-        self.drive(buf, JsonRpcMessageCodec::decode)
-    }
-
-    fn decode_eof(&mut self, buf: &mut BytesMut) -> std::io::Result<Option<DecodedFrame>> {
-        self.drive(buf, JsonRpcMessageCodec::decode_eof)
     }
 }
 
@@ -507,7 +280,7 @@ fn bounded_request_stream<R>(
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let mut framed = FramedRead::new(reader, RecoveringCodec::new(max_length));
+    let mut framed = FramedRead::new(reader, RecoveringCodec::<RoleServer>::new(max_length));
     let mut semaphore = PollSemaphore::new(concurrency_limit);
     let mut pending_admission: VecDeque<RxJsonRpcMessage<RoleServer>> = VecDeque::new();
     stream::poll_fn(move |cx| {
@@ -552,9 +325,9 @@ where
                     }
                     Poll::Ready(Some(message))
                 }
-                Poll::Ready(Some(Ok(DecodedFrame::Malformed(reason)))) => {
+                Poll::Ready(Some(Ok(DecodedFrame::Malformed { error, .. }))) => {
                     tracing::warn!(
-                        reason = %SanitizedCodecError(&reason),
+                        reason = %SanitizedCodecError(&error),
                         "dropping oversized or malformed request line"
                     );
                     continue;
@@ -596,7 +369,11 @@ fn keep_children_waitable() -> Option<tokio::signal::unix::Signal> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = ServerArgs::parse();
-    let log_format = resolve_log_format(&args);
+    let LogFormatChoice {
+        format: log_format,
+        rejected_env_value,
+        ..
+    } = LogFormat::from_flag_and_env(args.log_format);
 
     // Initialize logging to stderr (stdout is for MCP protocol)
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -620,7 +397,7 @@ async fn main() -> Result<()> {
             // #209 regression test (`service.rs`) guards that invariant; if a future change adds
             // an http/sse client path to this crate, wire the same writer in at that point.
             //
-            // `MCP_EXECUTION_LOG_FORMAT` (see `resolve_log_format`) is a second,
+            // `MCP_EXECUTION_LOG_FORMAT` (see `LogFormat::from_flag_and_env`) is a second,
             // narrower untrusted-text-into-log path this process does have, but the warning
             // logged below never echoes its rejected raw value -- only a fixed diagnostic string
             // naming the environment variable is logged -- so it does not need this writer either.
@@ -628,7 +405,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    warn_on_rejected_log_format(log_format_env_is_invalid(&args));
+    warn_on_rejected_log_format(rejected_env_value);
 
     #[cfg(unix)]
     let _sigchld = keep_children_waitable();
@@ -656,19 +433,15 @@ async fn main() -> Result<()> {
 }
 
 #[cfg(test)]
-#[expect(
-    unsafe_code,
-    reason = "edition 2024 env::set_var in tests, each block documents its SAFETY"
-)]
 mod tests {
     use super::{
-        AsyncRead, GetExtensions, JsonRpcMessage, LOG_FORMAT_ENV_VAR, LogFormat,
-        MAX_CONCURRENT_REQUESTS, MAX_REQUEST_LINE_SIZE, MAX_UNTRUSTED_FIELD_LEN,
-        OwnedSemaphorePermit, RoleServer, RxJsonRpcMessage, SanitizedCodecError, Semaphore,
-        ServerArgs, Stream, StreamExt, bounded_request_stream, log_format_env_is_invalid,
-        resolve_log_format, warn_on_rejected_log_format,
+        AsyncRead, GetExtensions, JsonRpcMessage, LogFormat, MAX_CONCURRENT_REQUESTS,
+        MAX_REQUEST_LINE_SIZE, MAX_UNTRUSTED_FIELD_LEN, OwnedSemaphorePermit, RoleServer,
+        RxJsonRpcMessage, SanitizedCodecError, Semaphore, ServerArgs, Stream, StreamExt,
+        bounded_request_stream, warn_on_rejected_log_format,
     };
     use clap::Parser as _;
+    use mcp_execution_core::cli::LOG_FORMAT_ENV_VAR;
     use mcp_execution_server::service::GeneratorService;
     use rmcp::ServiceExt;
     use rmcp::model::NumberOrString;
@@ -1063,7 +836,7 @@ mod tests {
     /// `logging/setLevel` request carries exactly this shape via `LoggingLevel`). Both
     /// `RxJsonRpcMessage<RoleServer>`'s top-level `JsonRpcMessage` and its request/
     /// notification payload types (`ClientRequest`/`ClientNotification`) are
-    /// `#[serde(untagged)]` in the pinned `rmcp` 3.1.2, so a mismatch inside a *known*
+    /// `#[serde(untagged)]` in the locked `rmcp` 3.16, so a mismatch inside a *known*
     /// method's params falls through to a `Custom*` catch-all instead of surfacing the
     /// inner variant's real error -- see [`SanitizedCodecError`]'s doc comment. That
     /// makes it impossible to force a `Serde` error carrying attacker-controlled text
@@ -1582,6 +1355,19 @@ mod tests {
     }
 
     #[test]
+    fn long_help_describes_the_program_not_its_design() {
+        use clap::CommandFactory;
+
+        let help = ServerArgs::command().render_long_help().to_string();
+
+        assert!(
+            help.starts_with("MCP server that generates a typed TypeScript SDK"),
+            "{help}"
+        );
+        assert!(!help.contains("examples/README.md"), "{help}");
+    }
+
+    #[test]
     fn test_server_args_help_documents_env_var() {
         use clap::CommandFactory;
 
@@ -1602,170 +1388,6 @@ mod tests {
         // ...)]` on `ServerArgs` must override clap's default so `--help`/error output names
         // the binary users actually run.
         assert_eq!(ServerArgs::command().get_name(), "mcp-execution");
-    }
-
-    /// Serializes tests in this module that mutate `MCP_EXECUTION_LOG_FORMAT`, mirroring the
-    /// `BACKTRACE_ENV_LOCK` pattern `mcp-cli`'s tests already use for
-    /// env-var mutation: a safety net for plain `cargo test` (which shares one process across a
-    /// crate's tests), not required by the mandated `cargo nextest run` (which isolates every
-    /// test in its own process).
-    static LOG_FORMAT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn resolve_log_format_flag_wins_over_bad_env() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "xml");
-        }
-
-        let args = ServerArgs {
-            log_format: Some(LogFormat::Json),
-        };
-        let format = resolve_log_format(&args);
-        let is_invalid = log_format_env_is_invalid(&args);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert_eq!(format, LogFormat::Json);
-        assert!(
-            !is_invalid,
-            "a bad env value must not be reported once the flag has already decided"
-        );
-    }
-
-    /// Proves the environment variable is actually consulted end to end -- not just that
-    /// `LogFormat::resolve` itself works in isolation: a `resolve_log_format` that forgot to
-    /// call `std::env::var(LOG_FORMAT_ENV_VAR)` would still pass every test that only exercises
-    /// the pure resolver directly with a hand-built `Option<&str>`.
-    #[test]
-    fn resolve_log_format_reads_env_var_when_flag_unset() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "json");
-        }
-
-        let args = ServerArgs { log_format: None };
-        let format = resolve_log_format(&args);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert_eq!(format, LogFormat::Json);
-    }
-
-    #[test]
-    fn resolve_log_format_bad_env_value_falls_back_to_text() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "xml");
-        }
-
-        let args = ServerArgs { log_format: None };
-        let format = resolve_log_format(&args);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert_eq!(format, LogFormat::Text);
-    }
-
-    /// Proves `log_format_env_is_invalid` -- the function that actually gates
-    /// `warn_on_rejected_log_format` in `main` -- reads the real environment variable itself,
-    /// not just that `LogFormat::is_invalid_env_value` works given a hand-built `&str`.
-    #[test]
-    fn log_format_env_is_invalid_true_for_bad_value_when_flag_unset() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "xml");
-        }
-
-        let args = ServerArgs { log_format: None };
-        let is_invalid = log_format_env_is_invalid(&args);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert!(is_invalid);
-    }
-
-    #[test]
-    fn log_format_env_is_invalid_false_for_valid_value() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "json");
-        }
-
-        let args = ServerArgs { log_format: None };
-        let is_invalid = log_format_env_is_invalid(&args);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert!(!is_invalid);
-    }
-
-    #[test]
-    fn log_format_env_is_invalid_false_when_unset() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::remove_var(LOG_FORMAT_ENV_VAR);
-        }
-
-        let args = ServerArgs { log_format: None };
-        let is_invalid = log_format_env_is_invalid(&args);
-
-        // SAFETY: see above.
-        unsafe {
-            if let Some(v) = &original {
-                std::env::set_var(LOG_FORMAT_ENV_VAR, v);
-            }
-        }
-
-        assert!(!is_invalid);
     }
 
     #[test]

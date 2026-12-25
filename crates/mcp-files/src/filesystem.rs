@@ -18,11 +18,15 @@
 //! mid-export leaves the previous export (or nothing, on a first export)
 //! untouched at the target path — never a partially written tree.
 //!
+//! Whatever is at the target path is replaced wholesale. A caller whose target
+//! is chosen by a user restricts that with [`ReplacePolicy`].
+//!
 //! # Performance Optimizations
 //!
 //! 1. **Directory Pre-creation**: Creates all directories first in single pass
 //! 2. **Parallel Writes**: Uses rayon for parallel file writing (opt-in)
-//! 3. **Atomic Operations**: Writes to temp file then renames
+//! 3. **One full flush per export**: each staged file gets a plain sync, and one
+//!    full sync runs before the staged directory is published
 //! 4. **Minimal Allocations**: Reuses path buffers, caches canonicalized base
 //!
 //! # Examples
@@ -61,10 +65,11 @@
 //! ```
 
 use crate::types::{FileEntry, FilePath, FilesError, FilesResourceKind, Result};
+use mcp_execution_core::metadata::{MetadataReadError, read_server_metadata};
 use mcp_execution_core::open_confined_write;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -431,6 +436,8 @@ impl FileSystem {
     /// - Base path doesn't exist or isn't a directory
     /// - Permission denied
     /// - I/O error during write
+    /// - The previous directory could not be restored after a failed publish
+    ///   ([`FilesError::RollbackFailed`])
     ///
     /// # Examples
     ///
@@ -484,6 +491,10 @@ impl FileSystem {
     /// - The staging directory cannot be created or canonicalized
     /// - I/O operations fail during directory creation, file writing, or the
     ///   final publish step
+    /// - [`ExportOptions::with_replace_policy`] does not allow replacing what
+    ///   is at `base_path`
+    /// - The previous directory could not be restored after a failed publish
+    ///   ([`FilesError::RollbackFailed`])
     ///
     /// # Examples
     ///
@@ -520,7 +531,7 @@ impl FileSystem {
 
         // Every file landed successfully; publish by swapping the staged
         // directory into place.
-        Self::publish_staged_export(staging, target)
+        Self::publish_staged_export(staging, target, options.replace_policy)
     }
 
     /// Prepares a staging directory for an atomic export into `target`,
@@ -576,13 +587,10 @@ impl FileSystem {
                 source: e,
             })?;
 
-        let canonical_staging =
-            staging
-                .path()
-                .canonicalize()
-                .map_err(|e| FilesError::InvalidPath {
-                    path: format!("Failed to canonicalize {}: {}", staging.path().display(), e),
-                })?;
+        let canonical_staging = staging
+            .path()
+            .canonicalize()
+            .map_err(|source| io_error(staging.path(), source))?;
 
         // Phase 1: Collect all unique directories
         let dirs = self.collect_directories(&canonical_staging)?;
@@ -690,17 +698,22 @@ impl FileSystem {
         // `staging` is dropped here and its `Drop` impl removes the partial
         // tree — `target` is never touched.
         let options = ExportOptions::default();
-        self.files().collect::<Vec<_>>().par_iter().try_for_each(
-            |(vfs_path, file)| -> Result<()> {
+        let written = self
+            .files()
+            .collect::<Vec<_>>()
+            .par_iter()
+            .map(|(vfs_path, file)| -> Result<PathBuf> {
                 let staging_disk_path =
                     Self::vfs_to_disk_path(vfs_path.as_str(), &canonical_staging)?;
-                write_file_atomic(&staging_disk_path, file.content(), options.atomic)
-            },
-        )?;
+                write_staged_file(&staging_disk_path, file.content(), &options)?;
+                Ok(staging_disk_path)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        flush_staged_export(written.last(), &options)?;
 
         // Every file landed successfully; publish by swapping the staged
         // directory into place.
-        Self::publish_staged_export(staging, target)
+        Self::publish_staged_export(staging, target, options.replace_policy)
     }
 
     /// Rejects an export whose file count or total byte size exceeds its configured bound
@@ -768,20 +781,20 @@ impl FileSystem {
     /// Uses `fs::create_dir_all` which is efficient for creating directory trees.
     fn create_directories(dirs: &HashSet<PathBuf>) -> Result<()> {
         for dir in dirs {
-            fs::create_dir_all(dir).map_err(|e| FilesError::InvalidPath {
-                path: format!("Failed to create directory {}: {}", dir.display(), e),
-            })?;
+            fs::create_dir_all(dir).map_err(|source| io_error(dir, source))?;
         }
         Ok(())
     }
 
     /// Writes all files into the staging directory ahead of publishing.
     fn write_files(&self, staging_base: &Path, options: &ExportOptions) -> Result<()> {
+        let mut last_written = None;
         for (vfs_path, file) in self.files() {
             let staging_disk_path = Self::vfs_to_disk_path(vfs_path.as_str(), staging_base)?;
-            write_file_atomic(&staging_disk_path, file.content(), options.atomic)?;
+            write_staged_file(&staging_disk_path, file.content(), options)?;
+            last_written = Some(staging_disk_path);
         }
-        Ok(())
+        flush_staged_export(last_written.as_ref(), options)
     }
 
     /// Publishes a fully staged export by atomically swapping it into `target`.
@@ -789,12 +802,12 @@ impl FileSystem {
     /// If the swap itself fails, the staging directory is removed so no
     /// orphaned staging directories (see [`Self::staging_prefix`]) accumulate
     /// next to `target`.
-    fn publish_staged_export(staging: TempDir, target: &Path) -> Result<()> {
+    fn publish_staged_export(staging: TempDir, target: &Path, policy: ReplacePolicy) -> Result<()> {
         // Disown the `TempDir` guard: ownership of cleanup now belongs to
         // `swap_into_place` (on failure) or to `target` itself (on success).
         let staging_path = staging.keep();
 
-        if let Err(err) = Self::swap_into_place(&staging_path, target) {
+        if let Err(err) = Self::swap_into_place(&staging_path, target, policy) {
             let _ = fs::remove_dir_all(&staging_path);
             return Err(err);
         }
@@ -807,41 +820,51 @@ impl FileSystem {
     /// A directory rename cannot replace a non-empty destination on any
     /// platform this crate supports, so an existing `target` is first moved
     /// aside to a unique sibling path, the staged directory is renamed into
-    /// `target`, and only then is the displaced directory removed. If this
-    /// function *returns* an error, the second rename failed and the original
-    /// directory has been moved back, so `target` is never left missing as
-    /// observed by a caller of this function.
+    /// `target`, and only then is the displaced directory removed. An existing
+    /// `target` is checked against `policy` immediately before it is moved.
     ///
-    /// This guarantee does not extend to a process that is killed (e.g.
-    /// `SIGKILL`) between the two renames: in that narrow window `target` is
-    /// transiently absent and the previous export sits at a `.stale-*`
+    /// If the second rename fails, the original directory is moved back. When
+    /// that fails too, the function returns [`FilesError::RollbackFailed`],
+    /// which names the sibling that still holds the original; every other
+    /// error leaves `target` as it was.
+    ///
+    /// A process that is killed (e.g. `SIGKILL`) between the two renames also
+    /// leaves `target` absent, with the previous export at a `.stale-*`
     /// sibling until [`FileSystem::sweep_stale_artifacts`] reclaims it on a
     /// later export. That failure mode is louder (a missing directory) than
     /// the silent broken-import bug this fix replaces.
-    fn swap_into_place(staging_path: &Path, target: &Path) -> Result<()> {
+    fn swap_into_place(staging_path: &Path, target: &Path, policy: ReplacePolicy) -> Result<()> {
         if !target.exists() {
-            return fs::rename(staging_path, target).map_err(|e| FilesError::IoError {
-                path: target.display().to_string(),
-                source: e,
-            });
+            return fs::rename(staging_path, target).map_err(|source| io_error(target, source));
         }
+
+        policy.check(target)?;
 
         let parent = target.parent().ok_or_else(|| FilesError::InvalidPath {
             path: format!("Target path has no parent directory: {}", target.display()),
         })?;
         let displaced = Self::displace_existing_target(target, parent)?;
 
-        if let Err(e) = fs::rename(staging_path, target) {
-            // Roll back so `target` is never left missing.
-            let _ = fs::rename(&displaced, target);
-            return Err(FilesError::IoError {
-                path: target.display().to_string(),
-                source: e,
-            });
+        if let Err(source) = fs::rename(staging_path, target) {
+            return Err(Self::restore_displaced(&displaced, target, source));
         }
 
         Self::remove_artifact_best_effort(&displaced);
         Ok(())
+    }
+
+    /// Moves `displaced` back to `target` after the publish rename failed with
+    /// `source`, and returns the error to report.
+    fn restore_displaced(displaced: &Path, target: &Path, source: io::Error) -> FilesError {
+        match fs::rename(displaced, target) {
+            Ok(()) => io_error(target, source),
+            Err(rollback) => FilesError::RollbackFailed {
+                path: target.display().to_string(),
+                displaced: displaced.display().to_string(),
+                source,
+                rollback,
+            },
+        }
     }
 
     /// Moves an existing `target` aside to a unique sibling path in `parent`
@@ -865,10 +888,7 @@ impl FileSystem {
 
         Self::touch_dir(target);
 
-        fs::rename(target, &displaced).map_err(|e| FilesError::IoError {
-            path: target.display().to_string(),
-            source: e,
-        })?;
+        fs::rename(target, &displaced).map_err(|source| io_error(target, source))?;
 
         Ok(displaced)
     }
@@ -1066,6 +1086,105 @@ impl Default for FileSystem {
     }
 }
 
+const RUNTIME_BRIDGE_PATH: &str = "_runtime/mcp-bridge.ts";
+
+/// Which existing entry at the export target an export may replace.
+///
+/// An export publishes a whole directory, so everything already at the target
+/// is deleted. Use [`Self::GeneratedPackageOnly`] when a user chooses the
+/// target, so that a mistyped name cannot delete unrelated files.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_files::{ExportOptions, FilesBuilder, FilesError, ReplacePolicy};
+/// use std::assert_matches;
+///
+/// let temp = tempfile::TempDir::new()?;
+/// let target = temp.path().join("documents");
+/// std::fs::create_dir(&target)?;
+/// std::fs::write(target.join("thesis.txt"), "important")?;
+///
+/// let vfs = FilesBuilder::new().add_file("/index.ts", "export {}").build()?;
+/// let options = ExportOptions::new().with_replace_policy(ReplacePolicy::GeneratedPackageOnly);
+/// let result = vfs.export_to_filesystem_with_options(&target, &options);
+///
+/// assert_matches!(result, Err(FilesError::NotAGeneratedPackage { .. }));
+/// assert!(target.join("thesis.txt").exists());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplacePolicy {
+    /// Replace whatever is at the target.
+    #[default]
+    Always,
+    /// Replace only an empty directory or a directory that holds a generated
+    /// package, recognized by its `_meta.json` sidecar. A sidecar of another
+    /// schema version or over the size limit counts only next to the
+    /// `_runtime/mcp-bridge.ts` every package carries.
+    GeneratedPackageOnly,
+}
+
+impl ReplacePolicy {
+    /// Checks that an export under this policy may publish into `target`,
+    /// without writing anything.
+    ///
+    /// A missing `target` is always accepted. The export itself repeats the
+    /// check, so calling this first is only needed to fail early or to preview.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::NotAGeneratedPackage`] if the policy does not
+    /// allow replacing `target`, and [`FilesError::IoError`] if `target`
+    /// cannot be inspected.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_files::ReplacePolicy;
+    ///
+    /// let temp = tempfile::TempDir::new()?;
+    /// ReplacePolicy::GeneratedPackageOnly.check(temp.path().join("new-server"))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn check(self, target: impl AsRef<Path>) -> Result<()> {
+        let target = target.as_ref();
+        if self == Self::Always {
+            return Ok(());
+        }
+
+        let metadata = match fs::metadata(target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => return Err(io_error(target, source)),
+        };
+
+        let replaceable = metadata.is_dir()
+            && (fs::read_dir(target)
+                .map_err(|source| io_error(target, source))?
+                .next()
+                .is_none()
+                || match read_server_metadata(target) {
+                    Ok(_) => true,
+                    // The content was not validated, so it alone proves nothing.
+                    Err(
+                        MetadataReadError::SchemaMismatch { .. }
+                        | MetadataReadError::TooLarge { .. },
+                    ) => target.join(RUNTIME_BRIDGE_PATH).is_file(),
+                    Err(_) => false,
+                });
+
+        if replaceable {
+            Ok(())
+        } else {
+            Err(FilesError::NotAGeneratedPackage {
+                path: target.display().to_string(),
+            })
+        }
+    }
+}
+
 /// Options for filesystem export operations.
 ///
 /// # Examples
@@ -1078,8 +1197,10 @@ impl Default for FileSystem {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ExportOptions {
-    /// Use atomic writes (write to temp file, then rename)
+    /// Sync the staged files to disk before the export is published
     pub atomic: bool,
+    /// Which existing target may be replaced; see [`Self::with_replace_policy`].
+    replace_policy: ReplacePolicy,
     /// Optional confinement base directory; see [`Self::with_confine_to`].
     confine_to: Option<PathBuf>,
 }
@@ -1090,18 +1211,39 @@ impl ExportOptions {
     /// Defaults:
     /// - atomic: true (safer)
     /// - `confine_to`: unset (no confinement check)
+    /// - replace policy: [`ReplacePolicy::Always`]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             atomic: true,
+            replace_policy: ReplacePolicy::Always,
             confine_to: None,
         }
     }
 
-    /// Sets whether to use atomic writes.
+    /// Sets whether the staged files are synced to disk before the export is
+    /// published.
+    ///
+    /// The export is published by a directory rename either way; without the
+    /// syncs, a power loss shortly after it can leave empty or partial files.
     #[must_use]
     pub const fn with_atomic_writes(mut self, atomic: bool) -> Self {
         self.atomic = atomic;
+        self
+    }
+
+    /// Restricts which existing target the export may replace.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_files::{ExportOptions, ReplacePolicy};
+    ///
+    /// let options = ExportOptions::new().with_replace_policy(ReplacePolicy::GeneratedPackageOnly);
+    /// ```
+    #[must_use]
+    pub const fn with_replace_policy(mut self, policy: ReplacePolicy) -> Self {
+        self.replace_policy = policy;
         self
     }
 
@@ -1141,58 +1283,69 @@ impl Default for ExportOptions {
     }
 }
 
-/// Writes file content to disk.
-///
-/// If `atomic` is `true`, writes to a temp file, `fsync`s it for durability,
-/// then renames it into place. Otherwise, writes directly.
-///
-/// `pub(crate)` so [`crate::builder::FilesBuilder::build_and_export`] can reuse this for
-/// its own bare top-level files, rather than duplicating a weaker (no-`fsync`) atomic
-/// write helper.
-///
-/// The temp file (atomic mode) or the target itself (direct mode) is opened via
-/// [`open_confined_write`], which refuses to follow a symlink planted at that path ahead of
-/// time, rather than a plain `fs::File::create`/`fs::write` (issues #504, #506).
-pub(crate) fn write_file_atomic(path: &Path, content: &str, atomic: bool) -> Result<()> {
-    if atomic {
-        // Atomic write: temp file + rename
-        let temp_path = path.with_added_extension("tmp");
-
-        // Write to temp file
-        let mut file = open_confined_write(&temp_path).map_err(|e| FilesError::InvalidPath {
-            path: format!("Failed to create temp file {}: {}", temp_path.display(), e),
-        })?;
-
-        file.write_all(content.as_bytes())
-            .map_err(|e| FilesError::InvalidPath {
-                path: format!("Failed to write to {}: {}", temp_path.display(), e),
-            })?;
-
-        file.sync_all().map_err(|e| FilesError::InvalidPath {
-            path: format!("Failed to sync {}: {}", temp_path.display(), e),
-        })?;
-
-        // Rename to final location
-        fs::rename(&temp_path, path).map_err(|e| FilesError::InvalidPath {
-            path: format!(
-                "Failed to rename {} to {}: {}",
-                temp_path.display(),
-                path.display(),
-                e
-            ),
-        })?;
-    } else {
-        // Direct write (faster, but not atomic)
-        let mut file = open_confined_write(path).map_err(|e| FilesError::InvalidPath {
-            path: format!("Failed to write {}: {}", path.display(), e),
-        })?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| FilesError::InvalidPath {
-                path: format!("Failed to write {}: {}", path.display(), e),
-            })?;
+fn io_error(path: &Path, source: io::Error) -> FilesError {
+    FilesError::IoError {
+        path: path.display().to_string(),
+        source,
     }
+}
 
+/// Writes one file of a staged export.
+///
+/// The staging directory is invisible until it is published, so the file is
+/// written in place, with no temp file and rename. It is opened via
+/// [`open_confined_write`], which refuses to follow a symlink planted at
+/// `path` (issues #504, #506).
+fn write_staged_file(path: &Path, content: &str, options: &ExportOptions) -> Result<()> {
+    let mut file = open_confined_write(path).map_err(|source| io_error(path, source))?;
+    file.write_all(content.as_bytes())
+        .map_err(|source| io_error(path, source))?;
+    if options.atomic {
+        sync_staged_file(&file).map_err(|source| io_error(path, source))?;
+    }
     Ok(())
+}
+
+/// Hands a staged file to the drive without flushing the drive's own cache,
+/// which [`flush_staged_export`] does once for all files. On macOS
+/// `File::sync_all` is `F_FULLFSYNC` and costs a full flush per file.
+#[cfg(unix)]
+fn sync_staged_file(file: &fs::File) -> io::Result<()> {
+    rustix::fs::fsync(file).map_err(io::Error::from)
+}
+
+#[cfg(not(unix))]
+fn sync_staged_file(file: &fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Runs the one full sync of a staged export, on its last written file, before
+/// the export is published. Outside Unix [`sync_staged_file`] is already full.
+fn flush_staged_export(last_written: Option<&PathBuf>, options: &ExportOptions) -> Result<()> {
+    let Some(path) = last_written.filter(|_| cfg!(unix) && options.atomic) else {
+        return Ok(());
+    };
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|source| io_error(path, source))
+}
+
+/// Writes file content to a live path: temp file, `fsync`, rename into place.
+///
+/// `pub(crate)` for the bare top-level files of
+/// [`crate::builder::FilesBuilder::build_and_export`], which are not staged.
+///
+/// The temp file is opened via [`open_confined_write`], which refuses to follow
+/// a symlink planted at that path ahead of time (issue #504).
+pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
+    let temp_path = path.with_added_extension("tmp");
+    let temp_error = |source| io_error(&temp_path, source);
+
+    let mut file = open_confined_write(&temp_path).map_err(temp_error)?;
+    file.write_all(content.as_bytes()).map_err(temp_error)?;
+    file.sync_all().map_err(temp_error)?;
+
+    fs::rename(&temp_path, path).map_err(|source| io_error(path, source))
 }
 
 #[cfg(test)]
@@ -1519,7 +1672,7 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("new.ts"), "new").unwrap();
 
-        FileSystem::swap_into_place(&staging, &target).unwrap();
+        FileSystem::swap_into_place(&staging, &target, ReplacePolicy::Always).unwrap();
 
         assert!(target.join("new.ts").exists());
         assert!(!target.join("old.ts").exists());
@@ -1536,7 +1689,7 @@ mod tests {
         // A staging path that does not exist forces the publish rename to fail.
         let missing_staging = temp.path().join("does-not-exist-staging");
 
-        let result = FileSystem::swap_into_place(&missing_staging, &target);
+        let result = FileSystem::swap_into_place(&missing_staging, &target, ReplacePolicy::Always);
         assert!(result.is_err());
 
         // `target` must be restored to its exact prior state, not left missing.
@@ -1856,7 +2009,7 @@ mod tests {
         // Target's parent does not exist, so the publish rename fails.
         let target = temp.path().join("missing-parent").join("out");
 
-        let result = FileSystem::publish_staged_export(staging, &target);
+        let result = FileSystem::publish_staged_export(staging, &target, ReplacePolicy::Always);
         assert!(result.is_err());
 
         // The now-disowned staging directory must be cleaned up, not leaked.
@@ -2062,16 +2215,16 @@ mod tests {
         let tmp_path = target_path.with_added_extension("tmp");
         std::os::unix::fs::symlink(&outside_file, &tmp_path).unwrap();
 
-        let result = write_file_atomic(&target_path, "attacker-controlled", true);
+        let result = write_file_atomic(&target_path, "attacker-controlled");
 
         assert!(result.is_err());
         assert!(!outside_file.exists());
     }
 
-    /// Direct (non-atomic) mode must reject a symlink planted at the target itself (issue #506).
+    /// A staged write must reject a symlink planted at the target itself (issue #506).
     #[test]
     #[cfg(unix)]
-    fn test_write_file_atomic_non_atomic_rejects_a_symlink_planted_at_the_target() {
+    fn test_write_staged_file_rejects_a_symlink_planted_at_the_target() {
         let base = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let outside_file = outside.path().join("real.ts");
@@ -2080,21 +2233,164 @@ mod tests {
         let target_path = base.path().join("tool.ts");
         std::os::unix::fs::symlink(&outside_file, &target_path).unwrap();
 
-        let result = write_file_atomic(&target_path, "attacker-controlled", false);
+        let result = write_staged_file(&target_path, "attacker-controlled", &ExportOptions::new());
 
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "original");
     }
 
     #[test]
-    fn test_write_file_atomic_non_atomic_overwrites_regular_file() {
+    fn test_write_staged_file_overwrites_regular_file() {
         let base = TempDir::new().unwrap();
         let target_path = base.path().join("tool.ts");
         std::fs::write(&target_path, "old content that is longer").unwrap();
 
-        write_file_atomic(&target_path, "new", false).unwrap();
+        write_staged_file(&target_path, "new", &ExportOptions::new()).unwrap();
 
         assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "new");
+    }
+
+    #[test]
+    fn restore_displaced_moves_the_previous_directory_back() {
+        let temp = TempDir::new().unwrap();
+        let displaced = temp.path().join(".github.stale-1");
+        let target = temp.path().join("github");
+        fs::create_dir(&displaced).unwrap();
+
+        let error = FileSystem::restore_displaced(&displaced, &target, io::Error::other("publish"));
+
+        assert_matches!(error, FilesError::IoError { .. });
+        assert!(target.is_dir());
+        assert!(!displaced.exists());
+    }
+
+    #[test]
+    fn restore_displaced_reports_where_the_previous_directory_is_when_rollback_fails() {
+        let temp = TempDir::new().unwrap();
+        let displaced = temp.path().join(".github.stale-1");
+        let target = temp.path().join("github");
+        fs::create_dir(&displaced).unwrap();
+        // A directory rename cannot replace a non-empty directory.
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("occupied"), "").unwrap();
+
+        let error = FileSystem::restore_displaced(&displaced, &target, io::Error::other("publish"));
+
+        assert_matches!(&error, FilesError::RollbackFailed { .. });
+        assert!(error.to_string().contains(".github.stale-1"), "{error}");
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(displaced.is_dir());
+    }
+
+    fn package_export(target: &Path) -> Result<()> {
+        FilesBuilder::new()
+            .add_file("/index.ts", "export {}")
+            .build()?
+            .export_to_filesystem_with_options(
+                target,
+                &ExportOptions::new().with_replace_policy(ReplacePolicy::GeneratedPackageOnly),
+            )
+    }
+
+    fn unreadable_sidecars() -> [String; 2] {
+        [
+            r#"{"schema_version":1}"#.to_string(),
+            "x".repeat(2 * 1024 * 1024),
+        ]
+    }
+
+    #[test]
+    fn generated_package_only_accepts_a_sidecar_of_another_schema_or_over_the_size_limit() {
+        for sidecar in unreadable_sidecars() {
+            let temp = TempDir::new().unwrap();
+            let target = temp.path().join("server");
+            fs::create_dir_all(target.join("_runtime")).unwrap();
+            fs::write(target.join("_runtime/mcp-bridge.ts"), "").unwrap();
+            fs::write(target.join("_meta.json"), sidecar).unwrap();
+
+            package_export(&target).unwrap();
+
+            assert!(target.join("index.ts").is_file());
+        }
+    }
+
+    #[test]
+    fn generated_package_only_refuses_such_a_sidecar_without_the_runtime_bridge() {
+        for sidecar in unreadable_sidecars() {
+            let temp = TempDir::new().unwrap();
+            let target = temp.path().join("server");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("_meta.json"), sidecar).unwrap();
+
+            assert_matches!(
+                package_export(&target),
+                Err(FilesError::NotAGeneratedPackage { .. })
+            );
+            assert!(target.join("_meta.json").is_file());
+        }
+    }
+
+    #[test]
+    fn generated_package_only_accepts_a_missing_target() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("server");
+
+        ReplacePolicy::GeneratedPackageOnly.check(&target).unwrap();
+        package_export(&target).unwrap();
+
+        assert!(target.join("index.ts").is_file());
+    }
+
+    #[test]
+    fn generated_package_only_refuses_an_unrelated_sidecar_and_leaves_no_staging() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("server");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("_meta.json"), r#"{"title":"notes"}"#).unwrap();
+
+        assert_matches!(
+            package_export(&target),
+            Err(FilesError::NotAGeneratedPackage { .. })
+        );
+        assert!(target.join("_meta.json").is_file());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn generated_package_only_refuses_a_symlink_to_a_foreign_directory() {
+        let temp = TempDir::new().unwrap();
+        let foreign = temp.path().join("foreign");
+        let target = temp.path().join("server");
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("keep"), "").unwrap();
+        std::os::unix::fs::symlink(&foreign, &target).unwrap();
+
+        assert_matches!(
+            package_export(&target),
+            Err(FilesError::NotAGeneratedPackage { .. })
+        );
+        assert!(target.is_symlink());
+    }
+
+    #[test]
+    fn export_without_syncs_publishes_every_file() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("out");
+        let vfs = FilesBuilder::new()
+            .add_file("/a.ts", "a")
+            .add_file("/nested/b.ts", "b")
+            .build()
+            .unwrap();
+
+        vfs.export_to_filesystem_with_options(
+            &target,
+            &ExportOptions::new().with_atomic_writes(false),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(target.join("nested/b.ts")).unwrap(), "b");
+        assert!(!target.join("a.ts.tmp").exists());
     }
 
     /// A symlink planted at the predictable `.mtime-touch-{pid}` marker path must not be

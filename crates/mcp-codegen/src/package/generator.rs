@@ -670,6 +670,10 @@ impl PackageGenerator<'_> {
             categorization.map_or(tool.description.as_str(), |c| c.short_description.as_str());
         CatalogEntry {
             typescript_name: typescript_name.to_string(),
+            tool_name: sanitize_jsdoc(
+                tool.name.as_str(),
+                mcp_execution_introspector::MAX_TOOL_NAME_LEN,
+            ),
             description: sanitize_jsdoc(text, CATALOG_DESCRIPTION_CHARS),
             params_type: types.params_compact.clone(),
             result_type: types.result_compact.clone(),

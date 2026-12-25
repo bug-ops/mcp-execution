@@ -20,6 +20,9 @@ workspace = true
 [features]
 parallel = ["dep:rayon"]
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dependencies]
 mcp-execution-codegen.workspace = true
 mcp-execution-core.workspace = true

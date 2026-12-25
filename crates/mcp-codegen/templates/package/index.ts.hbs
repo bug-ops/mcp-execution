@@ -20,16 +20,18 @@
  * - `{{typescript_name}}`: {{#if short_description}}{{short_description}}{{else}}{{description}}{{/if}}{{#if keywords}} [{{keywords}}]{{/if}}
 {{/each}}
 {{/if}}
+{{#if tools}}
  *
  * ## Usage
  *
  * Import individual tools as needed:
  *
  * ```typescript
- * import { {{#if tools}}{{tools.[0].typescript_name}}{{/if}} } from './{{#if tools}}{{tools.[0].typescript_name}}{{/if}}.ts';
+ * import { {{tools.[0].typescript_name}} } from './{{tools.[0].typescript_name}}.ts';
  *
- * const result = await {{#if tools}}{{tools.[0].typescript_name}}{{/if}}({ ...params });
+ * const result = await {{tools.[0].typescript_name}}({ ...params });
  * ```
+{{/if}}
  *
  * @packageDocumentation
  */

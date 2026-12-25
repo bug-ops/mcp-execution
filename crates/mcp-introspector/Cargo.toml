@@ -75,14 +75,19 @@ rmcp = { workspace = true, features = [
     # feature.
     "transport-async-rw",
 ] }
+# Not called directly: raises the minimum `rustls` of the HTTP transport to a
+# release that offers the post-quantum key share first, for downstream users too.
+rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 criterion = { workspace = true, features = ["async_tokio"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "net"] }
+tracing-subscriber.workspace = true

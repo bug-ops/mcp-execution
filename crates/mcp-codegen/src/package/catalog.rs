@@ -25,6 +25,9 @@ pub const MAX_CATALOG_BYTES: usize =
 pub struct CatalogEntry {
     /// The tool's TypeScript name; entries are sorted by it.
     pub typescript_name: String,
+    /// The MCP tool name, which `mcp-execution-cli call` takes; shown in the entry's comment
+    /// where it differs from the TypeScript name.
+    pub tool_name: String,
     /// One-line description.
     pub description: String,
     /// Params type in `Compact` form.
@@ -52,7 +55,10 @@ fn header(server_name: &str) -> String {
          //   2. catalog.ts - this file: the parameter and result type of every tool\n\
          //   3. <tool>.ts  - one tool in full: documentation, types and the call\n\
          //\n\
-         // Read the next level only for the tools you need. Nothing in this file is executable.\n\n"
+         // Read the next level only for the tools you need. Nothing in this file is executable.\n\
+         //\n\
+         // Scripts import the TypeScript name. `[MCP name x]` marks a tool that\n\
+         // `mcp-execution-cli call` knows by another name.\n\n"
     )
 }
 
@@ -86,9 +92,14 @@ fn format_entry(name: &str, comment_parts: &[&str], params: &str, result: &str) 
 fn render_entry(entry: &CatalogEntry) -> String {
     let description = one_line_description(&entry.description);
     let hints = entry.hints.as_deref().unwrap_or_default();
+    let mcp_name = if entry.tool_name == entry.typescript_name {
+        String::new()
+    } else {
+        format!("[MCP name {}]", entry.tool_name)
+    };
     let full = format_entry(
         &entry.typescript_name,
-        &[&description, hints],
+        &[&description, &mcp_name, hints],
         &entry.params_type,
         &entry.result_type,
     );
@@ -99,7 +110,7 @@ fn render_entry(entry: &CatalogEntry) -> String {
     let see = format!("@see ./{}.ts", entry.typescript_name);
     format_entry(
         &entry.typescript_name,
-        &[&description, &see],
+        &[&description, &mcp_name, &see],
         GENERIC_PARAMS,
         GENERIC_RESULT,
     )
@@ -155,6 +166,7 @@ mod tests {
     fn entry(description: &str, hints: Option<&str>) -> CatalogEntry {
         CatalogEntry {
             typescript_name: "tool".to_string(),
+            tool_name: "tool".to_string(),
             description: description.to_string(),
             params_type: "{ a: string }".to_string(),
             result_type: "unknown".to_string(),
@@ -167,6 +179,7 @@ mod tests {
         let entries: Vec<CatalogEntry> = (0..MAX_TOOL_COUNT + 100)
             .map(|i| CatalogEntry {
                 typescript_name: format!("tool{i:04}"),
+                tool_name: format!("tool{i:04}"),
                 description: String::new(),
                 params_type: "x".repeat(CATALOG_ENTRY_MAX_BYTES - 64),
                 result_type: String::new(),

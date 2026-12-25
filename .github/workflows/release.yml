@@ -96,6 +96,10 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      # A clean Windows system has no Visual C++ redistributable.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     strategy:
       fail-fast: false
       matrix:
@@ -105,7 +109,7 @@ jobs:
             cli_artifact: mcp-execution-cli
             server_artifact: mcp-execution
             asset_suffix: linux-amd64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             cli_artifact: mcp-execution-cli
             server_artifact: mcp-execution
@@ -142,33 +146,49 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      # Install cross-compilation tools for ARM Linux
-      - name: Install cross-compilation tools (ARM Linux)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Install Zig
+        if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # The repository cache quota is 10 GB, and a release takes no cached input.
+          use-cache: false
+          version: 0.16.0
+
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      # The glibc floor comes from the script, not from the runner image.
+      - name: Build and smoke-test release (Linux)
+        if: runner.os == 'Linux'
+        run: .github/scripts/build-linux-release.sh ${{ matrix.target }}
 
       - name: Build release (CLI)
-        run: cargo build --release --target ${{ matrix.target }} --package mcp-execution-cli
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        if: runner.os != 'Linux'
+        run: cargo build --locked --release --target ${{ matrix.target }} --package mcp-execution-cli
 
       - name: Build release (MCP Server)
-        run: cargo build --release --target ${{ matrix.target }} --package mcp-execution-server
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        if: runner.os != 'Linux'
+        run: cargo build --locked --release --target ${{ matrix.target }} --package mcp-execution-server
 
-      - name: Strip binaries (Unix)
-        if: matrix.os != 'windows-latest'
+      - name: Check the Visual C++ runtime is linked statically
+        if: runner.os == 'Windows'
+        shell: bash
         run: |
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            aarch64-linux-gnu-strip target/${{ matrix.target }}/release/${{ matrix.cli_artifact }}
-            aarch64-linux-gnu-strip target/${{ matrix.target }}/release/${{ matrix.server_artifact }}
-          else
-            strip target/${{ matrix.target }}/release/${{ matrix.cli_artifact }}
-            strip target/${{ matrix.target }}/release/${{ matrix.server_artifact }}
-          fi
+          for binary in ${{ matrix.cli_artifact }} ${{ matrix.server_artifact }}; do
+            if grep -aqi 'vcruntime140' "target/${{ matrix.target }}/release/$binary"; then
+              echo "::error::$binary imports the Visual C++ runtime"
+              exit 1
+            fi
+          done
+
+      - name: Strip binaries (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          strip target/${{ matrix.target }}/release/${{ matrix.cli_artifact }}
+          strip target/${{ matrix.target }}/release/${{ matrix.server_artifact }}
 
       - name: Package binaries (Unix)
         if: matrix.os != 'windows-latest'
@@ -202,6 +222,31 @@ jobs:
             mcp-execution-${{ matrix.asset_suffix }}.zip
           retention-days: 10
 
+  # Separate from `build` so that no dependency build script runs with an OIDC token.
+  # The Sigstore signature is classical (ECDSA), see SECURITY.md.
+  attest:
+    name: Attest Build Provenance
+    needs: [wait-ci, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # Sigstore signing certificate
+      attestations: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mcp-execution-*
+          path: artifacts
+
+      - name: Attest the release archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/**/*.tar.gz
+            artifacts/**/*.zip
+
   publish-crates:
     name: Publish to crates.io
     needs: [preflight, wait-ci, build]
@@ -234,7 +279,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: [wait-ci, build, publish-crates]
+    needs: [wait-ci, build, attest, publish-crates]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

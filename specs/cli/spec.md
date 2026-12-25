@@ -55,7 +55,7 @@ of those modules in this spec describe internal code.
 | `generate` | Introspect + emit a typed TypeScript SDK to `~/.claude/servers/{id}/` | identical transport flags as `introspect` (`--arg`/`-a`, `--env`/`-e`, `--cwd`, `--http`/`--sse`, `--header` — both commands flatten the same `ServerFlags`, so the `-a`/`-e` short aliases apply here too), plus `--name`, `--servers-dir`, `--observed-shapes <FILE>`, `--dry-run` |
 | `skill` | Render SKILL.md directly from a generated server's tools (no LLM) | `-s/--server`, `--servers-dir`, `-o/--output`, `--skill-name`, `--hint` (repeatable), `--overwrite`, `--catalog {static,at-load}` (default `static`) |
 | `catalog` | Print a generated server's catalog for a skill that inserts it when it loads (section 8) | `--server`, `--servers-dir` |
-| `server` | Manage `~/.claude/mcp.json` entries | subcommand: `list`, `info <server>`, `validate <command>` |
+| `server` | Manage `~/.claude/mcp.json` entries | subcommand: `list`, `info <server>`, `validate <server>` (a configured name, not a command line, #796) |
 | `setup` | Validate the local runtime (Node.js, else Bun or Deno; executable bits, config presence) | none |
 | `completions` | Emit a shell completion script | `<shell>` (bash/zsh/fish/powershell/elvish) |
 
@@ -70,6 +70,11 @@ before any command handler runs (routed through the same
 handler-level failure — see [[#5. runner.rs]]), and
 `completions`-generated shell scripts complete `--format` from the same
 three values (issue #206).
+
+`--help` is user text (#795): doc comments on the clap types carry no Markdown headings, code fences or rustdoc
+links, examples are in `after_long_help` with one command per line, and `call` and `stats` say that they print one
+form for every `--format`. `every_long_help_is_plain_text_with_one_example_per_line` enforces it for every
+subcommand; the server binary's help is its `about` line.
 
 `--log-format {text,json}` (issue #399) is a second, independent global
 flag: it selects the *diagnostic log* format (text vs. structured JSON,
@@ -124,14 +129,24 @@ two same-typed fields (e.g. `http`/`sse`, both `Option<String>`) — issue
 #286's original fix, preserved here.
 
 ```rust
-pub struct McpConfig { pub mcp_servers: HashMap<String, McpServerEntry> }
+pub struct McpConfig { pub mcp_servers: BTreeMap<String, ConfigEntry> } // ordered by name (#820)
+pub type ConfigEntry = Result<McpServerEntry, UnsupportedEntry>;
+pub enum UnsupportedEntry { NotAnObject, Transport(Option<String>), MistypedField(Option<String>), InvalidShape(String) }
 pub struct McpServerEntry { pub transport: McpTransport, pub connect_timeout_secs, pub discover_timeout_secs }
 pub enum McpTransport { Stdio{command,args,env,cwd}, Http{url,headers}, Sse{url,headers} }
 pub enum TransportArgs { Stdio{...}, Http{...}, Sse{...} } // raw, unparsed CLI-flag mirror of McpTransport; every variant is a legal state by construction (no all-`None`/"both http and sse" shape exists). `pub` with `pub` fields, so directly constructible by any caller; the real CLI path only ever produces one via `TryFrom<ServerFlags>`, which enforces "exactly one transport" at the ServerFlags -> ServerSource boundary
 ```
 
-`McpServerEntry`'s `Deserialize` is **hand-written** (via a
-`RawMcpServerEntry` landing zone + `TryFrom`), not derived, so it can:
+Each entry is parsed **on its own** (`parse_entry`, via a `RawMcpServerEntry`
+landing zone + `TryFrom`), so one entry this tool cannot use (a `ws` or
+`streamable-http` type, `{"disabled": true}`, a mistyped field, a non-object)
+never fails the file (#798). The first load of a process logs a warning naming each such entry, and
+every load keeps it as `Err(UnsupportedEntry)`: `lookup_server_entry` refuses it with that
+reason, and `server list` shows it as unsupported. A reason never repeats a
+value from the entry, only a short transport identifier or a known field name.
+Only malformed JSON or a non-object `mcpServers` fails the file. That error never quotes the file: a wrong type
+above the entries reports only `unexpected value type`, line and column, since serde's own message would repeat
+the value; syntax errors keep serde's fixed text. The parser can:
 - Infer `stdio` vs `http` when `"type"` is absent (via `command` vs `url`
   presence) — an `mcp.json` entry can omit `"type"` for a bare `url`-only
   http entry.
@@ -163,6 +178,19 @@ error paths (no `=` at all; empty key; key containing whitespace/`:`/
 control chars — the last case specifically catches a `Name: Value`-style
 mistake where the real `=` matched inside a secret value) — because the
 whole string, or the "key" half, may itself be the secret.
+
+A name given twice to `--env` or to `--header` is `InvalidArgument` (exit 2)
+and the message names neither key nor value (#822); a repeated `--env` is an
+error, not an override. Header names that differ only in case are refused by
+`mcp-core`'s network configuration validation.
+
+Headers sent over `http://` to a host that is not loopback are not refused; the
+introspector logs a warning naming the server and the header names
+([[../introspector/spec]] section 5, #810).
+
+Flags of the transport that is not selected are clap usage errors (exit 2,
+#797): `--arg`/`--env`/`--cwd` conflict with `--http`/`--sse`, and `--header`
+conflicts with a server command. All of them conflict with `--from-config`.
 
 ### Shared directories and the metadata reader (#618)
 
@@ -258,39 +286,13 @@ pub fn report_and_classify(err: &anyhow::Error) -> ExitCode;
 ```
 
 `init_logging`'s `log_format` parameter (issue #399) is `cli.log_format`
-verbatim — `None` when `--log-format` was not passed. Two private
-module-level functions (mirroring `mcp-execution-server`'s
-`resolve_log_format`/`log_format_env_is_invalid`) are extracted out of
-`init_logging` rather than inlined, specifically so a test can assert
-`MCP_EXECUTION_LOG_FORMAT` is actually consulted — see
-`resolve_log_format_reads_env_var_when_flag_unset` — not only that the pure
-resolvers they delegate to work given a hand-built input:
-- `resolve_log_format(log_format: Option<LogFormat>) -> LogFormat` reads
-  `MCP_EXECUTION_LOG_FORMAT` itself (`std::env::var(LOG_FORMAT_ENV_VAR).ok()`)
-  and resolves the effective format via the pure, unit-tested
-  `mcp_execution_core::cli::LogFormat::resolve(log_format, env_value)`: the
-  flag wins unconditionally when set (the environment variable is not even
-  inspected in that case); otherwise an empty/whitespace env value is
-  treated as unset, a valid one (case-insensitive) is used, and an
-  unrecognized one falls back to `LogFormat::Text`. `resolve` returns only
-  the resolved format — no caller logs the rejected raw value (an earlier
-  design threading it through `resolve`'s return type as `(LogFormat,
-  Option<String>)` was reworked away: neither production call site
-  consumed it, exactly the "capability designed, caller never wired"
-  pattern issue #399 itself targets).
-- `log_format_env_is_invalid(log_format: Option<LogFormat>) -> bool`
-  independently reads the same environment variable and answers "should
-  `init_logging` warn about it", via
-  `mcp_execution_core::cli::LogFormat::is_invalid_env_value(raw)`: `false`
-  whenever the flag was passed (matching `resolve`'s own precedence — a
-  bad env value must not warn once the flag has already decided) or the
-  env value is unset/valid, `true` only for a non-empty rejected value.
-
-`init_logging` calls both, then emits a fixed-message `tracing::warn!`
-*after* subscriber init (a warn before init would go nowhere) when
-`log_format_env_is_invalid` returns `true` — the rejected raw value is
-never interpolated into that log line, to avoid a log-injection vector
-from external process environment input.
+verbatim — `None` when `--log-format` was not passed. It is resolved by
+`mcp_execution_core::cli::LogFormat::from_flag_and_env`, shared with
+`mcp-execution-server` (#815, [[../core/spec]]): the flag wins; otherwise
+`MCP_EXECUTION_LOG_FORMAT` decides, and a non-empty value that is neither
+format falls back to text. For such a value `init_logging` logs the fixed
+`REJECTED_LOG_FORMAT_ENV_WARNING` *after* subscriber init (a warn before init
+would go nowhere); the rejected value is never interpolated into the line.
 
 Building the layer itself: `fmt::layer()` and `fmt::layer().json()` are
 different types (`Format<Full>` vs. `Format<Json>`), so they cannot share
@@ -321,7 +323,7 @@ otherwise leave an unescaped `"` and invalid JSON — see
 [[../core/spec#redact module|redact_urls_in_text]].
 
 Issue #421: this crate is a *client* of third-party MCP servers
-(`mcp_execution_introspector::Introspector`), and `rmcp` 3.1.2's transport layer logs raw,
+(`mcp_execution_introspector::Introspector`), and `rmcp` 3.16's transport layer logs raw,
 unsanitized peer input at `debug` level. `RedactingWriter` only rewrites embedded URLs — it does
 not neutralize this, so without a cap, `--verbose` alone (`filter = EnvFilter::new("debug")`, no
 `RUST_LOG` involved at all) streams an untrusted server's raw stdout lines into stderr. `init_logging`
@@ -333,10 +335,11 @@ default). The subscriber applies base, then cap, then the format layer.
 
 **AND filter (#702).** An event is emitted only if the base filter enables it **and** the cap does, so the cap only
 lowers verbosity. The cap is a `Targets` filter parsed from `cap_filter_directives(&base.to_string())`: `rmcp` at
-`info` (`warn` for the quiet profile default), plus the base filter's `rmcp::` target directives (without span or
-field parts) as exemptions. `cap_filter_directives` returns a `trace` default, which the binary replaces with the base
-filter's max level hint. Each binary also clamps every cap directive to that hint, so the combined hint follows the base
-filter at every level (`error` gives ERROR, `warn` gives WARN) (#713). With the `info` cap:
+`info` (`warn` for the quiet profile default) and the HTTP client transport at `error` ([[../core/spec]]), plus the
+base filter's `rmcp::` target directives (without span or
+field parts) as exemptions. `cap_filter_directives` returns a `trace` default; `rmcp_log_cap_targets!` (#815) replaces
+it with the base filter's max level hint and clamps every cap directive to that hint, so the combined hint follows the
+base filter at every level (`error` gives ERROR, `warn` gives WARN) (#713). With the `info` cap:
 
 | Base filter | `rmcp` events emitted |
 |---|---|
@@ -383,7 +386,7 @@ classifies as `SERVER_ERROR`, not the generic fallback:
 |---|---|
 | `Timeout` | `TIMEOUT` (4) |
 | `ConnectionFailed`, `ResourceLimitExceeded` (core or files) | `SERVER_ERROR` (3) — "the remote MCP server is at fault," not the CLI caller |
-| `ValidationError`, `SecurityViolation`, `InvalidArgument` | `INVALID_INPUT` (2) |
+| `ValidationError`, `SecurityViolation`, `InvalidArgument` (also a `generate` output directory that may not be replaced, #789) | `INVALID_INPUT` (2) |
 | `SerializationError`, everything else | `ERROR` (1) |
 | `FilesError::HomeDirectory` (a `HomeDirError` source, #657) | `INVALID_INPUT` (2) for `UnsupportedUserHome`; `ERROR` (1) for `Unknown` and `NotAbsolute`, as for a bare `HomeDirError` (shared `classify_home_error`) |
 | any other `FilesError` other than `ResourceLimitExceeded` | `ERROR` (1) |
@@ -426,8 +429,14 @@ command.
    checks has a bug) (issue #311). The two derivations append `-server` to a reserved device name (`aux` gives
    `aux-server`, #696), so a derived id always passes. A bad key or an unusable home or `--servers-dir` therefore fails
    without starting the server, also for a server that has no tools. A valid `--name` bypasses the key check.
+   `ReplacePolicy::GeneratedPackageOnly.check(output_path)` runs at the same point, so `--dry-run` and a real run
+   refuse alike, before any server is started (#789): an existing output directory that is neither empty nor a
+   generated package ([[../files/spec#Replace policy]]), or a file in its place, is invalid input
+   (`CoreError::InvalidArgument`, exit 2) and nothing is changed.
 3. `discover_server_info` (connect, introspect, apply the validated override). If the server has zero tools: logs a
-   warning and returns `ExitCode::SUCCESS` (not an error) without generating anything.
+   warning and continues. The package is generated without tools, so it replaces an earlier one and `drift` is clean
+   afterwards; the result document is printed for every `--format`, also with `--dry-run` (#792). The MCP server's
+   `save_categorized_tools` does the same with an empty list.
 4. `PackageGenerator::generate` (uncategorized — no LLM step in this
    path, unlike `mcp-server`'s `save_categorized_tools`). When `--observed-shapes <FILE>` is given
    (#587), the file is read **before** the connection attempt by `read_observed_tail` and its text
@@ -444,7 +453,8 @@ command.
    output without ever touching the filesystem.
 6. Otherwise: `FilesBuilder::from_generated_code(code, "/").build()`, then
    `FileSystem::export_to_filesystem_with_options(output_path,
-   &ExportOptions::new().with_confine_to(base_dir))` — **not**
+   &ExportOptions::new().with_confine_to(base_dir).with_replace_policy(ReplacePolicy::GeneratedPackageOnly))`
+   (the policy is checked again before the publish swap) — **not**
    `FilesBuilder::build_and_export`, which treats its target as a
    shared multi-server root; `generate` instead publishes one server's
    whole directory (`output_path = base_dir.join(server_dir_name)`) per
@@ -462,6 +472,10 @@ command.
    generated package — issue #257's fix, since the generated `package.json`
    declares `@types/node` as a `devDependency` that isn't installed by
    `generate` itself).
+
+After the result, `generate` logs `skill::missing_server_entry_warning` (which reports the load error instead when
+`mcp.json` exists but cannot be read or parsed) when `~/.claude/mcp.json` has no usable
+entry named by the server id, because `call` and `run` start the server only from that entry (#791).
 
 `Text`/`Pretty` output (both the success report and the `--dry-run`
 preview) escapes the MCP server's handshake-supplied `server_name` via
@@ -579,7 +593,9 @@ runs (issue #481).
 ## 9. `server` Command (`commands/server.rs`)
 
 Three actions (`ServerAction`), all reading `~/.claude/mcp.json` as the
-single source of truth:
+single source of truth. Only a missing file is an empty configuration: a path that cannot be inspected is an error
+naming it, for `server list` and for `setup` (its `mcp.json` check and its servers directory) alike (#819,
+`common::mcp_config_exists`):
 
 - `list` — enumerates every entry, checking a **time-boxed** availability
   signal per entry (`LIST_AVAILABILITY_TIMEOUT` = 3s, deliberately shorter
@@ -595,16 +611,19 @@ single source of truth:
   legitimately show `unavailable` in `list` and `available` in
   `validate`/`info` (an intentional, documented trade-off, distinct from
   the unconditional-wrong-answer bug it replaced).
-- `info <server>` / `validate <command>` — perform a **full** introspection
+- `info <server>` / `validate <server>` — perform a **full** introspection
   handshake (the entry's own full configured timeout applies), the
   authoritative single-target check.
 
-`ServerEntry.status` is typed as a closed
-`ServerStatus` enum (`Available`/`Unavailable`,
-`#[serde(rename_all = "lowercase")]`), not a bare `String` — a **breaking**
-type change from the pre-#318 CLI, though it serializes identically
-(`"available"`/`"unavailable"`) so `--format json` consumers are
-unaffected.
+`list` returns entries ordered by name (#820). `ServerEntry.status` is a closed
+`ServerStatus` enum flattened into the entry: `{"status":"available"|"unavailable","command":...}`,
+or `{"status":"unsupported","reason":...}` with no `command` for an entry this
+tool cannot use (#798). `validate` reports such an entry as
+`valid: false` with the reason, and `info` fails with it.
+
+Every `ValidationResult` message built from an error carries the whole cause
+chain (`{e:#}`) through `escape_error_text`, so a malformed `mcp.json` reports
+its line and column (#821).
 
 `info`/`validate` distinguish "entry absent from `mcp.json`" from "entry
 present but invalid" via `get_mcp_server_entry` (looks up the raw
@@ -650,19 +669,17 @@ itself was already safe (issue #346, S1).
 
 ## 10. `setup` Command (`commands/setup.rs`)
 
-Runtime support (#605, #626): Node.js 22.18.0 or later (23.6.0 on the 23 line) is the supported runtime for
-generated tool files, `run`, `--typecheck` and `--restrict`; CI pins 22.18.0 on the test legs and also runs the CLI
+Runtime support (#605, #626, #785): Node.js 24.7.0 or later, except the end-of-life 25 line, is the supported runtime for
+generated tool files, `run`, `--typecheck` and `--restrict`; CI pins 24.7.0 on the test legs and also runs the CLI
 tests on the latest Node.js. Generated tool files also run directly under Bun (`bun <tool>.ts '<json>'`) and Deno
 (`deno run -A <tool>.ts '<json>'`), tested by `acceptance_runtime_compat`, which skips a missing runtime unless
 `MCP_EXECUTION_REQUIRE_ALT_RUNTIMES=1`; `run` does not use them. An older Node.js can run a tool file through a
-TypeScript loader (`npx tsx`). On Node.js 22.18 a `.ts`
-script with a top-level `for await` fails with a syntax error under `run`; name it `.mts` (#690; documented in
-`run --help` and the README, no code change).
+TypeScript loader (`npx tsx`). The floor is 24.7.0 and not 24.0.0 because older 24.x releases fail with a
+syntax error on a `.ts` script with a top-level `for await`.
 
 `setup` validates that the local runtime is ready to execute generated tools:
-1. Looks for a runtime (#685). `node --version` must be a version that runs `.ts` files without a flag:
-   22.18.0 or later on the 22 line, 23.6.0 or later on the 23 line, and any later major. Node.js 18 and
-   20, 22.6 to 22.17 (which need `--experimental-strip-types`) and 23.0 to 23.5 are rejected, and the error names
+1. Looks for a runtime (#685). `node --version` must be a supported version:
+   24.7.0 or later, except the 25 line. Node.js 22, 23, 24.0 to 24.6 and 25 are rejected, and the error names
    the minimum (`NodeVersion`, #564). The same minimum appears in the README and the usage guide. A missing or
    unsuitable Node.js is not fatal by itself: Bun and then Deno are probed (below). `node --version` is bounded
    (#705, see **Node.js version check**).
@@ -697,7 +714,7 @@ spawn failure gives the "Node.js not found in PATH" message; a read or wait fail
   that is present but fails, including a preparation error, is logged at `warn` and the next one is tried.
 - Success: exit 0. `SetupResult` carries `runtime: {name: "node"|"bun"|"deno", version}` and
   `caveat: string|null` (replacing `node_version`, breaking). For Bun or Deno the caveat is
-  "run, --typecheck and --restrict need Node.js 22.18.0 (23.6.0 on the 23 line)"; for Node.js it is `null`.
+  "run, --typecheck and --restrict need Node.js 24.7.0"; for Node.js it is `null`.
 - Output: `--format json` and `--format text` (compact JSON) carry `runtime` and `caveat` only. Only the pretty
   summary prints the invocation (`node`, `bun` or `deno run -A`, followed by the tool file and the JSON argument);
   a consumer of the JSON derives it from `runtime.name`.
@@ -1182,10 +1199,10 @@ it.
   once the per-path flags are used (`restrict_still_lets_the_script_call_tools_through_the_helper` passes without it
   under the canonical `/private/var` sandbox), and no path canonicalisation was added. The comma-joined argument and
   its `TODO(review)` are gone.
-- The Unix fd-0 channel needs no `--allow-net`. Node 25+ narrows network through the permission model; Node 22 to 24
-  narrow files and processes only. Windows therefore never narrows the network.
+- The Unix fd-0 channel needs no `--allow-net`. Node 26+ narrows network through the permission model; Node 24
+  narrows files and processes only. Windows therefore never narrows the network.
 - Verification: `tests/acceptance_restrict.rs` (denied writes, foreign reads and child processes; tool calls through the
-  helper) also runs on the Windows CI leg with Node.js 22.18.
+  helper) also runs on the Windows CI leg with Node.js 24.7.
 
 ### `--save` (#579, `commands/run.rs`)
 
@@ -1464,10 +1481,9 @@ drift check (FR-045, #580), not to this component. FR-038.4 is satisfied by neve
   tests are unchanged: the step is extracted, not copied.
 - Protocol negotiation is the existing connection code's; the bridge's
   `2024-11-05` pin is not copied.
-- Result size is bounded by the layer below (stdio line cap, SSE event cap); the
-  plain HTTP JSON body is unbounded upstream, so the call's time limit is the
-  only bound there, and that is stated, not hidden ([[../introspector/spec]]
-  section 5).
+- Result size is bounded by the layer below: the stdio line cap, and over HTTP
+  16 MiB per JSON reply or SSE event, so a larger tool result fails the call
+  ([[../introspector/spec]] section 5).
 - Redacting `Debug` on any type holding configuration, headers or arguments;
   log the `ServerConfig` wrapper, not `Transport`.
 

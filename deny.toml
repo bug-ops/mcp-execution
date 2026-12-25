@@ -80,8 +80,14 @@ external-default-features = "allow"
 
 # Deny specific crates (security or policy reasons)
 deny = [
-    # Example: ban old, vulnerable OpenSSL versions
-    # { name = "openssl", version = "<1.1" },
+    # Post-quantum gate: `ring` has no ML-KEM, and `rustls` before 0.23.48 does not
+    # prefer `X25519MLKEM768`. Keep the `name`/`version` form: the
+    # `crate = "rustls@<0.23.48"` spelling silently matches nothing.
+    { name = "ring" },
+    { name = "rustls", version = "<0.23.48" },
+    # A second TLS backend carries no guaranteed post-quantum key share.
+    { name = "openssl-sys" },
+    { name = "native-tls" },
 ]
 
 # Skip checking these crates for duplicates

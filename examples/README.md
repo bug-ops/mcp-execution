@@ -129,7 +129,7 @@ mcp-execution-cli run ~/scripts/triage.mts
 # 4. Optional checks before a run that changes things
 mcp-execution-cli run ~/scripts/triage.mts --typecheck
 mcp-execution-cli run ~/scripts/triage.mts --dry-run --policy ~/policy.json
-mcp-execution-cli run ~/scripts/triage.mts --restrict          # on Windows: Node.js below 25
+mcp-execution-cli run ~/scripts/triage.mts --restrict          # on Windows: Node.js 24 only
 
 # 5. Keep a script that worked (it needs an `mcp-script` header), then find it again
 mcp-execution-cli run ~/scripts/triage.mts --save triage
@@ -143,7 +143,7 @@ mcp-execution-cli drift --from-config github
 
 `~/policy.json` for the dry run lists the calls allowed to execute, for example `{"version":1,"reads":["github/list_issues"]}`; every other call is skipped.
 
-> **Warning:** `run` is not a sandbox. Scripts run with your user privileges, they cannot read their own stdin under `run`, and `--restrict` narrows network access only on Node.js 25 and later.
+> **Warning:** `run` is not a sandbox. Scripts run with your user privileges, they cannot read their own stdin under `run`, and `--restrict` narrows network access only on Node.js 26 and later.
 
 When upgrading from a release before 0.12.0, regenerate every server (`generate` again): 0.12.0 changed the generated bridge and the metadata schema. A tool file run directly with `node` finds the helper through `MCP_EXECUTION_CLI` or `PATH`.
 
@@ -304,7 +304,7 @@ cargo bench --profile bench-fast -p mcp-execution-codegen -p mcp-execution-files
 **"Tool execution fails"**
 - Verify `~/.claude/mcp.json` configuration
 - Check environment variables are set correctly
-- Ensure Node.js is 22.18.0 or newer (23.6.0 or newer on the 23 line): `node --version`
+- Ensure Node.js is 24.7.0 or newer (not 25): `node --version`
 - Run `mcp-execution-cli setup`: it also reports whether the helper binary is found; set `MCP_EXECUTION_CLI` to its path if it is not on `PATH`
 - A "schema version ... regenerate" error means the directory was generated before 0.12.0: run `generate` again
 

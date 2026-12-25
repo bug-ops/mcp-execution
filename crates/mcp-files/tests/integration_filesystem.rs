@@ -4,7 +4,8 @@
 //! including real GitHub server structure simulation.
 
 use mcp_execution_codegen::{GeneratedCode, GeneratedFile};
-use mcp_execution_files::FilesBuilder;
+use mcp_execution_files::{FilesBuilder, FilesError};
+use std::assert_matches;
 use std::fs;
 use tempfile::TempDir;
 
@@ -564,4 +565,20 @@ fn test_export_of_output_generated_at_the_maximum_tool_count_succeeds() {
     for path in &generated_paths {
         assert!(temp_dir.path().join(path).is_file(), "{path} not exported");
     }
+}
+
+#[test]
+fn test_export_io_failure_is_an_io_error_with_its_source() {
+    let temp_dir = TempDir::new().unwrap();
+    let vfs = FilesBuilder::new()
+        .add_file(format!("/{}.ts", "a".repeat(300)), "x")
+        .build()
+        .unwrap();
+
+    let error = vfs
+        .export_to_filesystem(temp_dir.path().join("out"))
+        .unwrap_err();
+
+    assert_matches!(&error, FilesError::IoError { path, .. } if path.contains("aaaa"));
+    assert!(std::error::Error::source(&error).is_some());
 }

@@ -1,5 +1,5 @@
-//! Acceptance tests of the `run --help` notes added for 1.0: the `.mts` workaround for Node.js
-//! 22.18 (#690) and the recovery from keys left disabled by a killed runner (#693).
+//! Acceptance test of the `run --help` note on recovering from keys left disabled by a killed
+//! runner (#693).
 
 #![expect(
     clippy::expect_used,
@@ -18,15 +18,6 @@ fn run_help() -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-#[test]
-fn run_help_names_mts_for_top_level_for_await_on_node_22_18() {
-    let help = run_help();
-
-    assert!(help.contains("22.18"), "{help}");
-    assert!(help.contains("for await"), "{help}");
-    assert!(help.contains(".mts"), "{help}");
 }
 
 #[test]

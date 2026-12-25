@@ -1,7 +1,9 @@
 name: PR Labeler
 
+# `pull_request_target` is blocked on public repositories by default. A pull request from a
+# fork gets a read-only token here, so it is skipped and labeled by hand.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -13,6 +15,7 @@ jobs:
     name: Label Pull Request
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    if: github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
       - name: Apply labels

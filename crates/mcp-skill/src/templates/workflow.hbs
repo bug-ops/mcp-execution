@@ -1,13 +1,21 @@
 ## Workflow
 
-1. **Find tools in the catalog first.** Read `{{{catalog_path}}}`: one type-only signature per tool. Open a single `<tool>.ts` file only for a tool you need in full.
-2. **One lookup, or one or two sequential calls, or a small catalog: call the tool directly.** Do not write a script for it.
+1. **Reuse a saved script if one fits.** `mcp-execution-cli scripts list --server {{server_id}}` lists them; run one with:
+
+```bash
+{{{saved_run_command}}}
+```
+
+2. **Find tools in the catalog first.** Read `{{{catalog_path}}}`: one type-only signature per tool. Open a single `<tool>.ts` file only for a tool you need in full.
+3. **One lookup, or one or two sequential calls, or a small catalog: call the tool directly.** Do not write a script for it.
 
 ```bash
 mcp-execution-cli call --from-config {{server_id}} -- <tool> '<json params>'
 ```
 
-3. **Anything larger: write one script and run it.** Import the tools from `mcp:{{server_id}}`, combine the calls in code, and print only what answers the question; the runner bounds the output.
+Here `<tool>` is the MCP tool name, not the TypeScript name; where they differ, both are given.
+
+4. **Anything larger: write one script and run it.** Import the tools from `mcp:{{server_id}}` by TypeScript name, combine the calls in code, and print only what answers the question; the runner bounds the output.
 
 ```bash
 {{{run_command}}}
@@ -17,7 +25,27 @@ mcp-execution-cli call --from-config {{server_id}} -- <tool> '<json params>'
 import { <tool> } from "mcp:{{server_id}}";
 ```
 
+5. **Keep a script worth running again.** Start it with this header and save it as it runs:
+
+```ts
+/*! mcp-script
+{"v":1,"name":"<name>","description":"<what it does>","parameters":[],"tools":["{{server_id}}/<MCP tool name>"],"writes":"read_only"}
+*/
+```
+
+```bash
+{{{save_command}}}
+```
+
+`tools` lists every tool the script calls; write `"writes":"writes"` if it changes anything.
+
 Keep scripts outside `{{{servers_root}}}`: `generate` replaces that directory.
+
+`call` and `run` start the server from the `{{server_id}}` entry under `mcpServers` in `~/.claude/mcp.json`. If that entry is missing, add it with the command this package was generated from (an HTTP server takes `"type":"http"` and `"url"` instead):
+
+```json
+{{{server_entry}}}
+```
 
 ## Privileges
 

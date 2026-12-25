@@ -16,7 +16,7 @@ use mcp_execution_codegen::package::PackageGenerator;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_core::untrusted::sanitize_untrusted_inline;
 use mcp_execution_core::{Error as CoreError, ServerConfig, ServerId, ServerSlug, counted};
-use mcp_execution_files::{ExportOptions, FilesBuilder};
+use mcp_execution_files::{ExportOptions, FilesBuilder, FilesError, ReplacePolicy};
 use mcp_execution_introspector::{Introspector, ServerInfo};
 use serde::Serialize;
 use std::io::{Read, Seek, SeekFrom};
@@ -37,6 +37,10 @@ struct GenerationResult {
     /// Hint describing the required post-export step (issue #257).
     next_step: String,
 }
+
+/// The servers directory and `--name` are chosen by the user, so only a directory that `generate`
+/// owns may be replaced.
+const REPLACE_POLICY: ReplacePolicy = ReplacePolicy::GeneratedPackageOnly;
 
 /// Post-export step required before the generated package type-checks.
 const NPM_INSTALL_HINT: &str =
@@ -89,11 +93,16 @@ fn format_size(bytes: usize) -> String {
 ///
 /// This command performs the following steps:
 /// 1. Builds `ServerConfig` from CLI arguments or loads from ~/.claude/mcp.json
-/// 2. Validates the server directory name and resolves the output location, so an unusable
-///    `--name`, config key or servers directory fails before any server process is started
+/// 2. Validates the server directory name, resolves the output location and checks that it may be
+///    replaced, so an unusable `--name`, config key, servers directory or target fails before any
+///    server process is started
 /// 3. Introspects the MCP server to discover tools
 /// 4. Generates TypeScript files (one per tool) into a typed SDK
 /// 5. Exports VFS to `~/.claude/servers/{server-id}/` directory
+///
+/// A server without tools yields a package without tools, so no stale tool file survives. After an
+/// export, a warning is logged when `~/.claude/mcp.json` has no usable entry for the server id,
+/// because `call` and `run` start the server only from that entry.
 ///
 /// # Arguments
 ///
@@ -116,6 +125,8 @@ fn format_size(bytes: usize) -> String {
 /// - Server not found in mcp.json (when using --from-config)
 /// - `--name`, or the config key without one, is not a valid directory name
 /// - The servers directory cannot be resolved
+/// - The output directory exists and is neither empty nor a generated package (also in dry-run
+///   mode)
 /// - Server connection fails
 /// - Tool introspection fails
 /// - Code generation fails
@@ -145,12 +156,15 @@ pub async fn run(
     let target_id = override_id.clone().unwrap_or_else(|| server_id.clone());
     let (base_dir, output_path) =
         generated_location(&target_id, id_from_unvalidated_config_key, output_dir)?;
+    REPLACE_POLICY
+        .check(&output_path)
+        .map_err(|error| export_failure(error, "failed to inspect the output directory"))?;
 
     let server_info = discover_server_info(server_id, &server_config, override_id).await?;
 
+    // An empty list is still the server's tool list: it replaces a package generated earlier.
     if server_info.tools.is_empty() {
-        warn!("Server has no tools to generate code for");
-        return Ok(ExitCode::SUCCESS);
+        warn!("Server has no tools; the generated package is empty");
     }
 
     let generated_code = generate_code(&server_info, &server_config, observed_jsonl.as_deref())?;
@@ -455,11 +469,26 @@ fn export_generated_code(
     // which is the primary guard); confining the export here means a future
     // caller that skips that sanitization fails loudly instead of writing
     // outside `base_dir`.
-    let options = ExportOptions::new().with_confine_to(base_dir);
+    let options = ExportOptions::new()
+        .with_confine_to(base_dir)
+        .with_replace_policy(REPLACE_POLICY);
     vfs.export_to_filesystem_with_options(output_path, &options)
-        .context("failed to export files to filesystem")?;
+        .map_err(|error| export_failure(error, "failed to export files to filesystem"))?;
 
     Ok(())
+}
+
+/// Converts an export error, reporting a refused target as invalid input (exit 2) because the
+/// fault is in the chosen `--servers-dir` or `--name`.
+fn export_failure(error: FilesError, context: &'static str) -> anyhow::Error {
+    if matches!(error, FilesError::NotAGeneratedPackage { .. }) {
+        CoreError::InvalidArgument(format!(
+            "{error}; choose another --servers-dir or --name, or remove it yourself"
+        ))
+        .into()
+    } else {
+        anyhow::Error::new(error).context(context)
+    }
 }
 
 /// Renders the success output for a completed export, including the #257 npm-install hint.
@@ -477,6 +506,13 @@ fn render_success(
     };
 
     println!("{}", format_success(&result, output_format)?);
+
+    if let Some(warning) = ServerSlug::new(server_info.id.as_str())
+        .ok()
+        .and_then(|server| super::skill::missing_server_entry_warning(&server))
+    {
+        warn!("{warning}");
+    }
 
     Ok(ExitCode::SUCCESS)
 }
@@ -513,6 +549,7 @@ mod tests {
     use mcp_execution_core::ServerId;
     use mcp_execution_introspector::{ServerCapabilities, ServerInfo, ToolInfo};
     use serde_json::json;
+    use std::assert_matches;
 
     fn create_mock_server_info() -> ServerInfo {
         ServerInfo::new(
@@ -1035,6 +1072,91 @@ mod tests {
         assert!(err_msg.contains("mcp.json"), "got: {err_msg}");
         assert!(err_msg.contains("--name claude-ai-gmail"), "got: {err_msg}");
         assert!(!err_msg.contains("internal error"), "got: {err_msg}");
+    }
+
+    fn mock_generated_code() -> GeneratedCode {
+        PackageGenerator::new()
+            .unwrap()
+            .generate(&create_mock_server_info(), &create_mock_server_config())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_export_generated_code_refuses_to_replace_a_foreign_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("documents");
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::fs::write(target.join("nested/thesis.txt"), "important").unwrap();
+
+        let error = export_generated_code(mock_generated_code(), temp.path(), &target).unwrap_err();
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("nested/thesis.txt")).unwrap(),
+            "important"
+        );
+        assert_matches!(
+            error.downcast_ref::<CoreError>(),
+            Some(CoreError::InvalidArgument(message)) if message.contains("--servers-dir")
+        );
+    }
+
+    #[test]
+    fn test_export_generated_code_refuses_to_replace_a_file() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("notes");
+        std::fs::write(&target, "important").unwrap();
+
+        assert!(export_generated_code(mock_generated_code(), temp.path(), &target).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "important");
+    }
+
+    #[test]
+    fn test_export_generated_code_regenerates_its_own_package_and_fills_an_empty_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let target = temp.path().join("test-server");
+        std::fs::create_dir(&target).unwrap();
+
+        export_generated_code(mock_generated_code(), temp.path(), &target).unwrap();
+        std::fs::write(target.join("stale.ts"), "export {}").unwrap();
+        export_generated_code(mock_generated_code(), temp.path(), &target).unwrap();
+
+        assert!(target.join("_meta.json").is_file());
+        assert!(!target.join("stale.ts").exists());
+    }
+
+    #[tokio::test]
+    async fn test_run_refuses_a_foreign_directory_before_starting_the_server() {
+        for dry_run in [false, true] {
+            let temp = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir(temp.path().join("documents")).unwrap();
+            std::fs::write(temp.path().join("documents/thesis.txt"), "important").unwrap();
+            let source = ServerSource::Flags {
+                transport: TransportArgs::Stdio {
+                    command: "nonexistent-server-ownership-test".to_string(),
+                    args: vec![],
+                    env: vec![],
+                    cwd: None,
+                },
+                connect_timeout_secs: None,
+                discover_timeout_secs: None,
+            };
+
+            let error = run(
+                source,
+                Some("documents".to_string()),
+                Some(temp.path().to_path_buf()),
+                None,
+                dry_run,
+                OutputFormat::Json,
+            )
+            .await
+            .unwrap_err();
+
+            assert_matches!(
+                error.downcast_ref::<CoreError>(),
+                Some(CoreError::InvalidArgument(_))
+            );
+        }
     }
 
     #[test]

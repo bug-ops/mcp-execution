@@ -241,7 +241,7 @@ async fn test_discover_server_http_handshake_is_initialize_at_latest() {
     );
 }
 
-/// rmcp 3.1.2 has a single client transport for both `Http` and `Sse`
+/// rmcp has a single client transport for both `Http` and `Sse`
 /// (`Transport::Sse` is documented as an alias) — this proves that
 /// end-to-end against a real server, not just at the type level.
 #[tokio::test]
@@ -433,4 +433,68 @@ async fn test_connect_http_connect_timeout_fires() {
     assert_matches!(&result, Err(Error::Timeout { operation, .. }) if operation.starts_with("connect"),
         "expected a connect timeout, got {result:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// Serves `router` on a loopback port and returns the URL of its `/mcp` route.
+async fn spawn_router(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixture listener");
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    url
+}
+
+/// Runs discovery against `router` and returns the `Debug` form of the failure's cause.
+async fn discovery_failure_cause(router: Router) -> String {
+    let config = ServerConfig::builder()
+        .http_transport(spawn_router(router).await)
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    let error = Introspector::new()
+        .discover_server(ServerId::new("huge").unwrap(), &config)
+        .await
+        .expect_err("an oversized reply must be refused");
+
+    format!("{:?}", std::error::Error::source(&error))
+}
+
+/// The plain JSON reply path is capped at 16 MiB (issue #782).
+#[tokio::test]
+async fn test_discover_server_http_rejects_an_oversized_json_reply() {
+    let router = Router::new().route(
+        "/mcp",
+        axum::routing::post(|| async {
+            let padding = "x".repeat(17 * 1024 * 1024);
+            (
+                [("content-type", "application/json")],
+                format!(r#"{{"jsonrpc":"2.0","id":0,"result":{{"padding":"{padding}"}}}}"#),
+            )
+        }),
+    );
+    let cause = discovery_failure_cause(router).await;
+
+    assert!(
+        cause.contains("16777216") || cause.contains("ResponseBodyTooLarge"),
+        "{cause}"
+    );
+}
+
+/// A non-success reply keeps only a 64 KiB diagnostic prefix (issue #782).
+#[tokio::test]
+async fn test_discover_server_http_keeps_a_bounded_prefix_of_an_error_body() {
+    let router = Router::new().route(
+        "/mcp",
+        axum::routing::post(|| async {
+            (axum::http::StatusCode::BAD_REQUEST, "~".repeat(1024 * 1024))
+        }),
+    );
+
+    let cause = discovery_failure_cause(router).await;
+
+    assert_eq!(cause.matches('~').count(), 64 * 1024);
 }

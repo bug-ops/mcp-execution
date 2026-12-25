@@ -6,11 +6,13 @@
 //!
 //! # Architecture
 //!
-//! The server implements three main tools:
+//! The server implements five tools:
 //!
 //! 1. **`introspect_server`** - Connect to a target MCP server and discover its tools
 //! 2. **`save_categorized_tools`** - Generate TypeScript files with Claude's categorization
 //! 3. **`list_generated_servers`** - List all servers with generated files
+//! 4. **`generate_skill`** - Return the context Claude needs to write a `SKILL.md`
+//! 5. **`save_skill`** - Validate and save that `SKILL.md`
 //!
 //! # Workflow
 //!
@@ -19,6 +21,7 @@
 //! 3. Claude analyzes tool metadata and assigns categories, keywords, descriptions
 //! 4. Claude calls `save_categorized_tools` with categorization
 //! 5. Server generates TypeScript files with discovery headers
+//! 6. Optionally, Claude calls `generate_skill`, writes the skill and calls `save_skill`
 //!
 //! # Examples
 //!
@@ -68,7 +71,7 @@ pub use state::StateManager;
 pub use types::{
     CategorizedTool, GeneratedServerInfo, IntrospectServerParams, IntrospectServerResult,
     IntrospectedToolSummary, ListGeneratedServersParams, ListGeneratedServersResult,
-    PendingGeneration, SaveCategorizedToolsParams, SaveCategorizedToolsResult, ToolGenerationError,
+    PendingGeneration, SaveCategorizedToolsParams, SaveCategorizedToolsResult,
 };
 
 // Re-export skill types from mcp-skill crate
@@ -76,3 +79,8 @@ pub use mcp_execution_skill::{
     GenerateSkillParams, GenerateSkillResult, SaveSkillParams, SaveSkillResult, SkillCategory,
     SkillDescription, SkillDescriptionError, SkillMetadata, SkillTool, ToolExample,
 };
+
+/// Compiles the README examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -122,12 +122,12 @@ mcp-execution-cli generate <SERVER> [OPTIONS]
 **Options**:
 
 - `--from-config <NAME>`: Load config from mcp.json
-- `--arg <ARG>`: Server command argument (repeatable)
-- `--env <KEY=VALUE>`: Environment variable (repeatable)
-- `--cwd <CWD>`: Working directory for the server process
+- `--arg <ARG>`: Server command argument (repeatable; server command only)
+- `--env <KEY=VALUE>`: Environment variable (repeatable; server command only; a repeated name is refused)
+- `--cwd <CWD>`: Working directory for the server process (server command only)
 - `--http <URL>`: Use HTTP transport
 - `--sse <URL>`: Use SSE transport
-- `--header <KEY=VALUE>`: HTTP headers (repeatable; conflicts with `--from-config`)
+- `--header <KEY=VALUE>`: HTTP headers (repeatable; `--http`/`--sse` only; a repeated name is refused; over plain `http://` to a non-loopback host they are sent unencrypted, with a warning)
 - `--connect-timeout-secs <SECS>`: Connection timeout (1-600s; conflicts with `--from-config`)
 - `--discover-timeout-secs <SECS>`: Tool discovery timeout (1-600s; conflicts with `--from-config`)
 - `--name <NAME>`: Custom server name for output directory
@@ -135,6 +135,10 @@ mcp-execution-cli generate <SERVER> [OPTIONS]
 - `--observed-shapes <FILE>`: Result shapes recorded with `MCPBRIDGE_OBSERVE_SHAPES=<file>`, used as
   type hints for tools without an output schema
 - `--dry-run`: Preview files that would be generated without writing to disk
+
+The server's output directory is replaced as a whole. `generate` therefore refuses, with exit 2 and
+also under `--dry-run`, a non-empty directory that holds no generated package (no `_meta.json` of
+one), or a file in its place.
 
 **Examples**:
 
@@ -187,7 +191,7 @@ The script imports `mcp:<server-id>` (a server's tools) and `mcp:helpers` (`pagi
 - `--typecheck`: Run `tsc --noEmit` first; a type error exits 2 before node starts. Skipped with a note, and the script runs, when `tsc` is missing or when Node type definitions or the generated SDK's dependencies are not installed (run `npm install` in the server directory to enable the check); real type errors in the script still exit 2
 - `--dry-run`: Execute only the tools listed under `reads` in the policy file; skip and report every other call
 - `--policy <FILE>`: Policy for `--dry-run`, JSON `{"version":1,"reads":["github/list_issues"]}` (default: `mcp-execution/policy.json` in the per-user config directory)
-- `--restrict`: Narrow file reads to the script, the servers directory and the run directory; no file writes, child processes or workers. Network is narrowed on Node.js 25 and later only. On Windows the flag needs Node.js below 25 (exit 2 otherwise), so network is not narrowed there
+- `--restrict`: Narrow file reads to the script, the servers directory and the run directory; no file writes, child processes or workers. Network is narrowed on Node.js 26 and later only. On Windows the flag needs Node.js 24 (exit 2 otherwise), so network is not narrowed there
 - `--save <NAME>`: Save the script as a recipe in `~/.claude/skills/<server>/scripts/` after it exits 0; `--overwrite` replaces an existing one
 
 **Output**: the first stdout line is `[mcp-execution <token>] run started`, every runner line carries the same token, and the last is `[mcp-execution <token>] script_status exit 0` (`exit N`, `signal N`, `timed out`). A cut stream is saved to a file and a notice names it. After a failed run a call summary lists the calls made and their state, never values. `--format json` prints one envelope.
@@ -251,12 +255,12 @@ mcp-execution-cli introspect <SERVER> [OPTIONS]
 **Options**:
 
 - `--from-config <NAME>`: Load config from mcp.json
-- `--arg <ARG>`: Server command argument (repeatable)
-- `--env <KEY=VALUE>`: Environment variable (repeatable)
-- `--cwd <CWD>`: Working directory for the server process
+- `--arg <ARG>`: Server command argument (repeatable; server command only)
+- `--env <KEY=VALUE>`: Environment variable (repeatable; server command only; a repeated name is refused)
+- `--cwd <CWD>`: Working directory for the server process (server command only)
 - `--http <URL>`: Use HTTP transport
 - `--sse <URL>`: Use SSE transport
-- `--header <KEY=VALUE>`: HTTP headers (repeatable; conflicts with `--from-config`)
+- `--header <KEY=VALUE>`: HTTP headers (repeatable; `--http`/`--sse` only; a repeated name is refused; over plain `http://` to a non-loopback host they are sent unencrypted, with a warning)
 - `--connect-timeout-secs <SECS>`: Connection timeout (1-600s; conflicts with `--from-config`)
 - `--discover-timeout-secs <SECS>`: Tool discovery timeout (1-600s; conflicts with `--from-config`)
 - `-d, --detailed`: Show full input/output schemas
@@ -351,9 +355,11 @@ mcp-execution-cli server list
 # Show detailed information about a server
 mcp-execution-cli server info github
 
-# Validate a server command
-mcp-execution-cli server validate docker
+# Validate a configured server (the argument is a name from mcp.json, not a command)
+mcp-execution-cli server validate github
 ```
+
+Servers are listed in name order. An entry this tool cannot use, such as another client's `"type": "ws"` or a bare `{"disabled": true}`, is skipped with a warning and listed with `"status": "unsupported"` and a `reason`; the other entries keep working.
 
 ### `setup`
 
@@ -372,7 +378,7 @@ mcp-execution-cli setup
 
 Checks that a runtime for the generated `.ts` files is installed, `~/.claude/mcp.json` exists, that the helper binary (`$MCP_EXECUTION_CLI`, else `mcp-execution-cli` on `PATH`) is found, and makes generated TypeScript files executable (Unix only).
 
-The runtime is Node.js 22.18.0 or newer (23.6.0 or newer on the 23 line). Without one, `setup` runs a one-line `.ts` file with Bun, then Deno, and reports the first that works together with a caveat: `run`, `--typecheck` and `--restrict` still need Node.js. With `--format json` the result names it in `runtime` (`name`, `version`) and carries `caveat` (`null` for Node.js). When no runtime works, the command fails.
+The runtime is Node.js 24.7.0 or newer (the end-of-life 25 line is not supported). Without one, `setup` runs a one-line `.ts` file with Bun, then Deno, and reports the first that works together with a caveat: `run`, `--typecheck` and `--restrict` still need Node.js. With `--format json` the result names it in `runtime` (`name`, `version`) and carries `caveat` (`null` for Node.js). When no runtime works, the command fails.
 
 ### `completions`
 

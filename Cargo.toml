@@ -35,6 +35,7 @@ rayon = "1.12"
 regex = "1.13"
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros"] }
 rustix = "1.1"
+rustls = { version = "0.23.49", default-features = false, features = ["prefer-post-quantum"] }
 schemars = "1.2"
 serde = "1.0"
 serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize", "serialize"] }

@@ -6,14 +6,11 @@
 
 use std::time::Duration;
 
-use mcp_execution_core::helper_protocol::{MAX_RESPONSE_LINE_BYTES, ResultSource};
+use mcp_execution_core::helper_protocol::ResultSource;
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
 use mcp_execution_core::{
-    Error, ResourceKind, Result, ServerConfig, ServerId, ToolName, Transport,
-    validate_server_config,
+    Error, Result, ServerConfig, ServerId, ToolName, Transport, validate_server_config,
 };
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
@@ -22,8 +19,8 @@ use rmcp::service::{RunningService, ServiceError};
 use tokio::process::Child;
 
 use crate::{
-    Introspector, connect_bounded, connect_http_client, spawn_introspection_child, stdio_halves,
-    take_child_stdio,
+    Introspector, LostReply, ReplyWatch, connect_bounded, connect_http_client,
+    spawn_introspection_child, stdio_halves, take_child_stdio,
 };
 
 /// Longest wait for the protocol layer to wind down in [`Session::close`].
@@ -245,9 +242,9 @@ pub struct Session {
     client: RunningService<RoleClient, ()>,
     // `kill_on_drop` is set at spawn, so dropping a session without `close` still kills it.
     child: Option<Child>,
-    /// Raised when a stdio server sent a response line over the size cap and the session was
-    /// closed because of it.
-    oversized: Option<Arc<AtomicBool>>,
+    /// Holds the reason once a stdio server sent a response line over the size cap and the
+    /// session was closed because of it.
+    watch: Option<ReplyWatch>,
 }
 
 impl std::fmt::Debug for Session {
@@ -278,7 +275,7 @@ impl Session {
     /// Calls one tool and classifies the reply.
     ///
     /// A timeout returns an error and leaves the session usable. Server text in an outcome is
-    /// sanitized. Over plain HTTP the JSON body is bounded only by `timeout`. A reply that asks
+    /// sanitized. Over HTTP a result above 16 MiB fails the call. A reply that asks
     /// the client for further input (a multi-round-trip or task reply) cannot be served by this
     /// client and is a [`Error::ConnectionFailed`].
     ///
@@ -314,8 +311,8 @@ impl Session {
             arguments,
             result_source,
         } = call;
-        if self.is_poisoned() {
-            return Err(self.oversized_line_error());
+        if let Some(lost) = self.lost_reply() {
+            return Err(lost.to_error(&self.server_id));
         }
         let params = CallToolRequestParams::new(tool.as_str().to_owned()).with_arguments(arguments);
 
@@ -335,8 +332,10 @@ impl Session {
                 code: Some(error.code.0),
                 server_text: Some(bound_server_text(&error.message)),
             }),
-            Err(_) if self.is_poisoned() => Err(self.oversized_line_error()),
-            Err(other) => Err(self.connection_failed(other)),
+            Err(other) => Err(self.lost_reply().map_or_else(
+                || self.connection_failed(other),
+                |lost| lost.to_error(&self.server_id),
+            )),
         }
     }
 
@@ -379,19 +378,11 @@ impl Session {
     /// ```
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
-        self.oversized
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        self.lost_reply().is_some()
     }
 
-    fn oversized_line_error(&self) -> Error {
-        Error::ResourceLimitExceeded {
-            resource: ResourceKind::ResponseLine {
-                server_id: self.server_id.clone(),
-            },
-            actual: MAX_RESPONSE_LINE_BYTES + 1,
-            limit: MAX_RESPONSE_LINE_BYTES,
-        }
+    fn lost_reply(&self) -> Option<&LostReply> {
+        self.watch.as_ref().and_then(ReplyWatch::lost)
     }
 
     fn connection_failed(&self, source: impl std::error::Error + Send + Sync + 'static) -> Error {
@@ -429,19 +420,20 @@ impl Introspector {
     pub async fn connect(&self, server_id: ServerId, config: &ServerConfig) -> Result<Session> {
         validate_server_config(config)?;
 
-        let (client, child, oversized) = match config.transport() {
+        let (client, child, watch) = match config.transport() {
             Transport::Stdio { command, .. } => {
                 let mut child = spawn_introspection_child(&server_id, command, config)?;
                 let stdio = take_child_stdio(&server_id, &mut child)?;
-                let oversized = Arc::new(AtomicBool::new(false));
-                let halves = stdio_halves(stdio, Some(Arc::clone(&oversized)));
+                let watch = ReplyWatch::oversized_only();
+                let halves = stdio_halves(stdio, watch.clone());
                 match connect_bounded(&server_id, config, ().serve(halves)).await {
-                    Ok(client) => (client, Some(child), Some(oversized)),
+                    Ok(client) => (client, Some(child), Some(watch)),
                     Err(error) => {
                         if let Err(kill_error) = child.kill().await {
                             tracing::warn!(%kill_error, "failed to terminate MCP server process");
                         }
-                        return Err(error);
+                        // The transport failure a dropped line causes says nothing; the line does.
+                        return Err(watch.lost().map_or(error, |lost| lost.to_error(&server_id)));
                     }
                 }
             }
@@ -455,7 +447,7 @@ impl Introspector {
             server_id,
             client,
             child,
-            oversized,
+            watch,
         })
     }
 }

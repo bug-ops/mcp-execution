@@ -56,8 +56,6 @@ fn generated_server_info_rewrites_a_padded_fraction_without_trailing_zeros() {
     assert_eq!(saved["generated_at"], "2026-11-29T10:00:00.5Z");
 }
 
-// Unix only: setting a directory's mtime through an open handle is not portable.
-#[cfg(unix)]
 mod listing {
     #![expect(
         clippy::expect_used,
@@ -65,11 +63,16 @@ mod listing {
     )]
 
     use super::{Value, json};
+    use mcp_execution_core::metadata::{
+        METADATA_FILE_NAME, METADATA_SCHEMA_VERSION, ServerMetadata,
+    };
+    use mcp_execution_core::provenance::{ConfigFingerprint, GenerationProvenance, ToolDigest};
+    use mcp_execution_core::{ServerConfig, ServerId};
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"acceptance","version":"0.0.0"}}}"#;
     const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
@@ -78,6 +81,7 @@ mod listing {
     fn list_generated_servers(home: &Path) -> Value {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
             .env("HOME", home)
+            .env("USERPROFILE", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -113,17 +117,32 @@ mod listing {
     }
 
     #[test]
-    fn list_generated_servers_writes_the_directory_mtime_without_trailing_zeros() {
+    fn list_generated_servers_writes_the_recorded_time_without_trailing_zeros() {
         let home = tempfile::tempdir().unwrap();
         let server = home.path().join(".claude").join("servers").join("github");
         std::fs::create_dir_all(&server).unwrap();
         std::fs::write(server.join("tool.ts"), "export {};\n").unwrap();
-        // 2026-01-02T03:04:05.5Z
-        let mtime = SystemTime::UNIX_EPOCH + Duration::from_millis(1_767_323_045_500);
-        std::fs::File::open(&server)
-            .unwrap()
-            .set_modified(mtime)
+        let config = ServerConfig::builder()
+            .command("docker".to_string())
+            .build()
             .unwrap();
+        let metadata = ServerMetadata::new(
+            METADATA_SCHEMA_VERSION,
+            ServerId::new("github").unwrap(),
+            "GitHub".to_string(),
+            "1.0.0".to_string(),
+            vec![],
+            GenerationProvenance::new(
+                "2026-01-02T03:04:05.500Z".parse().unwrap(),
+                ConfigFingerprint::compute(&config),
+                ToolDigest::compute(&[]),
+            ),
+        );
+        std::fs::write(
+            server.join(METADATA_FILE_NAME),
+            serde_json::to_string(&metadata).unwrap(),
+        )
+        .unwrap();
 
         let listing = list_generated_servers(home.path());
 

@@ -69,6 +69,8 @@ related:
 - `cargo nextest run` is the canonical runner (CI-enforced), not `cargo test`.
 - Doc comments on every `pub` item include a runnable `# Examples` section
   (`cargo test --doc`), which doubles as executable API documentation.
+- Every library crate compiles its README as doctests (a `#[cfg(doctest)]` `ReadmeDoctests` item in `lib.rs`,
+  #758), so a README example cannot drift from the API.
 - Regressions are tracked by issue number in comments and test names (e.g.
   `test_build_and_export_rejects_empty_top_level_component` cites the exact
   bug it guards against) — the test suite is also a changelog of past
@@ -188,8 +190,8 @@ and issue-number references dedicated to it.
   (round-tripping a config store requires the real values); this asymmetry
   is documented, not accidental.
 - **Path confinement**: every filesystem write derived from caller/attacker
-  input (`save_skill`'s `output_path`, `introspect_server`'s `output_dir`,
-  `list_generated_servers`'s `base_dir`) is confined to a base directory with
+  input (`save_skill`'s `output_path`,
+  `list_generated_servers`'s `base_dir`, the per-server output directory) is confined to a base directory with
   symlink-aware, component-by-component validation — not a single
   `canonicalize`-then-`starts_with` check, because that alone misses a
   symlink planted at the exact confinement boundary.

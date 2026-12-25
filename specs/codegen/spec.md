@@ -148,7 +148,7 @@ For a server with N tools, exactly `N + 7` files (`FIXED_FILE_COUNT` = 7;
 | File | Content |
 |---|---|
 | `{typescriptName}.ts` × N | One per tool: a single JSDoc header (`@tool`, `@server`, optional `@category`/`@keywords`/`@description`, annotation tags), the exported async function, `{Name}Params`/`{Name}Result` types, and one trailing line `runIfMain(import.meta.url, {name});`. No inline command-line block, no fixed explanatory comments (#567) |
-| `index.ts` | Re-exports every tool (grouped by category if provided) + `callMCPTool` from the runtime bridge. Unchanged by the script-first work. The header reads `This server provides 1 tool:` for one tool and `N tools:` otherwise (core `counted`, #731); the debug log of the categorization count agrees the same way (#741) |
+| `index.ts` | Re-exports every tool (grouped by category if provided) + `callMCPTool` from the runtime bridge. Unchanged by the script-first work. The header reads `This server provides 1 tool:` for one tool and `N tools:` otherwise (core `counted`, #731); the debug log of the categorization count agrees the same way (#741). Without tools the header has no `## Usage` example and nothing is re-exported but the bridge (#792) |
 | `catalog.ts` | Type-only signatures, one per tool, sorted by TypeScript name (see [[#13.4 Typed tool catalog (#566)]]) |
 | `_runtime/mcp-bridge.ts` | Connection management + JSON-RPC client (see [[#8. Runtime Bridge (`_runtime/mcp-bridge.ts`)]]) |
 | `_runtime/cli.ts` | Shared single-call module exporting `runIfMain` (see [[#13.6 Single-call mode (#567, #570, #583)]]); static text, identical for every server, no server-supplied data |
@@ -699,6 +699,7 @@ so a directory listing shows it beside `index.ts` as the second detail level (FR
 | FR-032.9 | `catalog` is in `RESERVED_OUTPUT_NAMES`: a colliding tool is disambiguated, not the catalog | implemented |
 | FR-032.10 | `mcp-skill`'s `verify_tool_files_on_disk` and `mcp-server`'s directory-listing tool count exempt `CATALOG_FILE_NAME` (`mcp_execution_core::metadata`), so it is neither counted as a tool nor reported as unreferenced | implemented |
 | FR-032.11 | The catalog and each tool file are rendered from the same converted types in one pass | implemented |
+| FR-032.12 | Where the MCP tool name differs from the TypeScript name, the entry's comment holds `[MCP name <name>]`, also in the degraded form, and the header explains the marker: `mcp-execution-cli call` takes the MCP name (#790) | implemented |
 
 Untrusted text: names, descriptions and enum literals are sanitized as in [[#7. Injection Defense (Sanitization Pipeline)]];
 hint markers are fixed tokens, never server text; the optional annotation title is not in the catalog.

@@ -12,7 +12,6 @@ use mcp_execution_introspector::ServerInfo;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use uuid::Uuid;
 
 // ============================================================================
@@ -78,12 +77,6 @@ pub struct IntrospectServerParams {
     /// support for derived struct fields, so a map-size constraint would be a silent no-op.
     #[serde(default)]
     pub env: HashMap<String, String>,
-
-    /// Custom output subdirectory, relative to `~/.claude/servers/{server_id}/`
-    /// (default: `~/.claude/servers/{server_id}` itself). Confined to that
-    /// directory: an absolute path, a `..` component, or a path that escapes it
-    /// via a symlink is rejected.
-    pub output_dir: Option<PathBuf>,
 
     /// Connection (handshake) timeout in seconds, overriding the 30-second
     /// default when set.
@@ -249,8 +242,7 @@ pub struct CategorizedTool {
 
 /// Result from saving categorized tools.
 ///
-/// Reports success status, number of files generated, and any errors
-/// that occurred during generation.
+/// Returned only when the whole package was written; a failure is an MCP error.
 ///
 /// # Examples
 ///
@@ -265,9 +257,6 @@ pub struct CategorizedTool {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[non_exhaustive]
 pub struct SaveCategorizedToolsResult {
-    /// Whether generation succeeded
-    pub success: bool,
-
     /// Number of TypeScript files created
     pub files_generated: usize,
 
@@ -276,32 +265,6 @@ pub struct SaveCategorizedToolsResult {
 
     /// Count of tools per category
     pub categories: HashMap<String, usize>,
-
-    /// Any tools that failed to generate
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub errors: Vec<ToolGenerationError>,
-}
-
-/// Error that occurred while generating a specific tool.
-///
-/// # Examples
-///
-/// ```
-/// use mcp_execution_server::types::ToolGenerationError;
-///
-/// // Produced by the server only; a client reads it from the tool response.
-/// fn render(value: &ToolGenerationError) -> serde_json::Result<String> {
-///     serde_json::to_string(value)
-/// }
-/// ```
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-#[non_exhaustive]
-pub struct ToolGenerationError {
-    /// Name of the tool that failed
-    pub tool_name: String,
-
-    /// Error message
-    pub error: String,
 }
 
 // ============================================================================
@@ -378,7 +341,8 @@ pub struct GeneratedServerInfo {
     /// Number of tool files (excluding `index.ts` and files starting with `_`)
     pub tool_count: usize,
 
-    /// Last generation timestamp
+    /// When the package was generated, as recorded in its `_meta.json`; `None` when that file is
+    /// absent or unreadable.
     #[schemars(with = "Option<String>", extend("format" = "date-time"))]
     pub generated_at: Option<Timestamp>,
 
@@ -408,7 +372,6 @@ pub struct GeneratedServerInfo {
 ///     ServerId::new("github").unwrap(),
 ///     server_info,
 ///     ServerConfig::builder().command("npx".to_string()).build().unwrap(),
-///     None,
 ///     &SystemClock,
 /// );
 ///
@@ -426,16 +389,6 @@ pub struct PendingGeneration {
 
     /// Server configuration for regeneration if needed
     pub config: ServerConfig,
-
-    /// Caller-supplied `output_dir` override from `introspect_server`, exactly as received
-    /// (already validated as syntactically safe - relative, no `..` - but not yet confinement-
-    /// checked against the filesystem). `None` when the default `{server_id}` directory was
-    /// used.
-    ///
-    /// `save_categorized_tools` derives the real export target fresh from this and
-    /// [`Self::server_id`] immediately before writing anything - see
-    /// `crate::output_dir::resolve_output_dir`.
-    pub output_dir_override: Option<PathBuf>,
 
     /// Session creation time
     pub created_at: Timestamp,
@@ -461,7 +414,6 @@ impl PendingGeneration {
     /// use mcp_execution_server::clock::SystemClock;
     /// use mcp_execution_core::{ServerId, ServerConfig};
     /// use mcp_execution_introspector::ServerInfo;
-    /// use std::path::PathBuf;
     ///
     /// # fn example(server_info: ServerInfo) {
     /// let server_id = ServerId::new("github").unwrap();
@@ -475,7 +427,6 @@ impl PendingGeneration {
     ///     server_id,
     ///     server_info,
     ///     config,
-    ///     None,
     ///     &SystemClock,
     /// );
     /// # }
@@ -485,7 +436,6 @@ impl PendingGeneration {
         server_id: ServerId,
         server_info: ServerInfo,
         config: ServerConfig,
-        output_dir_override: Option<PathBuf>,
         clock: &dyn Clock,
     ) -> Self {
         let now = clock.now();
@@ -493,7 +443,6 @@ impl PendingGeneration {
             server_id,
             server_info,
             config,
-            output_dir_override,
             created_at: now,
             expires_at: now + SignedDuration::from_mins(Self::DEFAULT_TIMEOUT_MINUTES),
         }
@@ -514,7 +463,6 @@ impl PendingGeneration {
     ///     ServerId::new("test").unwrap(),
     ///     server_info,
     ///     ServerConfig::builder().command("echo".to_string()).build().unwrap(),
-    ///     None,
     ///     &SystemClock,
     /// );
     ///
@@ -610,7 +558,6 @@ mod tests {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
-            output_dir: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -622,7 +569,6 @@ mod tests {
             command: _,
             args: _,
             env: _,
-            output_dir: _,
             connect_timeout_secs: _,
             discover_timeout_secs: _,
         } = params;
@@ -680,6 +626,16 @@ mod tests {
         );
     }
 
+    /// Issue #799: a package outside the server's own directory is invisible to the other tools,
+    /// so the schema offers no way to choose one.
+    #[test]
+    fn test_introspect_server_params_schema_declares_no_output_dir() {
+        let schema = schemars::schema_for!(IntrospectServerParams);
+        let props = schema.get("properties").unwrap().as_object().unwrap();
+
+        assert!(!props.contains_key("output_dir"), "{props:?}");
+    }
+
     // Test helpers
     fn create_test_pending() -> PendingGeneration {
         create_test_pending_with_clock(&SystemClock)
@@ -710,6 +666,6 @@ mod tests {
             .build()
             .unwrap();
 
-        PendingGeneration::new(server_id, server_info, config, None, clock)
+        PendingGeneration::new(server_id, server_info, config, clock)
     }
 }

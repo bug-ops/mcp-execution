@@ -125,7 +125,7 @@ pub struct RunArgs {
     #[arg(long, requires = "dry_run")]
     pub policy: Option<PathBuf>,
 
-    /// Narrow file, process and (Node 25+) network access of the script (Windows: Node.js below 25)
+    /// Narrow file, process and (Node 26+) network access of the script (Windows: Node.js 24 only)
     #[arg(long)]
     pub restrict: bool,
 

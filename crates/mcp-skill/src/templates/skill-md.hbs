@@ -23,7 +23,7 @@ Skill for the `{{server_id}}` MCP server ({{tool_count_text}}).
 ### {{display_name}} ({{tool_count_text}})
 
 {{#each tools}}
-- `{{{typescript_name}}}` — {{{description}}}
+- `{{{typescript_name}}}`{{#if mcp_name}} (MCP name `{{{mcp_name}}}`){{/if}} — {{{description}}}
 {{/each}}
 {{#if more_tools}}
 - and {{more_tools}} more

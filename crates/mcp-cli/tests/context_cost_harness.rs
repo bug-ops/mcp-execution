@@ -7,7 +7,7 @@
 //! so the figures prove only these scenarios, not the cost of writing a script, turn overhead or
 //! prompt caching. Tokens are bytes/4, an estimate (ADR-562); bytes are always printed.
 //!
-//! Requires the `test-fixtures` feature (implied by `--all-features`) and Node.js 22.18+.
+//! Requires the `test-fixtures` feature (implied by `--all-features`) and Node.js 24.7+.
 //! Run with `--no-capture` to see the table.
 
 #![cfg(feature = "test-fixtures")]

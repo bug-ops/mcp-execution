@@ -1,8 +1,10 @@
 //! Virtual filesystem for MCP tools.
 //!
-//! Provides an in-memory, read-only virtual filesystem for storing and
-//! accessing generated MCP tool definitions. Files are organized in a
-//! hierarchical structure like `/mcp-tools/servers/<server-id>/...`.
+//! Provides an in-memory virtual filesystem for storing and accessing
+//! generated MCP tool definitions, and for exporting them to disk. It is filled
+//! through [`FilesBuilder`] or [`FileSystem::add_file`], and [`FileSystem::clear`]
+//! empties it. Files are organized in a hierarchical structure like
+//! `/mcp-tools/servers/<server-id>/...`.
 //!
 //! # Features
 //!
@@ -79,5 +81,10 @@ pub mod types;
 
 // Re-export main types
 pub use builder::FilesBuilder;
-pub use filesystem::{ExportOptions, FileSystem};
+pub use filesystem::{ExportOptions, FileSystem, ReplacePolicy};
 pub use types::{FileEntry, FilePath, FilesError, FilesResourceKind, Result};
+
+/// Compiles the README examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -135,7 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Features
 
-- **Official SDK**: Uses [rmcp](https://docs.rs/rmcp) 3.12 for MCP communication (handshake requests protocol 2026-07-28)
+- **Official SDK**: Uses [rmcp](https://docs.rs/rmcp) 3.16 for MCP communication (handshake requests protocol 2026-07-28)
 - **Tool Discovery**: Extract all tools from any MCP server
 - **Schema Extraction**: Get JSON schemas for tool parameters
 - **Capability Detection**: Discover tools, resources, prompts support
