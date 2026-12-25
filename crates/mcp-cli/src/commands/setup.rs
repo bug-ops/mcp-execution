@@ -6,7 +6,9 @@
 //! - Verifies generated files are executable
 //! - Provides helpful error messages and suggestions
 
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 #[cfg(unix)]
 use mcp_execution_core::counted;
