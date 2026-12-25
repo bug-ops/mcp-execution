@@ -419,8 +419,7 @@ async fn validate_command(server_name: String, output_format: OutputFormat) -> R
         McpTransport::Stdio {
             command: bin_command,
             ..
-        } => (!check_command_exists(bin_command))
-            .then(|| format!("Command '{bin_command}' not found in PATH")),
+        } => (!check_command_exists(bin_command)).then(|| command_precheck_message(bin_command)),
         McpTransport::Http { url, .. } | McpTransport::Sse { url, .. } => {
             (!url_well_formed(url)).then(|| url_precheck_message(url))
         }
@@ -545,6 +544,19 @@ fn url_precheck_message(url: &str) -> String {
         "URL '{:?}' is not well-formed (expected http:// or https:// with a host)",
         RedactedUrl(url)
     )
+}
+
+/// Why [`check_command_exists`] rejected `command`: `PATH` is searched only for a bare name, so a
+/// command with a path separator is reported as the file it names.
+fn command_precheck_message(command: &str) -> String {
+    if command.chars().any(std::path::is_separator) {
+        format!(
+            "Command '{}' does not exist or is not an executable file",
+            sanitize_path_for_error(Path::new(command))
+        )
+    } else {
+        format!("Command '{command}' not found in PATH")
+    }
 }
 
 /// Returns `true` if the given command binary is available in PATH.
@@ -757,6 +769,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "https://api.example.com/mcp".to_string(),
                 headers: HashMap::default(),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -774,6 +787,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: format!("https://user:{secret}@api.example.com/mcp?token={secret}"),
                 headers: HashMap::default(),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -792,6 +806,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "not-a-url".to_string(),
                 headers: HashMap::default(),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -825,6 +840,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "http://127.0.0.1:1/mcp".to_string(),
                 headers: HashMap::default(),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -866,6 +882,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "not-a-url".to_string(),
                 headers: HashMap::default(),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -879,6 +896,7 @@ mod tests {
             transport: McpTransport::Sse {
                 url: "ftp://example.com".to_string(),
                 headers: HashMap::default(),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -947,6 +965,22 @@ mod tests {
     #[test]
     fn test_url_well_formed_empty_string() {
         assert!(!url_well_formed(""));
+    }
+
+    #[test]
+    fn command_precheck_message_blames_path_only_for_a_bare_name() {
+        assert_eq!(
+            command_precheck_message("no-such-tool"),
+            "Command 'no-such-tool' not found in PATH"
+        );
+        for command in ["/nonexistent/x", "./tool", "bin/tool"] {
+            let message = command_precheck_message(command);
+            assert!(
+                message.ends_with("does not exist or is not an executable file"),
+                "{message}"
+            );
+            assert!(!message.contains("PATH"), "{message}");
+        }
     }
 
     #[test]

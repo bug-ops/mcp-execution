@@ -221,9 +221,7 @@ pub(super) async fn capped_stdout(mut command: Command) -> Result<Vec<u8>, Captu
         .stderr(Stdio::null());
     let mut tree = ProcessTree::spawn(&mut command).map_err(CaptureError::Start)?;
     let stdout = tree
-        .child_mut()
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| CaptureError::Read(std::io::Error::other("stdout is not piped")))?;
     let mut output = Vec::new();
     // Concurrently: `wait` stops what the leader left behind, which may hold the pipe open, and

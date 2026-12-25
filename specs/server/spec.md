@@ -183,8 +183,13 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
 ### `save_categorized_tools`
 
 `SaveCategorizedToolsParams { session_id: Uuid, categorized_tools: Vec<CategorizedTool> }`
-→ `SaveCategorizedToolsResult { files_generated, output_dir, categories: HashMap<String,usize> }`, returned only when
-the whole package was written; a failure is an MCP error (#823).
+→ `SaveCategorizedToolsResult { files_generated, output_dir, categories: HashMap<String,usize>, warnings: Vec<String> }`,
+returned only when the whole package was written; a failure is an MCP error (#823).
+
+`warnings` is always present. It holds one entry only when the server lists no tools and
+`~/.claude/skills/{server_id}/SKILL.md` exists: the stale-skill warning of `mcp_execution_skill::stale_skill`
+([[../skill/spec]] §8a, #851), as `generate` prints it. The check runs after the export, so a skills directory that
+cannot be resolved is logged at `warn` and does not fail the call.
 
 1. `state.take_if(session_id, validate)` — validates in place and consumes the session
    only if `validate` succeeds, without ever deep-cloning it (issue #378; see
@@ -384,7 +389,9 @@ example behind an unreadable parent) is an `internal_error` naming the redacted 
 (#841). A missing
 server directory or scan failure (`MissingMetadata`/`UnsupportedSchema`/
 `StaleMetadata`) is reported as `invalid_params` (caller's fault: "run
-`generate` first"), not `internal_error`.
+`generate` first"), not `internal_error`. Every other scan failure is an `internal_error` whose message walks the
+`source()` chain, since `ScanError`'s `Display` leaves the cause out (#852); `save_skill` does the same for an
+output path that cannot be resolved or created.
 
 When `servers_dir` is given, the returned `generation_prompt` names it (the catalog path and
 `run --servers-dir '<dir>' script.ts`, [[../skill/spec]] §6, #715) by its absolute path (`std::path::absolute` of the
@@ -744,13 +751,17 @@ holds it for the life of the process, replacing an inherited `SIG_IGN`, so that 
 works. A failed registration is logged at `warn` and the server continues. The regression test is meaningful on
 Linux, where the async runtime does not install its own SIGCHLD handler.
 
-**Termination signals (#802).** On Unix the server subscribes to SIGINT and SIGTERM before it serves and waits for them
-on a thread with a runtime of its own, so a log write to a standard error nobody reads cannot hold back the signal, even
-with a single worker. On either one it stops serving and shuts the runtime down with a 500 ms bound (the blocked read of stdin never returns), which drops
-every request in flight and so kills the server it is introspecting, then exits 130 or 143. No response is sent for
-the dropped requests. A failed registration fails the start. Unlike `run`, a SIGINT ignored at startup is not left
-ignored. Nothing is logged on this path. Only the direct child is killed, and a request whose task is itself blocked in
-such a write is not dropped. Windows keeps the default console-event behaviour.
+**Termination signals (#802, #853, #855).** On Unix the server subscribes to SIGINT, SIGTERM, SIGHUP and SIGQUIT
+before it serves and waits for them on a thread with a runtime of its own, so a log write to a standard error nobody
+reads cannot hold back the signal, even with a single worker. A SIGHUP or SIGQUIT that was ignored at startup
+(`nohup`) is not subscribed and stays ignored; the disposition is read with a `sigaction` query before any handler of
+ours exists. SIGINT is handled even when it was inherited as ignored. On a signal the server stops serving and shuts
+the runtime down with a 500 ms bound (the blocked read of stdin never returns), which drops every request in flight
+and with it the process tree of the server it is introspecting. It then kills the process group of every server still
+running (`kill_spawned_processes`, so a request that was not dropped, for example one blocked in a log write, leaves
+nothing behind) and exits 130, 143, 129 or 131. No response is sent for the dropped requests. A failed registration
+fails the start. Nothing is logged on this path. A descendant that started its own session or process group is not
+killed on Unix. Windows keeps the default console-event behaviour.
 
 `StateError`: `AtCapacity { limit }`, `MemoryBudgetExceeded { limit }`.
 
@@ -772,7 +783,7 @@ environment's fault — I/O failure, task join error, serialization failure).
   `mcp-codegen::PackageGenerator`, `mcp-files::FilesBuilder`/
   `FileSystem`, `mcp-skill::{scan_tools_directory, build_skill_context,
   resolve_skill_output_path, extract_skill_metadata,
-  MAX_TOOL_FILES}`, `mcp-core::{ServerConfig, ServerId,
+  stale_skill, MAX_TOOL_FILES}`, `mcp-core::{ServerConfig, ServerId,
   sanitize_path_for_error, ServerSlug, ServerIdSlugError,
   untrusted::*, confinement::{ConfinementError,
   resolve_confined_path, resolve_confined_existing}}` (the `confinement::*`

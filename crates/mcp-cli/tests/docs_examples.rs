@@ -12,15 +12,16 @@
 #[cfg(feature = "test-fixtures")]
 mod common;
 mod package;
+#[path = "common/shell.rs"]
+mod shell;
 
 use std::assert_matches;
 use std::fs;
-use std::iter::Peekable;
 use std::path::{Path, PathBuf};
-use std::str::Chars;
 
 use clap::Parser as _;
 use serde_json::{Map, Value};
+use shell::{Token, Word, tokenize};
 
 /// Tools of the generated `github` fixture: the names the documents call or import.
 const GITHUB_TOOLS: &[&str] = &[
@@ -310,132 +311,6 @@ fn fences(text: &str) -> Vec<Fence> {
         }
     }
     found
-}
-
-/// One shell word and whether it was written as a single `'...'` literal.
-#[derive(Debug, PartialEq, Eq)]
-struct Word {
-    text: String,
-    single_quoted: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Token {
-    Word(Word),
-    /// `|`, `||`, `&&`, `;` or `&`.
-    Separator,
-    /// `>`, `>>`, `<`, `&>`; the word that follows is the target.
-    Redirect,
-}
-
-fn read_word(chars: &mut Peekable<Chars<'_>>) -> Result<Word, String> {
-    let mut text = String::new();
-    let mut single_segments = 0;
-    let mut other = false;
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() || matches!(c, '|' | '&' | ';' | '<' | '>') {
-            break;
-        }
-        chars.next();
-        match c {
-            '\'' => {
-                single_segments += 1;
-                loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(ch) => text.push(ch),
-                        None => return Err("unterminated single quote".to_owned()),
-                    }
-                }
-            }
-            '"' => {
-                other = true;
-                loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') => match chars.next() {
-                            Some(ch @ ('"' | '\\' | '$' | '`')) => text.push(ch),
-                            Some(ch) => {
-                                text.push('\\');
-                                text.push(ch);
-                            }
-                            None => return Err("unterminated double quote".to_owned()),
-                        },
-                        Some(ch) => text.push(ch),
-                        None => return Err("unterminated double quote".to_owned()),
-                    }
-                }
-            }
-            '\\' => {
-                other = true;
-                text.push(chars.next().ok_or("dangling backslash")?);
-            }
-            _ => {
-                other = true;
-                text.push(c);
-            }
-        }
-    }
-    Ok(Word {
-        text,
-        single_quoted: single_segments == 1 && !other,
-    })
-}
-
-fn tokenize(line: &str) -> Result<Vec<Token>, String> {
-    let mut chars = line.chars().peekable();
-    let mut tokens = Vec::new();
-    while let Some(&c) = chars.peek() {
-        match c {
-            c if c.is_whitespace() => {
-                chars.next();
-            }
-            '#' => break,
-            '|' | ';' => {
-                chars.next();
-                if c == '|' && chars.peek() == Some(&'|') {
-                    chars.next();
-                }
-                tokens.push(Token::Separator);
-            }
-            '&' => {
-                chars.next();
-                match chars.peek() {
-                    Some('&') => {
-                        chars.next();
-                        tokens.push(Token::Separator);
-                    }
-                    Some('>') => {
-                        chars.next();
-                        if chars.peek() == Some(&'>') {
-                            chars.next();
-                        }
-                        tokens.push(Token::Redirect);
-                    }
-                    _ => tokens.push(Token::Separator),
-                }
-            }
-            '<' | '>' => {
-                chars.next();
-                if c == '>' && chars.peek() == Some(&'>') {
-                    chars.next();
-                }
-                if chars.peek() == Some(&'&') {
-                    chars.next();
-                }
-                tokens.push(Token::Redirect);
-            }
-            _ => {
-                let word = read_word(&mut chars)?;
-                let is_fd = !word.text.is_empty() && word.text.bytes().all(|b| b.is_ascii_digit());
-                if is_fd && matches!(chars.peek(), Some('<' | '>')) {
-                    continue;
-                }
-                tokens.push(Token::Word(word));
-            }
-        }
-    }
-    Ok(tokens)
 }
 
 /// Splits one shell line into its simple commands: separators end a command, a redirect drops

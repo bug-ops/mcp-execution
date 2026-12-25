@@ -30,6 +30,7 @@ use tokio::io::AsyncReadExt as _;
 
 use super::common::{ServersDir, SkillsDir, refuse_inside_run};
 use crate::formatters::format_output;
+use crate::runner::CANCEL_GRACE;
 use crate::runtime::budget::OutputBudget;
 use crate::runtime::dirs::{RunId, RuntimeDirs, ensure_private_dir};
 use crate::runtime::exec::{
@@ -510,6 +511,61 @@ fn write_all(text: &str, mut sink: impl std::io::Write) -> Result<()> {
     Ok(())
 }
 
+/// How a write that raced the stop signals ended.
+#[derive(Debug)]
+enum Written {
+    /// No stop signal arrived: the write's own result.
+    Done(Result<()>),
+    /// A signal arrived before or during the write, which may have been abandoned.
+    Stopped(RunnerSignal),
+}
+
+impl Written {
+    /// `code` for a completed write, the signal's exit code for a stopped run.
+    fn exit_or(self, code: ExitCode) -> Result<ExitCode> {
+        match self {
+            Self::Done(result) => result.map(|()| code),
+            Self::Stopped(signal) => Ok(signal.exit_code()),
+        }
+    }
+}
+
+/// Runs the blocking `write` off the runner task, so that a full pipe nobody reads cannot keep a
+/// stop signal from ending the run.
+///
+/// Without a signal it waits for the write without a bound. After one, `earlier` or received
+/// meanwhile, the write gets `grace` and a further signal ends the wait at once; its
+/// error is then only logged, so the cancel exit code is never lost.
+async fn write_or_stop(
+    write: impl FnOnce() -> Result<()> + Send + 'static,
+    termination: &mut Termination,
+    earlier: Option<RunnerSignal>,
+    grace: Duration,
+) -> Written {
+    let mut writing = tokio::task::spawn_blocking(write)
+        .map(|joined| joined.map_err(anyhow::Error::from).flatten());
+    let signal = if let Some(signal) = earlier {
+        signal
+    } else {
+        tokio::select! {
+            biased;
+            signal = termination.recv() => signal,
+            result = &mut writing => return Written::Done(result),
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = termination.recv() => {}
+        // Nothing is logged on the timeout: the blocked write may hold the lock of stderr.
+        finished = tokio::time::timeout(grace, writing) => {
+            if let Ok(Err(error)) = finished {
+                tracing::debug!("could not write the cancelled run's output: {error:#}");
+            }
+        }
+    }
+    Written::Stopped(signal)
+}
+
 async fn build_report(
     token: RunToken,
     outcome: ProcessOutcome,
@@ -572,7 +628,7 @@ pub async fn run(args: RunArgs, format: OutputFormat) -> Result<ExitCode> {
         biased;
         signal = termination.recv() => {
             remove_scratch(&dirs.run_dir(&run_id)).await;
-            return Ok(cancelled_exit(signal, "the script was not read"));
+            return Ok(cancelled_exit(signal, "the script was not read", &mut termination).await);
         }
         prepared = prepare_script(&args, &dirs, &run_id) => prepared?,
     };
@@ -623,15 +679,21 @@ async fn save_if_planned(save_plan: Option<SavePlan>, report: &mut RunReport) ->
 
 /// Reports a cancellation and returns its exit code.
 ///
-/// A failed stderr write is only logged: a cancel path must always end in `Ok(exit code)`, or the
-/// runtime would wait for the uncancellable stdin read instead of exiting.
-fn cancelled_exit(signal: RunnerSignal, note: &str) -> ExitCode {
-    if let Err(error) = write_all(
-        &format!("run cancelled by {signal}; {note}\n"),
-        std::io::stderr(),
-    ) {
-        tracing::debug!("could not write the cancel notice: {error:#}");
-    }
+/// A failed or blocked stderr write does not change the result: a cancel path must always end in
+/// `Ok(exit code)`, or the runtime would wait for the uncancellable stdin read instead of exiting.
+async fn cancelled_exit(
+    signal: RunnerSignal,
+    note: &str,
+    termination: &mut Termination,
+) -> ExitCode {
+    let notice = format!("run cancelled by {signal}; {note}\n");
+    write_or_stop(
+        move || write_all(&notice, std::io::stderr()),
+        termination,
+        Some(signal),
+        CANCEL_GRACE,
+    )
+    .await;
     signal.exit_code()
 }
 
@@ -675,22 +737,51 @@ async fn wrap_up(
     RunCallReport::default()
 }
 
-/// Prints the finished run's report. After a cancellation a write error (e.g. a closed pipe) is
-/// only logged, so the cancel exit code is never lost.
+/// Prints the finished run's report.
 fn emit_report(report: &RunReport, exit_code: ExitCode, format: OutputFormat) -> Result<()> {
-    let written = if format == OutputFormat::Json {
-        render_json(report, exit_code)
-            .and_then(|json| write_all(&format!("{json}\n"), std::io::stdout()))
+    if format == OutputFormat::Json {
+        let json = render_json(report, exit_code)?;
+        write_all(&format!("{json}\n"), std::io::stdout())
     } else {
         let (stdout, stderr) = render_text(report);
-        write_all(&stdout, std::io::stdout()).and_then(|()| write_all(&stderr, std::io::stderr()))
-    };
-    match (written, report.status) {
-        (Err(error), ScriptStatus::Cancelled(_)) => {
-            tracing::debug!("could not write the cancelled run's report: {error:#}");
-            Ok(())
+        write_all(&stdout, std::io::stdout())?;
+        write_all(&stderr, std::io::stderr())
+    }
+}
+
+/// The `--typecheck` step; an exit code ends the run without starting the script.
+async fn check_types(
+    script: &PreparedScript,
+    servers_dir: &Path,
+    notices: &mut Vec<String>,
+    termination: &mut Termination,
+) -> Result<Option<ExitCode>> {
+    let checked = tokio::select! {
+        biased;
+        signal = termination.recv() => {
+            let code = cancelled_exit(signal, "the script was not started", termination).await;
+            return Ok(Some(code));
         }
-        (written, _) => written,
+        checked = typecheck(&script.path, servers_dir, &script.run_dir) => checked?,
+    };
+    match checked {
+        TypecheckOutcome::Passed => Ok(None),
+        TypecheckOutcome::Skipped { reason } => {
+            notices.push(format!("typecheck skipped: {reason}"));
+            Ok(None)
+        }
+        TypecheckOutcome::Failed { diagnostics } => {
+            let text = format!("{diagnostics}type check failed; the script was not run\n");
+            write_or_stop(
+                move || write_all(&text, std::io::stderr()),
+                termination,
+                None,
+                CANCEL_GRACE,
+            )
+            .await
+            .exit_or(ExitCode::INVALID_INPUT)
+            .map(Some)
+        }
     }
 }
 
@@ -707,7 +798,7 @@ async fn execute(
     let node = tokio::select! {
         biased;
         signal = termination.recv() => {
-            return Ok(cancelled_exit(signal, "the script was not started"));
+            return Ok(cancelled_exit(signal, "the script was not started", termination).await);
         }
         checked = check_node() => checked?,
     };
@@ -727,34 +818,26 @@ async fn execute(
     };
 
     let mut notices = Vec::new();
-    if args.typecheck {
-        let checked = tokio::select! {
-            biased;
-            signal = termination.recv() => {
-                return Ok(cancelled_exit(signal, "the script was not started"));
-            }
-            checked = typecheck(&script.path, servers_dir, &script.run_dir) => checked?,
-        };
-        match checked {
-            TypecheckOutcome::Passed => {}
-            TypecheckOutcome::Skipped { reason } => {
-                notices.push(format!("typecheck skipped: {reason}"));
-            }
-            TypecheckOutcome::Failed { diagnostics } => {
-                let summary = "type check failed; the script was not run\n";
-                write_all(&format!("{diagnostics}{summary}"), std::io::stderr())?;
-                return Ok(ExitCode::INVALID_INPUT);
-            }
-        }
+    if args.typecheck
+        && let Some(code) = check_types(script, servers_dir, &mut notices, termination).await?
+    {
+        return Ok(code);
     }
 
     if let Some(signal) = termination.recv().now_or_never() {
-        return Ok(cancelled_exit(signal, "the script was not started"));
+        return Ok(cancelled_exit(signal, "the script was not started", termination).await);
     }
 
     let token = RunToken::generate();
     if format != OutputFormat::Json {
-        write_all(&format!("{}\n", token.anchor_line()), std::io::stdout())?;
+        let anchor = format!("{}\n", token.anchor_line());
+        let write = move || write_all(&anchor, std::io::stdout());
+        match write_or_stop(write, termination, None, CANCEL_GRACE).await {
+            Written::Done(result) => result?,
+            Written::Stopped(signal) => {
+                return Ok(cancelled_exit(signal, "the script was not started", termination).await);
+            }
+        }
     }
     let spec = ScriptProcess {
         script: script.path.clone(),
@@ -791,8 +874,14 @@ async fn execute(
     .await;
 
     let exit_code = save_if_planned(save_plan, &mut report).await;
-    emit_report(&report, exit_code, format)?;
-    Ok(exit_code)
+    let cancelled = match report.status {
+        ScriptStatus::Cancelled(signal) => Some(signal),
+        ScriptStatus::Exit(_) | ScriptStatus::Signal(_) | ScriptStatus::TimedOut => None,
+    };
+    let write = move || emit_report(&report, exit_code, format);
+    write_or_stop(write, termination, cancelled, CANCEL_GRACE)
+        .await
+        .exit_or(exit_code)
 }
 
 #[cfg(test)]
@@ -901,6 +990,70 @@ mod tests {
             journal_summary: Some("summary".to_string()),
             dry_run_report: None,
         }
+    }
+
+    #[tokio::test]
+    async fn an_unsignalled_write_returns_its_own_result() {
+        let mut termination = Termination::install();
+
+        let write = || anyhow::bail!("closed pipe");
+
+        let written = write_or_stop(write, &mut termination, None, CANCEL_GRACE).await;
+
+        let error = written.exit_or(ExitCode::SUCCESS).unwrap_err();
+        assert_eq!(error.to_string(), "closed pipe");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_write_of_a_cancelled_run_is_abandoned_after_the_grace() {
+        let mut termination = Termination::install();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let write = move || Ok(blocked.recv()?);
+
+        let earlier = Some(RunnerSignal::Terminate);
+        let written = write_or_stop(write, &mut termination, earlier, CANCEL_GRACE).await;
+
+        // The runtime's shutdown would otherwise wait for the blocked thread.
+        release.send(()).unwrap();
+        assert_eq!(
+            written.exit_or(ExitCode::SUCCESS).unwrap(),
+            ExitCode::TERMINATED
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_further_signal_cuts_the_grace_of_a_blocked_write() {
+        use crate::runtime::signal::raise_sigterm;
+
+        if !process_per_test("a_further_signal_cuts_the_grace_of_a_blocked_write") {
+            return;
+        }
+
+        let mut termination = Termination::install();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let write = move || Ok(blocked.recv()?);
+        raise_sigterm();
+        // Signals coalesce, so the second one is raised only after the first was consumed.
+        let second = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            raise_sigterm();
+        });
+        let grace = Duration::from_secs(60);
+
+        let written = tokio::time::timeout(
+            Duration::from_secs(10),
+            write_or_stop(write, &mut termination, None, grace),
+        )
+        .await
+        .expect("the second signal ends the wait");
+
+        release.send(()).unwrap();
+        second.await.unwrap();
+        assert_eq!(
+            written.exit_or(ExitCode::SUCCESS).unwrap(),
+            ExitCode::TERMINATED
+        );
     }
 
     #[tokio::test]

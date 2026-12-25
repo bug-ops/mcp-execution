@@ -45,23 +45,31 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+mod http_client;
+mod process_tree;
+#[cfg(unix)]
+mod server_stderr;
 mod session;
 
 // Shared with `mcp-execution-server`'s request stream; not part of this crate's API.
 #[doc(hidden)]
 pub use codec::{DecodedFrame, RecoveringCodec};
+// Shared with the binaries and the CLI's script runner; not part of this crate's API.
+#[doc(hidden)]
+pub use process_tree::{ProcessTree, kill_spawned_processes};
 pub use session::{CallTimeout, ServerText, Session, ToolCall, ToolCallOutcome};
 
 use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
 use http::{HeaderName, HeaderValue};
+use http_client::{CheckedHttpClient, HandshakeError, build_http_client};
 use mcp_execution_core::annotations::{AnnotationTitle, Hint, ToolAnnotations};
 use mcp_execution_core::helper_protocol::MAX_RESPONSE_LINE_BYTES;
 use mcp_execution_core::provenance::ToolDigestEntry;
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
 use mcp_execution_core::{
-    Error, ResourceKind, Result, ServerConfig, ServerId, ToolName, Transport, counted,
-    validate_server_config,
+    Error, KeyExchangePolicy, ResourceKind, Result, ServerConfig, ServerId, ToolName, Transport,
+    counted, validate_server_config,
 };
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
@@ -77,7 +85,6 @@ use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::AsyncRead;
-use tokio::process::Child;
 use tokio_util::codec::{FramedRead, FramedWrite};
 use url::{Host, Url};
 
@@ -734,23 +741,14 @@ struct DiscoveryResult {
     hints: ListingHints,
 }
 
-/// Spawns the MCP server subprocess used for a single introspection
-/// round-trip, with piped stdin/stdout so it can be driven over stdio.
+/// Spawns the MCP server subprocess of a stdio transport, with piped stdin/stdout so it can
+/// be driven over stdio.
 ///
-/// The caller owns the returned [`Child`] for its full lifetime and is
-/// responsible for terminating it (e.g. via [`Child::kill`]) once
-/// introspection completes; this crate does not keep the process alive for
-/// later tool invocation.
-///
-/// `kill_on_drop(true)` is set as a backstop for the case where the
-/// `discover_via_stdio_process` future itself is dropped before it reaches
-/// its own explicit [`Child::kill`] call - e.g. a caller racing discovery
-/// against a cancellation signal via `tokio::select!`, which drops the
-/// losing future (and everything it owns, including `child`) without ever
-/// running the rest of its body. Unlike rmcp's `TokioChildProcess` cleanup
-/// (a `tokio::spawn`-ed background task that a short-lived runtime can starve,
-/// per issue #132), tokio's own `kill_on_drop` sends the kill signal
-/// synchronously inside `Drop`, so it fires reliably even then.
+/// The returned [`ProcessTree`] stops the server and everything it started when dropped. That
+/// covers the case where the future owning it is dropped half way, e.g. a caller racing
+/// discovery against a cancellation signal via `tokio::select!`. Unlike rmcp's
+/// `TokioChildProcess` cleanup (a `tokio::spawn`-ed background task that a short-lived runtime
+/// can starve, per issue #132), the kill is sent synchronously inside `Drop`.
 ///
 /// # Errors
 ///
@@ -760,7 +758,7 @@ pub(crate) fn spawn_introspection_child(
     server_id: &ServerId,
     command: &str,
     config: &ServerConfig,
-) -> Result<Child> {
+) -> Result<ProcessTree> {
     // `command` comes from the caller's `Transport::Stdio { command, .. }` destructure, so a
     // missing command is unrepresentable here — no `config.command().unwrap_or_default()`
     // fallback (and its empty-string sentinel) needed.
@@ -772,9 +770,11 @@ pub(crate) fn spawn_introspection_child(
     }
     command.stdin(Stdio::piped());
     command.stdout(Stdio::piped());
-    command.kill_on_drop(true);
+    #[cfg(unix)]
+    server_stderr::forward_on_tostop_terminal(&mut command);
 
-    command.spawn().map_err(|e| Error::ConnectionFailed {
+    // `command` is dropped on return, which closes this process's end of a forwarding pipe.
+    ProcessTree::spawn(&mut command).map_err(|e| Error::ConnectionFailed {
         server: server_id.clone(),
         source: Box::new(e),
     })
@@ -787,13 +787,13 @@ pub(crate) fn spawn_introspection_child(
 /// Returns [`Error::ConnectionFailed`] if either pipe was not captured.
 pub(crate) fn take_child_stdio(
     server_id: &ServerId,
-    child: &mut Child,
+    child: &mut ProcessTree,
 ) -> Result<(tokio::process::ChildStdout, tokio::process::ChildStdin)> {
-    let stdout = child.stdout.take().ok_or_else(|| Error::ConnectionFailed {
+    let stdout = child.take_stdout().ok_or_else(|| Error::ConnectionFailed {
         server: server_id.clone(),
         source: Box::new(std::io::Error::other("child stdout was not captured")),
     })?;
-    let stdin = child.stdin.take().ok_or_else(|| Error::ConnectionFailed {
+    let stdin = child.take_stdin().ok_or_else(|| Error::ConnectionFailed {
         server: server_id.clone(),
         source: Box::new(std::io::Error::other("child stdin was not captured")),
     })?;
@@ -817,13 +817,9 @@ async fn discover_via_stdio_process(
 
     let discovery = discover_via_stdio(server_id, config, stdio).await;
 
-    // The child process is spawned solely for this discovery round-trip, so it
-    // must be reaped here regardless of outcome. We deliberately kill it
-    // ourselves rather than relying on rmcp's `TokioChildProcess`, whose cleanup
-    // is a `tokio::spawn`-ed background task in `Drop`: under a short-lived
-    // runtime (e.g. `#[tokio::test]`) that task can be starved before it ever
-    // runs, leaking the process (issue #132).
-    if let Err(kill_err) = child.kill().await {
+    // The server is spawned solely for this discovery round-trip, so its tree is stopped and
+    // the leader reaped here, regardless of outcome.
+    if let Err(kill_err) = child.kill_and_wait().await {
         tracing::warn!(
             "failed to terminate introspection child process for {server_id}: {kill_err}"
         );
@@ -1241,11 +1237,16 @@ pub(crate) async fn connect_http_client(
         );
     }
 
-    // Type parameter inferred as `reqwest::Client`: `StreamableHttpClientTransportConfig`'s
-    // `from_config` is an inherent method defined only on that one specialization of
-    // `StreamableHttpClientTransport<C>`, so this crate does not need to depend on `reqwest`
-    // directly or name `reqwest::Client` to select it.
-    let transport = StreamableHttpClientTransport::from_config(
+    let policy = match config.transport() {
+        Transport::Http { key_exchange, .. } | Transport::Sse { key_exchange, .. } => *key_exchange,
+        _ => KeyExchangePolicy::default(),
+    };
+    let client = build_http_client(policy, None).map_err(|source| Error::ConnectionFailed {
+        server: server_id.clone(),
+        source,
+    })?;
+    let transport = StreamableHttpClientTransport::with_client(
+        CheckedHttpClient::new(client),
         StreamableHttpClientTransportConfig::with_uri(url)
             .custom_headers(custom_headers)
             .max_sse_event_size(HTTP_MAX_SSE_EVENT_SIZE)
@@ -1257,7 +1258,8 @@ pub(crate) async fn connect_http_client(
     // triggers `WorkerTransport`'s drop guard, cancelling the worker task; a cancelled worker
     // cannot itself issue a session-DELETE request, so no explicit disconnect happens on this path —
     // the server-side session simply expires on its own timeout instead.
-    connect_bounded(server_id, config, ().serve(transport)).await
+    let handshake = async { ().serve(transport).await.map_err(HandshakeError::from) };
+    connect_bounded(server_id, config, handshake).await
 }
 
 /// Returns the names of the request headers that would cross the network in clear text:

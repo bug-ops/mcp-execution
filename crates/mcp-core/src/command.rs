@@ -35,7 +35,7 @@
 //! assert!(err.is_security_error());
 //! ```
 
-use crate::{Error, Result, ServerConfig, Transport};
+use crate::{Error, KeyExchangePolicy, Result, ServerConfig, Transport};
 use std::path::Path;
 use std::time::Duration;
 
@@ -259,6 +259,7 @@ const ENV_NAME_CHARSET_DESC: &str = "[A-Za-z_][A-Za-z0-9_]*";
 /// - URL is missing for Http/Sse transport
 /// - `connect_timeout` or `discover_timeout` is zero
 /// - `connect_timeout` or `discover_timeout` exceeds `MAX_TIMEOUT` (600s)
+/// - `key_exchange` requires a hybrid group for a URL that is not `https`
 ///
 /// # Examples
 ///
@@ -316,9 +317,19 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<()> {
             validate_stdio_size_bounds(command, args, env)?;
             validate_stdio_config(command, args, env)?;
         }
-        Transport::Http { url, headers } | Transport::Sse { url, headers } => {
+        Transport::Http {
+            url,
+            headers,
+            key_exchange,
+        }
+        | Transport::Sse {
+            url,
+            headers,
+            key_exchange,
+        } => {
             validate_network_size_bounds(url, headers)?;
             validate_network_config(url, headers)?;
+            validate_key_exchange(url, *key_exchange)?;
         }
     }
 
@@ -525,6 +536,20 @@ fn validate_network_config(
     }
 
     Ok(())
+}
+
+/// Rejects a required hybrid key exchange for a URL that has no TLS to carry it.
+fn validate_key_exchange(url: &str, policy: KeyExchangePolicy) -> Result<()> {
+    let https = url
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    match policy {
+        KeyExchangePolicy::RequireHybrid if !https => Err(Error::ValidationError {
+            field: "key_exchange".to_string(),
+            reason: "a required hybrid key exchange needs an https URL".to_string(),
+        }),
+        KeyExchangePolicy::RequireHybrid | KeyExchangePolicy::PreferHybrid => Ok(()),
+    }
 }
 
 /// Validates that a URL uses the `http://` or `https://` scheme.

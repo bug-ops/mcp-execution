@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::io::{self, IsTerminal as _, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -22,8 +23,8 @@ use crate::commands::common::ServerSource;
 use crate::formatters::escape_error_text;
 use crate::runtime::signal::{Termination, Watch};
 
-/// How long an interrupted command gets to be dropped before the process exits anyway.
-const CANCEL_GRACE: Duration = Duration::from_millis(500);
+/// How long an interrupted command or write gets to finish before the process exits anyway.
+pub const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 /// [`Write`] wrapper that redacts embedded secrets out of each buffer before forwarding it to the
 /// inner sink.
@@ -152,8 +153,9 @@ pub fn init_logging(
 /// turn the result into a process exit code without falling back to anyhow's
 /// default behavior of collapsing every `Err` to exit code 1.
 ///
-/// SIGINT and SIGTERM (on Unix also SIGHUP and SIGQUIT) stop a command that can start a server:
-/// it is dropped, which kills its stdio servers, and the exit code is `128 + signal number`.
+/// SIGINT and SIGTERM (on Unix also SIGHUP and SIGQUIT) stop a command that can start a server or
+/// a probe: it is dropped, which kills its processes, and the exit code is `128 + signal number`.
+/// They also end the printing of an error to a standard error that nobody reads.
 ///
 /// # Arguments
 ///
@@ -177,23 +179,33 @@ pub async fn execute_command(command: Commands, output_format: OutputFormat) -> 
     };
     Ok(match outcome {
         Ok(code) => code,
-        Err(err) => report_and_classify(&err),
+        Err(err) => report_interruptibly(err).await,
     })
 }
 
-/// Whether `command` can start a server and has no signal handling of its own.
+/// [`report_and_classify`] that a stop signal can end: once a handler is registered, a blocked
+/// write on the calling thread would swallow every later signal.
+async fn report_interruptibly(err: anyhow::Error) -> ExitCode {
+    let err = Arc::new(err);
+    let reported = Arc::clone(&err);
+    let printed = stop_on_signal(async move { Ok(report_and_classify(&reported)) }).await;
+    // Only fails when the signals cannot be watched, and then nothing has been printed yet.
+    printed.unwrap_or_else(|_| report_and_classify(&err))
+}
+
+/// Whether `command` can start a process and has no signal handling of its own.
 const fn runner_handles_signals(command: &Commands) -> bool {
     match command {
         Commands::Introspect { .. }
         | Commands::Generate { .. }
         | Commands::Server { .. }
+        | Commands::Setup
         | Commands::Call(_)
         | Commands::Drift(_) => true,
-        // `run`, `setup` and `helper` subscribe themselves. The rest start no server, so the
-        // signals keep their default effect.
+        // `run` and `helper` subscribe themselves. The rest start no server, so the signals keep
+        // their default effect.
         Commands::Run(_)
         | Commands::Helper
-        | Commands::Setup
         | Commands::Skill { .. }
         | Commands::Completions { .. }
         | Commands::Scripts { .. }

@@ -24,7 +24,6 @@ use crate::commands::common::{mcp_config_exists, mcp_config_path};
 use crate::runtime::helper::{CliBinary, discover_cli_binary};
 use crate::runtime::node::{NodeVersion, check_node_version};
 use crate::runtime::probe::{DetectedRuntime, RuntimeName, detect_alternative_runtime};
-use crate::runtime::signal::Termination;
 use mcp_execution_core::helper_protocol::CLI_PATH_ENV;
 
 /// Structured result of the environment setup checks.
@@ -78,11 +77,8 @@ pub struct SetupResult {
 /// 4. **Helper binary**: Reports whether generated tools run outside `run` can find
 ///    `mcp-execution-cli` (`MCP_EXECUTION_CLI`, else `PATH`); a miss is a warning, not an error
 ///
-/// # Signals
-///
-/// SIGINT and SIGTERM, and on Unix also SIGHUP and SIGQUIT, cancel the checks, stop a running
-/// runtime probe with all its processes and return `128 + signal number`. A signal ignored at
-/// startup stays ignored (SIGTERM is always handled). On Windows, Ctrl-C and Ctrl-Break cancel.
+/// The command does not handle signals itself: the runner drops it on a stop signal, which stops
+/// a running runtime probe with all its processes.
 ///
 /// # Examples
 ///
@@ -109,20 +105,6 @@ pub struct SetupResult {
 /// - Home directory cannot be determined
 /// - Output formatting fails (serialization error)
 pub async fn run(output_format: OutputFormat) -> Result<ExitCode> {
-    // The probe leads its own process group, so only dropping it stops it. All checks are raced
-    // because a registered handler swallows signals for the rest of the process.
-    let mut termination = Termination::install();
-    tokio::select! {
-        biased;
-        signal = termination.recv() => {
-            eprintln!("setup cancelled by {signal}");
-            Ok(signal.exit_code())
-        }
-        result = check_and_report(output_format) => result,
-    }
-}
-
-async fn check_and_report(output_format: OutputFormat) -> Result<ExitCode> {
     if output_format == OutputFormat::Pretty {
         println!("Checking runtime environment...\n");
     }
@@ -241,7 +223,7 @@ fn print_pretty_summary(result: &SetupResult) {
             }
         } else {
             println!("⚠ No servers directory found");
-            println!("  Run 'mcp-execution-cli generate <server>' to create tools");
+            println!("  Create tools with: mcp-execution-cli generate --from-config <server>");
         }
     }
 
@@ -270,8 +252,8 @@ fn print_pretty_summary(result: &SetupResult) {
         println!("  mcp-execution-cli run <script>.mts");
     }
     println!("\nNext steps:");
-    println!("  1. Generate tools: mcp-execution-cli generate <server>");
-    println!("  2. Configure servers in ~/.claude/mcp.json");
+    println!("  1. Configure servers in ~/.claude/mcp.json");
+    println!("  2. Generate tools: mcp-execution-cli generate --from-config <server>");
     println!("  3. Execute tools autonomously via {}", name.label());
 }
 

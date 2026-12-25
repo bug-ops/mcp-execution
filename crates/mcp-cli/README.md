@@ -128,6 +128,7 @@ mcp-execution-cli generate <SERVER> [OPTIONS]
 - `--http <URL>`: Use HTTP transport
 - `--sse <URL>`: Use SSE transport
 - `--header <KEY=VALUE>`: HTTP headers (repeatable; `--http`/`--sse` only; a repeated name is refused; over plain `http://` to a non-loopback host they are sent unencrypted, with a warning)
+- `--require-post-quantum`: Accept only a post-quantum hybrid TLS key exchange ([details](#post-quantum-key-exchange))
 - `--connect-timeout-secs <SECS>`: Connection timeout (1-600s; conflicts with `--from-config`)
 - `--discover-timeout-secs <SECS>`: Tool discovery timeout (1-600s; conflicts with `--from-config`)
 - `--name <NAME>`: Custom server name for output directory
@@ -156,6 +157,16 @@ mcp-execution-cli generate docker \
   --env=API_KEY=xxx \
   --name=myserver
 ```
+
+#### Post-quantum key exchange
+
+By default an HTTPS connection offers a hybrid post-quantum group (`X25519MLKEM768`) first and still accepts a classical one, without notice. `--require-post-quantum`, or `"requirePostQuantum": true` in an `http`/`sse` entry of `mcp.json`, accepts only a hybrid group over TLS 1.3:
+
+```bash
+mcp-execution-cli introspect --http https://api.example.com/mcp --require-post-quantum
+```
+
+It needs an `https://` URL (exit 2 otherwise), and a server without a hybrid group fails the connection (exit 3) with no fallback. It covers the key exchange only: the server certificate is still verified with classical signatures. It is refused with a server command and with `--from-config`. In `mcp.json`, a key that differs from `requirePostQuantum` only in case, `_` or `-` makes the entry unusable instead of being ignored.
 
 ### `call`
 
@@ -261,6 +272,7 @@ mcp-execution-cli introspect <SERVER> [OPTIONS]
 - `--http <URL>`: Use HTTP transport
 - `--sse <URL>`: Use SSE transport
 - `--header <KEY=VALUE>`: HTTP headers (repeatable; `--http`/`--sse` only; a repeated name is refused; over plain `http://` to a non-loopback host they are sent unencrypted, with a warning)
+- `--require-post-quantum`: Accept only a post-quantum hybrid TLS key exchange ([details](#post-quantum-key-exchange))
 - `--connect-timeout-secs <SECS>`: Connection timeout (1-600s; conflicts with `--from-config`)
 - `--discover-timeout-secs <SECS>`: Tool discovery timeout (1-600s; conflicts with `--from-config`)
 - `-d, --detailed`: Show full input/output schemas

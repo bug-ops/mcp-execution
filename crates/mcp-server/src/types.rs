@@ -265,6 +265,10 @@ pub struct SaveCategorizedToolsResult {
 
     /// Count of tools per category
     pub categories: HashMap<String, usize>,
+
+    /// Non-fatal findings about what the written package leaves behind: a `SKILL.md` that still
+    /// names the tools of a server that now lists none. Empty when there is nothing to report.
+    pub warnings: Vec<String>,
 }
 
 // ============================================================================

@@ -150,7 +150,7 @@ use mcp_execution_core::sanitize_path_for_error;
 #[non_exhaustive]
 pub enum ScanError {
     /// I/O error reading the directory or sidecar file.
-    #[error("I/O error: {0}")]
+    #[error("failed to read the server directory or its metadata")]
     Io(#[from] std::io::Error),
 
     /// Directory does not exist.

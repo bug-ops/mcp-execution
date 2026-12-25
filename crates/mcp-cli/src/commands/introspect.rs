@@ -209,6 +209,7 @@ mod tests {
             transport: TransportArgs::Http {
                 url: url.to_string(),
                 headers: headers.into_iter().map(String::from).collect(),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -220,6 +221,7 @@ mod tests {
             transport: TransportArgs::Sse {
                 url: url.to_string(),
                 headers: headers.into_iter().map(String::from).collect(),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,

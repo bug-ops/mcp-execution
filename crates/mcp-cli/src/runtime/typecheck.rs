@@ -184,13 +184,13 @@ async fn run_tsc(mut command: Command, timeout: Duration) -> Result<TscRun> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut tree = ProcessTree::spawn(&mut command).context("cannot run tsc")?;
-    let child = tree.child_mut();
-    let stdout = child.stdout.take().context("tsc stdout was not captured")?;
-    let stderr = child.stderr.take().context("tsc stderr was not captured")?;
+    let stdout = tree.take_stdout().context("tsc stdout was not captured")?;
+    let stderr = tree.take_stderr().context("tsc stderr was not captured")?;
     let out = PipeCapture::start(stdout);
     let err = PipeCapture::start(stderr);
 
-    let Ok(status) = tokio::time::timeout(timeout, tree.child_mut().wait()).await else {
+    // Only the leader is awaited: what a `tsc` that finished normally left running stays.
+    let Ok(status) = tokio::time::timeout(timeout, tree.wait_leader()).await else {
         tree.kill();
         return Ok(TscRun::TimedOut);
     };

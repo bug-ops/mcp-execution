@@ -29,7 +29,7 @@ use mcp_execution_skill::{
     GenerateSkillParams, GenerateSkillResult, MAX_TOOL_FILES, OutputPathError, SaveSkillParams,
     SaveSkillResult, ScanError, ServersDirText, SkillName, build_skill_context,
     ensure_no_delimiter, extract_skill_metadata, resolve_skill_output_path, scan_tools_directory,
-    skill_directory_name,
+    skill_directory_name, stale_skill,
 };
 use rmcp::handler::server::ServerHandler;
 use rmcp::handler::server::tool::ToolRouter;
@@ -649,7 +649,27 @@ impl GeneratorService {
             files_generated,
             output_dir: output_dir.display().to_string(),
             categories,
+            warnings: self.stale_skill_warnings(pending),
         })
+    }
+
+    /// Warnings about a skill that the package of `pending` has left behind, which happens only
+    /// when the server lists no tools.
+    fn stale_skill_warnings(&self, pending: &PendingGeneration) -> Vec<String> {
+        if !pending.server_info.tools.is_empty() {
+            return Vec::new();
+        }
+        match self.skills_base_dir() {
+            Ok(skills_dir) => stale_skill(&skills_dir, &pending.server_id)
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            // ASSUMPTION: the package is already written, so this must not fail the call.
+            Err(error) => {
+                tracing::warn!(%error, "cannot check for a stale skill file");
+                Vec::new()
+            }
+        }
     }
 
     /// List all servers with generated TypeScript files.
@@ -813,16 +833,15 @@ impl GeneratorService {
                 | ScanError::StaleMetadata { .. } => {
                     McpError::invalid_params(format!("Failed to scan tools directory: {e}"), None)
                 }
-                // Its `Display` names only the file; the parse error is the cause.
-                ScanError::MetadataParse { .. } => McpError::internal_error(
+                // Every other failure, including a variant added later, is not the caller's.
+                // Its cause is only in `source()`.
+                _ => McpError::internal_error(
                     format!(
                         "Failed to scan tools directory: {}",
                         describe_with_causes(&e)
                     ),
                     None,
                 ),
-                // Every other failure, including a variant added later, is not the caller's.
-                _ => McpError::internal_error(format!("Failed to scan tools directory: {e}"), None),
             })?;
 
         if scan_result.tools.is_empty() {
@@ -975,7 +994,13 @@ impl GeneratorService {
                 McpError::invalid_params(format!("Invalid output_path: {e}"), None)
             }
             // `CreateDir`, `Io` and any variant added later are not the caller's.
-            _ => McpError::internal_error(format!("Failed to resolve output path: {e}"), None),
+            _ => McpError::internal_error(
+                format!(
+                    "Failed to resolve output path: {}",
+                    describe_with_causes(&e)
+                ),
+                None,
+            ),
         })?;
 
         // The name must equal the directory the file lands in. Checked on the resolved path so
@@ -3371,7 +3396,10 @@ while (my $line = <STDIN>) {
         let response: serde_json::Value = serde_json::from_str(text).unwrap();
         let mut keys: Vec<_> = response.as_object().unwrap().keys().collect();
         keys.sort();
-        assert_eq!(keys, ["categories", "files_generated", "output_dir"]);
+        assert_eq!(
+            keys,
+            ["categories", "files_generated", "output_dir", "warnings"]
+        );
 
         let repeat_params = SaveCategorizedToolsParams {
             session_id,
@@ -3384,6 +3412,23 @@ while (my $line = <STDIN>) {
             .expect_err("a session consumed by a successful call must not be reusable");
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("Session not found"));
+    }
+
+    #[test]
+    fn test_stale_skill_warnings_only_for_a_package_without_tools() {
+        let skills = tempfile::TempDir::new().unwrap();
+        let service =
+            GeneratorService::new().with_skills_base_dir_for_test(skills.path().to_path_buf());
+
+        for (tool_count, expected) in [(0, 1), (1, 0)] {
+            let pending = pending_with_tool_count(tool_count);
+            let skill_dir = skills.path().join(pending.server_id.as_str());
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(skill_dir.join("SKILL.md"), "x").unwrap();
+
+            let warnings = service.stale_skill_warnings(&pending);
+            assert_eq!(warnings.len(), expected, "{tool_count} tools: {warnings:?}");
+        }
     }
 
     #[tokio::test]

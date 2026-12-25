@@ -124,6 +124,7 @@ pub(crate) fn startup_terminal_dispositions() -> TerminalDispositions {
     unsafe_code,
     reason = "inherited signal disposition query (#655); no safe API in std, nix or rustix"
 )]
+// Copied in `mcp-execution-server`'s `main.rs`; a change here must reach that copy.
 mod inherited {
     use std::ptr;
 

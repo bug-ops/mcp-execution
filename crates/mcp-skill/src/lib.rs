@@ -32,6 +32,7 @@ mod inert;
 mod output_path;
 mod parser;
 pub mod scripts;
+mod stale;
 mod template;
 pub mod types;
 
@@ -42,6 +43,7 @@ pub use parser::{
     MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES, ParsedParameter, ParsedToolFile,
     ScanError, ScanResult, SkillMetadataError, extract_skill_metadata, scan_tools_directory,
 };
+pub use stale::{StaleSkill, stale_skill};
 pub use template::{
     CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md, server_entry_example,
 };

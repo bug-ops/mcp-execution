@@ -25,7 +25,7 @@ use crate::types::{GenerateSkillResult, ServersDirText, SkillDescription};
 #[non_exhaustive]
 pub enum TemplateError {
     /// Template rendering failed.
-    #[error("template rendering failed: {0}")]
+    #[error("template rendering failed")]
     RenderFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// A load-time catalog was asked for together with a custom servers directory, which the
