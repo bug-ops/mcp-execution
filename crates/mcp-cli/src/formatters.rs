@@ -125,6 +125,12 @@ pub fn escape_error_text(s: &str) -> String {
     mcp_execution_core::untrusted::sanitize_untrusted_text(&redacted, MAX_ERROR_TEXT_LEN)
 }
 
+/// Renders an error with all its causes, made safe to print by [`escape_error_text`].
+#[must_use]
+pub fn error_chain(error: &anyhow::Error) -> String {
+    escape_error_text(&format!("{error:#}"))
+}
+
 /// JSON output formatting.
 pub mod json {
     use super::{Result, Serialize};

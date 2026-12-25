@@ -2,7 +2,7 @@
 //! outside its allow list or spawn processes, yet its tool calls still work through the helper
 //! channel.
 //!
-//! Requires the `test-fixtures` feature and Node.js 22.18+ (on Windows also below 25).
+//! Requires the `test-fixtures` feature and Node.js 24.7+ (on Windows below 25).
 
 #![cfg(feature = "test-fixtures")]
 
@@ -23,7 +23,7 @@ fn permission_args_allow_reading_only_the_script_servers_and_run_dir() {
         Path::new("/work/script.ts"),
         Path::new("/home/u/.claude/servers"),
         Path::new("/state/runs/r1"),
-        NodeVersion::parse("22.18.0").unwrap(),
+        NodeVersion::parse("24.7.0").unwrap(),
     )
     .unwrap();
 

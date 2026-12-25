@@ -13,9 +13,8 @@ use crate::types::{
     IntrospectedToolSummary, ListGeneratedServersParams, ListGeneratedServersResult,
     PendingGeneration, SaveCategorizedToolsParams, SaveCategorizedToolsResult,
 };
-use jiff::Timestamp;
 use mcp_execution_codegen::package::PackageGenerator;
-use mcp_execution_core::metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME};
+use mcp_execution_core::metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, read_server_metadata};
 use mcp_execution_core::untrusted::{
     MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_inline, sanitize_untrusted_text,
     wrap_untrusted_block,
@@ -24,12 +23,13 @@ use mcp_execution_core::{
     HomeDirError, ServerConfig, ServerId, ServerSlug, ServersDir, SkillsDir, counted,
     resolve_confined_existing, sanitize_path_for_error, write_confined_file,
 };
-use mcp_execution_files::FilesBuilder;
+use mcp_execution_files::{ExportOptions, FilesBuilder, FilesError, ReplacePolicy};
 use mcp_execution_introspector::{Introspector, ToolInfo};
 use mcp_execution_skill::{
-    GenerateSkillParams, MAX_TOOL_FILES, OutputPathError, SaveSkillParams, SaveSkillResult,
-    ScanError, ServersDirText, SkillName, build_skill_context, ensure_no_delimiter,
-    extract_skill_metadata, resolve_skill_output_path, scan_tools_directory, skill_directory_name,
+    GenerateSkillParams, GenerateSkillResult, MAX_TOOL_FILES, OutputPathError, SaveSkillParams,
+    SaveSkillResult, ScanError, ServersDirText, SkillName, build_skill_context,
+    ensure_no_delimiter, extract_skill_metadata, resolve_skill_output_path, scan_tools_directory,
+    skill_directory_name,
 };
 use rmcp::handler::server::ServerHandler;
 use rmcp::handler::server::tool::ToolRouter;
@@ -39,10 +39,10 @@ use rmcp::model::{
     ServerCapabilities,
 };
 use rmcp::{ErrorData as McpError, tool, tool_handler, tool_router};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -142,7 +142,7 @@ pub struct GeneratorService {
     /// home directory.
     skills_base_dir: Option<PathBuf>,
 
-    /// Base directory `introspect_server` confines its `output_dir` to.
+    /// Base directory generated packages are written to and listed from.
     ///
     /// `None` in production, resolving to `~/.claude/servers`. Overridable
     /// only through [`Self::with_servers_base_dir_for_test`] so tests can
@@ -205,8 +205,7 @@ impl GeneratorService {
         self
     }
 
-    /// Returns the base directory `introspect_server` confines its
-    /// `output_dir` to.
+    /// Returns the base directory generated packages are written to and listed from.
     ///
     /// # Errors
     ///
@@ -258,7 +257,7 @@ impl GeneratorService {
     /// Evicts the per-output-directory export lock after use, but only if
     /// the map still holds the exact handle the caller obtained.
     ///
-    /// Identity-checked eviction: `output_dir` values are caller-supplied, so
+    /// Identity-checked eviction: `output_dir` follows the caller-supplied server id, so
     /// without eviction the map grows without bound, and an unconditional
     /// `remove` keyed only by path would be a TOCTOU bug against a
     /// concurrently inserted fresh handle.
@@ -294,9 +293,7 @@ impl GeneratorService {
             result = introspector.discover_server(server_id.clone(), config) => Some(result),
         };
 
-        let discover_result = discover_outcome.ok_or_else(|| {
-            McpError::internal_error("introspect_server cancelled by client", None)
-        })?;
+        let discover_result = discover_outcome.ok_or_else(|| cancelled("introspect_server"))?;
 
         discover_result.map_err(|e| caller_or_internal_error(&e, "Failed to introspect server"))
     }
@@ -316,13 +313,8 @@ impl GeneratorService {
     /// metadata for Claude to categorize. Returns a session ID for use with
     /// `save_categorized_tools`.
     ///
-    /// The generated file tree is written to `~/.claude/servers/{server_id}/` by default.
-    /// `output_dir`, if supplied, is confined to that same directory — it cannot be absolute,
-    /// contain `..`, or reach another server's directory. Only the syntactic shape of
-    /// `output_dir` is checked here (see [`crate::output_dir::relative_subpath`]); the
-    /// filesystem-touching confinement walk (see
-    /// [`crate::output_dir::resolve_output_dir`]) runs later, in `save_categorized_tools`,
-    /// immediately before the generated files are written (issue #216).
+    /// `save_categorized_tools` writes the generated file tree to `~/.claude/servers/{server_id}/`,
+    /// where the other tools look for it. The directory is not configurable.
     // This function stacks `#[tool]` (rmcp's macro, which boxes the async body) under
     // `#[tracing::instrument]`. That combination only produces a span covering the full
     // call (not just future construction) because tracing-attributes' async-fn detection
@@ -349,15 +341,6 @@ impl GeneratorService {
         let server_id = ServerId::from(server_slug.clone());
         tracing::Span::current().record("server_id", tracing::field::display(&server_id));
 
-        // Reject an obviously malformed output_dir (absolute, or containing `..`) with fast
-        // feedback, without touching the filesystem: no directory is created here, and the raw
-        // override (not a resolved path) is what gets stored on the session below. The real,
-        // symlink-checking confinement walk runs in `save_categorized_tools`, right before the
-        // actual write - see `output_dir::resolve_output_dir`'s docs for why (issue #216).
-        relative_subpath(params.output_dir.as_deref())
-            .map_err(|e| McpError::invalid_params(format!("Invalid output_dir: {e}"), None))?;
-        let output_dir_override = params.output_dir;
-
         // Build server config (consume args and env to avoid clones)
         let config = build_stdio_server_config(
             params.command,
@@ -378,37 +361,29 @@ impl GeneratorService {
         let tools = build_introspected_summaries(&server_info.tools);
 
         // Store pending generation
-        let pending = PendingGeneration::new(
-            server_id,
-            server_info.clone(),
-            config,
-            output_dir_override,
-            self.clock.as_ref(),
-        );
+        let server_name = server_info.name.clone();
+        let pending = PendingGeneration::new(server_id, server_info, config, self.clock.as_ref());
+        let expires_at = pending.expires_at;
 
         let session_id = self
             .state
-            .store(pending.clone())
+            .store(pending)
             .await
             .map_err(|e| capacity_error(e.to_string()))?;
 
         // Build result
         let result = IntrospectServerResult {
             server_id: server_slug,
-            server_name: server_info.name,
+            server_name,
             tools_found: tools.len(),
             tools,
             session_id,
-            expires_at: pending.expires_at,
+            expires_at,
         };
 
-        let json = serde_json::to_string_pretty(&result).map_err(|e| {
-            McpError::internal_error(format!("Failed to serialize result: {e}"), None)
-        })?;
-
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            wrap_introspect_result(&json),
-        )]))
+        Ok(text_result(wrap_introspect_result(&to_pretty_json(
+            &result,
+        )?)))
     }
 
     /// Save categorized tools as TypeScript files.
@@ -480,10 +455,7 @@ impl GeneratorService {
         // original expiry - identical to a failed validation, fully retriable. Covers a
         // cancellation that arrived while the request sat in the dispatch queue.
         if ct.is_cancelled() {
-            return Err(McpError::internal_error(
-                "save_categorized_tools cancelled by client",
-                None,
-            ));
+            return Err(cancelled("save_categorized_tools"));
         }
 
         // Validate in place and consume only on success, via `StateManager::take_if`: a failed
@@ -518,11 +490,7 @@ impl GeneratorService {
             .generate_and_export(&pending, &categorization, categories, &ct)
             .await
         {
-            Ok(result) => Ok(CallToolResult::success(vec![ContentBlock::text(
-                serde_json::to_string_pretty(&result).map_err(|e| {
-                    McpError::internal_error(format!("Failed to serialize result: {e}"), None)
-                })?,
-            )])),
+            Ok(result) => json_result(&result),
             Err(e) => Err(self
                 .restore_after_pipeline_failure(params.session_id, pending, size_bytes, e)
                 .await),
@@ -580,31 +548,26 @@ impl GeneratorService {
         categories: HashMap<String, usize>,
         ct: &CancellationToken,
     ) -> Result<SaveCategorizedToolsResult, McpError> {
-        // Resolve and confine the output directory: this - not the preview stored on
-        // `pending.output_dir` - is what creates the confinement chain's directories and rejects
-        // a symlink planted anywhere along it, including at `server_id`'s own directory. Running
-        // this here rather than once at `introspect_server` time closes the TOCTOU window a
-        // cached, pre-resolved path would leave open for the session's full lifetime (issue
-        // #216).
-        let output_dir = resolve_output_dir(
-            &self.servers_base_dir()?,
-            pending.server_id.as_str(),
-            pending.output_dir_override.as_deref(),
-        )
-        .await
-        .map_err(|e| match e {
-            OutputDirError::InvalidServerId { .. }
-            | OutputDirError::AbsolutePath { .. }
-            | OutputDirError::ParentTraversal { .. }
-            | OutputDirError::ServerDirIsSymlink { .. }
-            | OutputDirError::Escape { .. }
-            | OutputDirError::NotADirectory { .. } => {
-                McpError::invalid_params(format!("Invalid output_dir: {e}"), None)
-            }
-            OutputDirError::CreateDir { .. } | OutputDirError::Io(_) => {
-                McpError::internal_error(format!("Failed to resolve output_dir: {e}"), None)
-            }
-        })?;
+        // Resolved here rather than at `introspect_server` time, so a symlink planted during the
+        // session's lifetime is still rejected (issue #216).
+        let output_dir = resolve_output_dir(&self.servers_base_dir()?, pending.server_id.as_str())
+            .await
+            .map_err(|e| match e {
+                OutputDirError::InvalidServerId { .. }
+                | OutputDirError::AbsolutePath { .. }
+                | OutputDirError::ParentTraversal { .. }
+                | OutputDirError::ServerDirIsSymlink { .. }
+                | OutputDirError::Escape { .. }
+                | OutputDirError::NotADirectory { .. } => {
+                    McpError::invalid_params(format!("Invalid output directory: {e}"), None)
+                }
+                OutputDirError::CreateDir { .. } | OutputDirError::Io(_) => {
+                    McpError::internal_error(
+                        format!("Failed to resolve output directory: {e}"),
+                        None,
+                    )
+                }
+            })?;
 
         // Generate code with categorization
         let generator = PackageGenerator::new().map_err(|e| {
@@ -645,10 +608,7 @@ impl GeneratorService {
         // is even requested, means a cancelled path never inserts into the `exports` map and
         // never waits on the lock, so there is no eviction question to reason about.
         if ct.is_cancelled() {
-            return Err(McpError::internal_error(
-                "save_categorized_tools cancelled by client",
-                None,
-            ));
+            return Err(cancelled("save_categorized_tools"));
         }
 
         // Export to filesystem (blocking operation wrapped in spawn_blocking).
@@ -666,29 +626,29 @@ impl GeneratorService {
         if ct.is_cancelled() {
             drop(export_guard);
             self.evict_export_lock(&output_dir, &export_lock).await;
-            return Err(McpError::internal_error(
-                "save_categorized_tools cancelled by client",
-                None,
-            ));
+            return Err(cancelled("save_categorized_tools"));
         }
 
         let export_target = output_dir.clone();
-        let export_result =
-            tokio::task::spawn_blocking(move || vfs.export_to_filesystem(&export_target)).await;
+        let export_result = tokio::task::spawn_blocking(move || {
+            vfs.export_to_filesystem_with_options(
+                &export_target,
+                &ExportOptions::new().with_replace_policy(ReplacePolicy::GeneratedPackageOnly),
+            )
+        })
+        .await;
 
         drop(export_guard);
         self.evict_export_lock(&output_dir, &export_lock).await;
 
         export_result
             .map_err(|e| McpError::internal_error(format!("Task join error: {e}"), None))?
-            .map_err(|e| McpError::internal_error(format!("Failed to export files: {e}"), None))?;
+            .map_err(export_error)?;
 
         Ok(SaveCategorizedToolsResult {
-            success: true,
             files_generated,
             output_dir: output_dir.display().to_string(),
             categories,
-            errors: vec![],
         })
     }
 
@@ -759,79 +719,20 @@ impl GeneratorService {
         let servers_outcome = tokio::select! {
             biased;
             () = ct.cancelled() => None,
-            result = tokio::task::spawn_blocking(move || {
-                let mut servers = Vec::new();
-
-                if base_dir.exists()
-                    && base_dir.is_dir()
-                    && let Ok(entries) = std::fs::read_dir(&base_dir)
-                {
-                    for entry in entries.flatten() {
-                        if entry.path().is_dir() {
-                            // Generation only creates slug-named directories.
-                            let Some(id) = entry
-                                .file_name()
-                                .to_str()
-                                .and_then(|name| ServerSlug::new(name).ok())
-                            else {
-                                continue;
-                            };
-
-                            // Count per-tool .ts files, excluding the non-tool entries
-                            // `CATALOG_FILE_NAME` and `INDEX_FILE_NAME` (issue #477), compared
-                            // case-insensitively as `disambiguate_output_filename` does (issue
-                            // #312). `_`-prefixed files are tools: the generator prefixes a
-                            // digit-leading tool name with `_` (issue #598).
-                            let tool_count = std::fs::read_dir(entry.path()).map_or(0, |e| {
-                                e.flatten()
-                                    .filter(|f| {
-                                        let name = f.file_name();
-                                        let name = name.to_string_lossy();
-                                        name.ends_with(".ts")
-                                            && !name.eq_ignore_ascii_case(INDEX_FILE_NAME)
-                                            && !name.eq_ignore_ascii_case(CATALOG_FILE_NAME)
-                                    })
-                                    .count()
-                            });
-
-                            // Get modification time
-                            let generated_at = entry
-                                .metadata()
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(mtime_timestamp);
-
-                            servers.push(GeneratedServerInfo {
-                                id,
-                                tool_count,
-                                generated_at,
-                                output_dir: entry.path().display().to_string(),
-                            });
-                        }
-                    }
-                }
-
-                servers.sort_by(|a, b| a.id.cmp(&b.id));
-                servers
-            }) => Some(result),
+            result = tokio::task::spawn_blocking(move || scan_generated_servers(&base_dir)) => Some(result),
         };
 
         let servers = servers_outcome
-            .ok_or_else(|| {
-                McpError::internal_error("list_generated_servers cancelled by client", None)
-            })?
-            .map_err(|e| McpError::internal_error(format!("Task join error: {e}"), None))?;
+            .ok_or_else(|| cancelled("list_generated_servers"))?
+            .map_err(|e| McpError::internal_error(format!("Task join error: {e}"), None))?
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         let result = ListGeneratedServersResult {
             total_servers: servers.len(),
             servers,
         };
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string_pretty(&result).map_err(|e| {
-                McpError::internal_error(format!("Failed to serialize result: {e}"), None)
-            })?,
-        )]))
+        json_result(&result)
     }
 
     /// Generate context for creating a Claude Code skill.
@@ -846,12 +747,15 @@ impl GeneratorService {
     /// 3. Claude generates SKILL.md content
     /// 4. Call `save_skill` with the generated content
     ///
+    /// The response carries no `categories` field: `generation_prompt` already lists the tools by
+    /// category, and repeating them would double the size of what enters the model's context.
+    ///
     /// The result's `default_output_path_hint` field is informational/display-only (the default
     /// location the file *would* land at) and must not be passed as `save_skill`'s own
     /// `output_path` parameter — despite the similar name, the two have incompatible semantics;
     /// omit `save_skill`'s `output_path` to use its default (issues #434, #436).
     #[tool(
-        description = "Analyze generated TypeScript files and return context for Claude to create a SKILL.md file. Returns tool metadata, categories, and a generation prompt."
+        description = "Analyze generated TypeScript files and return context for Claude to create a SKILL.md file. Returns a generation prompt that lists the tools by category."
     )]
     #[tracing::instrument(skip_all, fields(server_id = tracing::field::Empty))]
     async fn generate_skill(
@@ -897,7 +801,7 @@ impl GeneratorService {
         };
 
         let scan_result = scan_outcome
-            .ok_or_else(|| McpError::internal_error("generate_skill cancelled by client", None))?
+            .ok_or_else(|| cancelled("generate_skill"))?
             .map_err(|e| match e {
                 ScanError::MissingMetadata { .. }
                 | ScanError::MetadataEscapesDirectory { .. }
@@ -949,11 +853,7 @@ impl GeneratorService {
         // #473) — see `GenerateSkillResult::warnings`'s doc comment.
         result.warnings.extend(scan_result.warnings);
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string_pretty(&result).map_err(|e| {
-                McpError::internal_error(format!("Failed to serialize result: {e}"), None)
-            })?,
-        )]))
+        json_result(&without_duplicated_tool_metadata(&result)?)
     }
 
     /// Save a generated skill to the filesystem.
@@ -1014,10 +914,7 @@ impl GeneratorService {
         // before resolve_skill_output_path, which creates the confined parent directory, so a
         // request already cancelled on arrival leaves nothing behind.
         if ct.is_cancelled() {
-            return Err(McpError::internal_error(
-                "save_skill cancelled by client",
-                None,
-            ));
+            return Err(cancelled("save_skill"));
         }
 
         tracing::Span::current().record("server_id", tracing::field::display(&params.server_id));
@@ -1097,10 +994,7 @@ impl GeneratorService {
         // filesystem walk. A cancellation caught here can still leave the confined parent
         // directory behind, exactly as the overwrite-refused path above already does.
         if ct.is_cancelled() {
-            return Err(McpError::internal_error(
-                "save_skill cancelled by client",
-                None,
-            ));
+            return Err(cancelled("save_skill"));
         }
 
         // Write file (parent directory already created and confined by
@@ -1112,18 +1006,9 @@ impl GeneratorService {
             .await
             .map_err(|e| McpError::internal_error(format!("Failed to write file: {e}"), None))?;
 
-        let result = SaveSkillResult::new(
-            true,
-            output_path.display().to_string(),
-            overwritten,
-            metadata,
-        );
+        let result = SaveSkillResult::new(output_path.display().to_string(), overwritten, metadata);
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string_pretty(&result).map_err(|e| {
-                McpError::internal_error(format!("Failed to serialize result: {e}"), None)
-            })?,
-        )]))
+        json_result(&result)
     }
 }
 
@@ -1188,9 +1073,40 @@ fn build_stdio_server_config(
     config_builder.build()
 }
 
-/// Converts a directory modification time; `None` when it is outside [`Timestamp`]'s range.
-fn mtime_timestamp(mtime: SystemTime) -> Option<Timestamp> {
-    Timestamp::try_from(mtime).ok()
+/// Wraps `text` as the successful result of a tool call.
+fn text_result(text: String) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(text)])
+}
+
+/// Serializes a tool result in the pretty-printed form every handler returns.
+fn to_pretty_json<T: Serialize>(result: &T) -> Result<String, McpError> {
+    serde_json::to_string_pretty(result).map_err(|error| serialization_error(&error))
+}
+
+/// Builds the successful tool result carrying `result` as JSON text.
+fn json_result<T: Serialize>(result: &T) -> Result<CallToolResult, McpError> {
+    to_pretty_json(result).map(text_result)
+}
+
+fn serialization_error(error: &serde_json::Error) -> McpError {
+    McpError::internal_error(format!("Failed to serialize result: {error}"), None)
+}
+
+/// Builds the error `tool` returns when the client cancelled the request.
+fn cancelled(tool: &'static str) -> McpError {
+    McpError::internal_error(format!("{tool} cancelled by client"), None)
+}
+
+/// The `generate_skill` response without `categories`: `generation_prompt` already states the tool
+/// data, and the whole response enters the calling model's context.
+fn without_duplicated_tool_metadata(
+    result: &GenerateSkillResult,
+) -> Result<serde_json::Value, McpError> {
+    let mut response = serde_json::to_value(result).map_err(|error| serialization_error(&error))?;
+    if let Some(fields) = response.as_object_mut() {
+        fields.shift_remove("categories");
+    }
+    Ok(response)
 }
 
 /// Maps a home-directory failure to the MCP error returned instead of writing under `./.claude`.
@@ -1237,12 +1153,12 @@ fn server_dir_not_found_error(server_dir: &Path) -> McpError {
     )
 }
 
-/// Builds the `generate_skill` error for a server directory without tool files, redacting the
-/// home path.
+/// Builds the `generate_skill` error for a package generated from an empty tool list, redacting
+/// the home path.
 fn no_tool_files_error(server_dir: &Path) -> McpError {
     McpError::invalid_params(
         format!(
-            "No tool files found in {}. Run generate first.",
+            "No tools are recorded in {}: the server listed none when the package was generated.",
             sanitize_path_for_error(server_dir)
         ),
         None,
@@ -1255,13 +1171,141 @@ fn no_tool_files_error(server_dir: &Path) -> McpError {
 /// itself - so the I/O-free [`relative_subpath`] rejects an absolute path or a `..` component
 /// first, and the shared read-only [`resolve_confined_existing`] then does the lexical and
 /// symlink-aware confinement check. Nothing is created: a confined path that does not exist yet
-/// is returned as-is, and the caller's `exists() && is_dir()` check yields an empty listing.
+/// is returned as-is; [`scan_generated_servers`] then lists a missing one as empty and reports one
+/// that cannot be read.
 async fn resolve_list_base_dir(
     servers_base_dir: &Path,
     base_dir_override: Option<&Path>,
 ) -> Result<PathBuf, OutputDirError> {
     let relative = relative_subpath(base_dir_override)?;
     Ok(resolve_confined_existing(servers_base_dir, &relative).await?)
+}
+
+/// The client-facing form of an export failure, with the home directory redacted from its paths.
+fn export_error(mut error: FilesError) -> McpError {
+    let redact = |path: &mut String| *path = sanitize_path_for_error(Path::new(path));
+    match &mut error {
+        FilesError::NotAGeneratedPackage { path } | FilesError::IoError { path, .. } => {
+            redact(path);
+        }
+        FilesError::RollbackFailed {
+            path, displaced, ..
+        } => {
+            redact(path);
+            redact(displaced);
+        }
+        _ => {}
+    }
+    let message = format!("Failed to export files: {error}");
+    if matches!(error, FilesError::NotAGeneratedPackage { .. }) {
+        McpError::invalid_params(
+            format!("{message}. Move or remove that directory, then call this tool again"),
+            None,
+        )
+    } else {
+        McpError::internal_error(message, None)
+    }
+}
+
+/// A path of the listing that exists but cannot be read, redacted for the client.
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to read {path}: {source}")]
+struct UnreadablePath {
+    path: String,
+    #[source]
+    source: std::io::Error,
+}
+
+impl UnreadablePath {
+    fn new(path: &Path, source: std::io::Error) -> Self {
+        Self {
+            path: sanitize_path_for_error(path),
+            source,
+        }
+    }
+}
+
+/// `Ok(None)` when `result` failed only because `path` does not exist.
+fn unless_missing<T>(path: &Path, result: std::io::Result<T>) -> Result<Option<T>, UnreadablePath> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(UnreadablePath::new(path, error)),
+    }
+}
+
+/// The servers generated directly under `base_dir`, sorted by id.
+///
+/// Only a missing file or directory reads as nothing there; anything that cannot be read is an
+/// error, so that it is not reported as an empty listing (#819).
+fn scan_generated_servers(base_dir: &Path) -> Result<Vec<GeneratedServerInfo>, UnreadablePath> {
+    let mut servers = Vec::new();
+    let Some(entries) = unless_missing(base_dir, std::fs::read_dir(base_dir))? else {
+        return Ok(servers);
+    };
+
+    for entry in entries {
+        let entry = entry.map_err(|error| UnreadablePath::new(base_dir, error))?;
+        // Generation only creates slug-named directories, so another name is never inspected.
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| ServerSlug::new(name).ok())
+        else {
+            continue;
+        };
+        let path = entry.path();
+        // Follows a symlink, so a linked server directory is listed.
+        let Some(metadata) = unless_missing(&path, std::fs::metadata(&path))? else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let Some(tool_count) = count_tool_files(&path)? else {
+            continue;
+        };
+
+        // Not the directory mtime: `npm install` changes that.
+        let generated_at = read_server_metadata(&path)
+            .ok()
+            .map(|metadata| metadata.provenance.generated_at);
+
+        servers.push(GeneratedServerInfo {
+            id,
+            tool_count,
+            generated_at,
+            output_dir: path.display().to_string(),
+        });
+    }
+
+    servers.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(servers)
+}
+
+/// The number of per-tool `.ts` files in `server_dir`, or `None` if it no longer exists.
+///
+/// `INDEX_FILE_NAME` and `CATALOG_FILE_NAME` are not tools (issue #477), compared
+/// case-insensitively as `disambiguate_output_filename` does (issue #312). `_`-prefixed files are
+/// tools: the generator prefixes a digit-leading tool name with `_` (issue #598).
+fn count_tool_files(server_dir: &Path) -> Result<Option<usize>, UnreadablePath> {
+    let Some(entries) = unless_missing(server_dir, std::fs::read_dir(server_dir))? else {
+        return Ok(None);
+    };
+    let mut count = 0;
+    for entry in entries {
+        let name = entry
+            .map_err(|error| UnreadablePath::new(server_dir, error))?
+            .file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".ts")
+            && !name.eq_ignore_ascii_case(INDEX_FILE_NAME)
+            && !name.eq_ignore_ascii_case(CATALOG_FILE_NAME)
+        {
+            count += 1;
+        }
+    }
+    Ok(Some(count))
 }
 
 /// Classifies an [`mcp_execution_core::Error`] from the introspection pipeline into an
@@ -1734,18 +1778,6 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn mtime_outside_the_timestamp_range_is_dropped() {
-        // Past `Timestamp::MAX`, yet still representable by the Windows `SystemTime`.
-        let too_late = SystemTime::UNIX_EPOCH + std::time::Duration::from_mins(5_000_000_000);
-
-        assert_eq!(mtime_timestamp(too_late), None);
-        assert_eq!(
-            mtime_timestamp(SystemTime::UNIX_EPOCH),
-            Some(Timestamp::UNIX_EPOCH)
-        );
-    }
-
-    #[test]
     fn home_dir_error_is_an_internal_error_naming_the_cause() {
         let error = home_dir_error(&HomeDirError::Unknown);
 
@@ -1773,6 +1805,122 @@ mod tests {
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
         assert!(!error.message.contains("victim-secret"));
         assert!(error.message.contains("not supported"));
+    }
+
+    #[test]
+    fn test_cancelled_names_the_tool() {
+        let error = cancelled("save_skill");
+
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+        assert_eq!(error.message, "save_skill cancelled by client");
+    }
+
+    /// Introspects a one-tool fake server as `fake`, adding `extra` to the call's arguments, and
+    /// returns the JSON inside the untrusted-data block of the response.
+    #[cfg(unix)]
+    async fn introspect_fake_server(
+        service: &GeneratorService,
+        script_dir: &Path,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        const FAKE_SERVER: &str = r#"
+$| = 1;
+while (my $line = <STDIN>) {
+    next unless $line =~ /"id"\s*:\s*("[^"]*"|\d+)/;
+    my $id = $1;
+    my $result;
+    if ($line =~ /"method"\s*:\s*"initialize"/) {
+        my ($version) = $line =~ /"protocolVersion"\s*:\s*"([^"]+)"/;
+        $result = qq({"protocolVersion":"$version","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}});
+    } elsif ($line =~ /"method"\s*:\s*"tools\/list"/) {
+        $result = q({"tools":[{"name":"ping","description":"Pings","inputSchema":{"type":"object"}}]});
+    } else {
+        print qq({"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"no such method"}}\n);
+        next;
+    }
+    print qq({"jsonrpc":"2.0","id":$id,"result":$result}\n);
+}
+"#;
+
+        let script = script_dir.join("fake_server.pl");
+        tokio::fs::write(&script, FAKE_SERVER).await.unwrap();
+        let mut arguments = serde_json::json!({
+            "server_id": "fake",
+            "command": "perl",
+            "args": [script],
+        });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+
+        let result = service
+            .introspect_server(
+                Parameters(serde_json::from_value(arguments).unwrap()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let text = &result.content[0].as_text().unwrap().text;
+        serde_json::from_str(&text[text.find('{').unwrap()..=text.rfind('}').unwrap()]).unwrap()
+    }
+
+    /// Issue #825: the introspected tool list is moved into the session, and the response still
+    /// reports the server's name and the stored session's expiry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_introspect_server_stores_the_session_it_describes() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let service = GeneratorService::new();
+
+        let response =
+            introspect_fake_server(&service, temp_dir.path(), serde_json::json!({})).await;
+
+        let session_id: Uuid = response["session_id"].as_str().unwrap().parse().unwrap();
+        let stored = service.state.get(session_id).await.unwrap();
+        assert_eq!(response["server_name"], "fake");
+        assert_eq!(response["tools_found"], 1);
+        assert_eq!(response["expires_at"], serde_json::json!(stored.expires_at));
+        assert_eq!(stored.server_info.tools.len(), 1);
+    }
+
+    /// Issue #799: a client still sending the removed `output_dir` gets the package where the
+    /// other tools look for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_package_of_a_stale_output_dir_argument_is_listed_under_its_server_id() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let service =
+            GeneratorService::new().with_servers_base_dir_for_test(temp_dir.path().join("servers"));
+        let response = introspect_fake_server(
+            &service,
+            temp_dir.path(),
+            serde_json::json!({ "output_dir": "v2" }),
+        )
+        .await;
+        let params = serde_json::from_value(serde_json::json!({
+            "session_id": response["session_id"],
+            "categorized_tools": [categorized_tool("ping")],
+        }))
+        .unwrap();
+
+        service
+            .save_categorized_tools(Parameters(params), CancellationToken::new())
+            .await
+            .unwrap();
+        let listing = service
+            .list_generated_servers(
+                Parameters(ListGeneratedServersParams { base_dir: None }),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let listing: ListGeneratedServersResult =
+            serde_json::from_str(&listing.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(listing.servers[0].id.as_str(), "fake");
+        assert_eq!(listing.servers[0].tool_count, 1);
     }
 
     #[test]
@@ -2221,7 +2369,6 @@ mod tests {
             command: "echo".to_string(),
             args: vec!["test".to_string()],
             env: HashMap::new(),
-            output_dir: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2268,7 +2415,6 @@ mod tests {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
-            output_dir: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2299,7 +2445,6 @@ mod tests {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
-            output_dir: None,
             connect_timeout_secs: Some(0),
             discover_timeout_secs: None,
         };
@@ -2329,7 +2474,6 @@ mod tests {
             command: "echo".to_string(),
             args: vec!["run; rm -rf /".to_string()],
             env: HashMap::new(),
-            output_dir: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2347,80 +2491,6 @@ mod tests {
         );
     }
 
-    // ========================================================================
-    // output_dir confinement tests (issue #216)
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_introspect_server_rejects_absolute_output_dir() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let service =
-            GeneratorService::new().with_servers_base_dir_for_test(temp_dir.path().to_path_buf());
-
-        // A bare `/etc`-style path has no drive prefix, so `Path::is_absolute()` is false
-        // for it on Windows; use a path that is genuinely absolute on the current platform
-        // so this test exercises the early `AbsolutePath` rejection.
-        let absolute = if cfg!(windows) {
-            r"C:\Windows\System32\config"
-        } else {
-            "/etc"
-        };
-        let params = IntrospectServerParams {
-            server_id: ServerSlug::new("abs-output-dir-test").unwrap(),
-            command: "echo".to_string(),
-            args: vec![],
-            env: HashMap::new(),
-            output_dir: Some(PathBuf::from(absolute)),
-            connect_timeout_secs: None,
-            discover_timeout_secs: None,
-        };
-
-        let result = service
-            .introspect_server(Parameters(params), CancellationToken::new())
-            .await;
-
-        let err = result.expect_err("an absolute output_dir must be rejected");
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(!temp_dir.path().join("abs-output-dir-test").exists());
-    }
-
-    #[tokio::test]
-    async fn test_introspect_server_rejects_output_dir_parent_traversal() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let service =
-            GeneratorService::new().with_servers_base_dir_for_test(temp_dir.path().to_path_buf());
-
-        let params = IntrospectServerParams {
-            server_id: ServerSlug::new("traversal-output-dir-test").unwrap(),
-            command: "echo".to_string(),
-            args: vec![],
-            env: HashMap::new(),
-            output_dir: Some(PathBuf::from("../../etc")),
-            connect_timeout_secs: None,
-            discover_timeout_secs: None,
-        };
-
-        let result = service
-            .introspect_server(Parameters(params), CancellationToken::new())
-            .await;
-
-        let err = result.expect_err("a '..'-relative output_dir must be rejected");
-        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-    }
-
-    // ========================================================================
-    // Cancellation Tests (issue #191)
-    // ========================================================================
-
-    /// A pre-cancelled token must short-circuit `discover_server` rather than
-    /// always running it to completion. The token is cancelled before the
-    /// call, and `discover_server` (spawning a real subprocess) can never
-    /// resolve on its first poll, so `tokio::select!` deterministically picks
-    /// the cancellation branch.
     #[tokio::test]
     async fn test_introspect_server_honors_pre_cancelled_token() {
         use tempfile::TempDir;
@@ -2436,7 +2506,6 @@ mod tests {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
-            output_dir: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2594,7 +2663,6 @@ mod tests {
             command: "definitely-not-a-real-mcp-server-command-xyz".to_string(),
             args: vec![],
             env: HashMap::new(),
-            output_dir: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2797,7 +2865,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             &SystemClock,
         );
 
@@ -2829,12 +2896,11 @@ mod tests {
     // ========================================================================
 
     /// Builds a pending generation whose `server_info.tools` contains `count`
-    /// distinct tools named `tool0`..`tool{count-1}`, with a fixed
-    /// `output_dir` that is never actually written to. Only safe for tests
+    /// distinct tools named `tool0`..`tool{count-1}`. Only safe for tests
     /// that expect `save_categorized_tools` to return before reaching the
     /// export step (e.g. bounds/validation rejections): `save_categorized_tools`
     /// resolves its real export target from the service's `servers_base_dir` and
-    /// `server_id`/`output_dir_override` (see `output_dir::resolve_output_dir`), so a test
+    /// `server_id` (see `output_dir::resolve_output_dir`), so a test
     /// that expects `Ok(..)` must construct its `GeneratorService` with
     /// `with_servers_base_dir_for_test` pointed at its own `TempDir`, so concurrent test runs
     /// don't race a real export against the real `~/.claude/servers/` (issue #169, inside the
@@ -2844,8 +2910,8 @@ mod tests {
     }
 
     /// Builds a pending generation for `server_id` whose `server_info.tools` contains `count`
-    /// distinct tools named `tool0`..`tool{count-1}`, with no `output_dir_override` (the
-    /// default `{server_id}` directory under the service's `servers_base_dir` is used) - for
+    /// distinct tools named `tool0`..`tool{count-1}`, exported to `{server_id}` under the
+    /// service's `servers_base_dir` - for
     /// tests exercising `server_id`-specific confinement at the `save_categorized_tools` layer.
     fn pending_with_server_id_and_tool_count(server_id: &str, count: usize) -> PendingGeneration {
         let tools = (0..count)
@@ -2877,7 +2943,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             &SystemClock,
         )
     }
@@ -3195,11 +3260,12 @@ mod tests {
         let first_result = service
             .save_categorized_tools(Parameters(params), CancellationToken::new())
             .await;
-        assert!(
-            first_result.is_ok(),
-            "the first call with a valid payload must succeed: {:?}",
-            first_result.err()
-        );
+        let first_result = first_result.expect("the first call with a valid payload must succeed");
+        let text = &first_result.content[0].as_text().unwrap().text;
+        let response: serde_json::Value = serde_json::from_str(text).unwrap();
+        let mut keys: Vec<_> = response.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["categories", "files_generated", "output_dir"]);
 
         let repeat_params = SaveCategorizedToolsParams {
             session_id,
@@ -3241,7 +3307,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             &SystemClock,
         );
         let session_id = service.state.store(pending).await.unwrap();
@@ -3417,7 +3482,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             &SystemClock,
         );
         let session_id = service.state.store(pending).await.unwrap();
@@ -3521,7 +3585,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             &SystemClock,
         );
         let session_id = service.state.store(pending).await.unwrap();
@@ -3604,7 +3667,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             &SystemClock,
         );
         let session_id = service.state.store(pending).await.unwrap();
@@ -3666,7 +3728,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             &SystemClock,
         );
         let session_id = service.state.store(pending).await.unwrap();
@@ -3775,7 +3836,7 @@ mod tests {
             .await;
         let err = failing_result.expect_err("a symlinked server_id directory must be rejected");
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("Invalid output_dir"));
+        assert!(err.message.contains("Invalid output directory"));
 
         // Fix the confinement violation on disk: remove the symlink so `server-b` can be
         // created as a real directory on retry.
@@ -3867,6 +3928,66 @@ mod tests {
              once the underlying I/O condition clears: {:?}",
             retry_result.err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_save_categorized_tools_refuses_to_replace_a_foreign_directory() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let server_dir = temp_dir.path().join("server-a");
+        std::fs::create_dir_all(server_dir.join("v2")).unwrap();
+        std::fs::write(server_dir.join("notes.txt"), "keep").unwrap();
+
+        let service =
+            GeneratorService::new().with_servers_base_dir_for_test(temp_dir.path().to_path_buf());
+        let pending = pending_with_server_id_and_tool_count("server-a", 1);
+        let session_id = service.state.store(pending).await.unwrap();
+
+        let error = service
+            .save_categorized_tools(
+                Parameters(SaveCategorizedToolsParams {
+                    session_id,
+                    categorized_tools: vec![categorized_tool("tool0")],
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("a directory without a generated package must not be replaced");
+
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("refusing to replace"), "{error:?}");
+        assert!(error.message.contains("Move or remove"), "{error:?}");
+        assert!(server_dir.join("notes.txt").is_file());
+        assert!(server_dir.join("v2").is_dir());
+        assert!(service.state.get(session_id).await.is_some());
+    }
+
+    #[test]
+    fn export_errors_redact_the_home_directory() {
+        let home = mcp_execution_core::HomeDir::from_env().unwrap();
+        let home = home.as_path();
+        let under_home = |name: &str| home.join(name).display().to_string();
+        let errors = [
+            FilesError::NotAGeneratedPackage {
+                path: under_home("server"),
+            },
+            FilesError::IoError {
+                path: under_home("server"),
+                source: std::io::Error::other("denied"),
+            },
+            FilesError::RollbackFailed {
+                path: under_home("server"),
+                displaced: under_home(".server.stale-1"),
+                source: std::io::Error::other("publish"),
+                rollback: std::io::Error::other("rename"),
+            },
+        ];
+
+        for error in errors {
+            let message = export_error(error).message;
+
+            assert!(message.contains('~'), "{message}");
+            assert!(!message.contains(&home.display().to_string()), "{message}");
+        }
     }
 
     /// Issue #387 gap 3 — when a post-consume pipeline failure coincides with `restore` itself
@@ -3988,49 +4109,6 @@ mod tests {
         assert!(service.state.get(session_id).await.is_none());
     }
 
-    /// Positive counterpart to the confinement-rejection tests above: a legitimate, relative
-    /// `output_dir` override must still resolve and export to
-    /// `servers_base_dir/server_id/output_dir`, not merely be rejected safely. Notable given
-    /// #216 changed `output_dir`'s semantics from "absolute target directory" to "base-relative
-    /// subdirectory" - without this, only the rejection paths would have coverage.
-    #[tokio::test]
-    async fn test_save_categorized_tools_with_output_dir_override_exports_to_confined_subdir() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let service =
-            GeneratorService::new().with_servers_base_dir_for_test(temp_dir.path().to_path_buf());
-
-        let mut pending = pending_with_server_id_and_tool_count("my-server", 1);
-        pending.output_dir_override = Some(PathBuf::from("custom/nested"));
-        let session_id = service.state.store(pending).await.unwrap();
-
-        let params = SaveCategorizedToolsParams {
-            session_id,
-            categorized_tools: vec![categorized_tool("tool0")],
-        };
-
-        let result = service
-            .save_categorized_tools(Parameters(params), CancellationToken::new())
-            .await;
-        let content = result.expect("a legitimate output_dir override must be accepted");
-        let text = content.content[0].as_text().unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&text.text).unwrap();
-
-        let expected_dir = temp_dir
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("my-server")
-            .join("custom")
-            .join("nested");
-        assert_eq!(
-            parsed["output_dir"].as_str().unwrap(),
-            expected_dir.display().to_string()
-        );
-        assert!(expected_dir.join("index.ts").exists());
-    }
-
     #[tokio::test]
     async fn test_save_categorized_tools_expired_session() {
         use crate::clock::TestClock;
@@ -4061,7 +4139,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             &past_clock,
         );
 
@@ -4115,7 +4192,6 @@ mod tests {
                 .command("echo".to_string())
                 .build()
                 .unwrap(),
-            None,
             clock.as_ref(),
         );
 
@@ -4216,7 +4292,6 @@ mod tests {
         let output_dir = resolve_output_dir(
             &service.servers_base_dir().unwrap(),
             pending.server_id.as_str(),
-            pending.output_dir_override.as_deref(),
         )
         .await
         .unwrap();
@@ -4284,6 +4359,68 @@ mod tests {
 
         assert_eq!(parsed.total_servers, 0);
         assert_eq!(parsed.servers.len(), 0);
+    }
+
+    async fn list_error(servers_base_dir: &Path) -> McpError {
+        GeneratorService::new()
+            .with_servers_base_dir_for_test(servers_base_dir.to_path_buf())
+            .list_generated_servers(
+                Parameters(ListGeneratedServersParams { base_dir: None }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("an unreadable path must not list as empty")
+    }
+
+    #[tokio::test]
+    async fn test_list_generated_servers_reports_a_base_dir_that_is_not_a_directory() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file = temp_dir.path().join("servers");
+        std::fs::write(&file, "").unwrap();
+
+        let error = list_error(&file).await;
+
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+        assert!(error.message.contains("servers"), "{}", error.message);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_list_generated_servers_reports_an_unreadable_server_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let server_dir = temp_dir.path().join("locked");
+        std::fs::create_dir(&server_dir).unwrap();
+        std::fs::set_permissions(&server_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Permission bits do not restrict root.
+        if std::fs::read_dir(&server_dir).is_ok() {
+            return;
+        }
+
+        let error = list_error(temp_dir.path()).await;
+        std::fs::set_permissions(&server_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(error.message.contains("locked"), "{}", error.message);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_list_generated_servers_ignores_an_uninspectable_entry_that_is_not_a_server() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(temp_dir.path().join("ok")).unwrap();
+        let looping = temp_dir.path().join(".junk");
+        std::os::unix::fs::symlink(&looping, &looping).unwrap();
+
+        let result = GeneratorService::new()
+            .with_servers_base_dir_for_test(temp_dir.path().to_path_buf())
+            .list_generated_servers(
+                Parameters(ListGeneratedServersParams { base_dir: None }),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
@@ -4457,6 +4594,46 @@ mod tests {
         let parsed: ListGeneratedServersResult = serde_json::from_str(&text.text).unwrap();
 
         assert_eq!(parsed.servers[0].tool_count, 2);
+    }
+
+    /// Issue #826: the time comes from `_meta.json`, not from the directory, whose mtime changes
+    /// when `npm install` creates `node_modules`.
+    #[tokio::test]
+    async fn test_list_generated_servers_reports_the_recorded_generation_time() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        write_one_tool_server(temp_dir.path()).await;
+        let server_dir = temp_dir.path().join("test-server");
+        let sidecar = server_dir.join(mcp_execution_core::metadata::METADATA_FILE_NAME);
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&sidecar).await.unwrap()).unwrap();
+        metadata["provenance"]["generated_at"] = serde_json::json!("2020-01-02T03:04:05Z");
+        tokio::fs::write(&sidecar, metadata.to_string())
+            .await
+            .unwrap();
+        tokio::fs::create_dir(server_dir.join("node_modules"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir(temp_dir.path().join("without-sidecar"))
+            .await
+            .unwrap();
+
+        let service =
+            GeneratorService::new().with_servers_base_dir_for_test(temp_dir.path().to_path_buf());
+        let result = service
+            .list_generated_servers(
+                Parameters(ListGeneratedServersParams { base_dir: None }),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap();
+        let parsed: ListGeneratedServersResult = serde_json::from_str(&text.text).unwrap();
+
+        assert_eq!(
+            parsed.servers[0].generated_at,
+            Some("2020-01-02T03:04:05Z".parse().unwrap())
+        );
+        assert_eq!(parsed.servers[1].generated_at, None);
     }
 
     /// A server directory containing only `index.ts` (no per-tool files yet) must report a
@@ -4988,6 +5165,30 @@ mod tests {
             .unwrap();
     }
 
+    /// Issue #835: the whole response enters the model's context, so tool data is stated once.
+    #[tokio::test]
+    async fn test_generate_skill_response_states_tool_metadata_only_in_the_prompt() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        write_one_tool_server(temp_dir.path()).await;
+        let params = serde_json::from_value::<GenerateSkillParams>(serde_json::json!({
+            "server_id": "test-server",
+            "servers_dir": temp_dir.path(),
+        }))
+        .unwrap();
+
+        let content = GeneratorService::new()
+            .generate_skill(Parameters(params), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let response: serde_json::Value =
+            serde_json::from_str(&content.content[0].as_text().unwrap().text).unwrap();
+        assert!(response.get("categories").is_none(), "{response}");
+        assert_eq!(response["tool_count"], 1);
+        let prompt = response["generation_prompt"].as_str().unwrap();
+        assert!(prompt.contains("create_issue"), "{prompt}");
+    }
+
     #[test]
     fn test_empty_servers_dir_is_invalid_params() {
         let error = name_servers_dir(Path::new("")).unwrap_err();
@@ -5300,7 +5501,6 @@ mod tests {
         let text = content.content[0].as_text().unwrap();
         let parsed: SaveSkillResult = serde_json::from_str(&text.text).unwrap();
 
-        assert!(parsed.success);
         assert!(parsed.overwritten);
         assert_eq!(parsed.metadata.name, "test");
         assert_eq!(parsed.metadata.description, "test skill");
@@ -5331,7 +5531,9 @@ mod tests {
         let text = content.content[0].as_text().unwrap();
         let parsed: SaveSkillResult = serde_json::from_str(&text.text).unwrap();
 
-        assert!(parsed.success);
+        // A returned result means success; a failure is an MCP error (#823).
+        let raw: serde_json::Value = serde_json::from_str(&text.text).unwrap();
+        assert_eq!(raw.get("success"), None);
         assert!(!parsed.overwritten);
         assert_eq!(parsed.metadata.name, "nested");
         assert_eq!(parsed.metadata.description, "A test skill");
@@ -5399,10 +5601,10 @@ mod tests {
         let content = result.unwrap();
         let text = content.content[0].as_text().unwrap();
         let parsed: SaveSkillResult = serde_json::from_str(&text.text).unwrap();
-        assert!(parsed.success);
 
         let expected_path = temp_dir.path().join("test").join("SKILL.md");
         assert!(expected_path.exists());
+        assert!(parsed.output_path.ends_with("SKILL.md"));
     }
 
     #[tokio::test]

@@ -256,11 +256,11 @@ jobs:
       # `tsc`/`node` (e.g. the #201 runtime-bridge regression tests) to catch TypeScript-level
       # regressions that a Rust-only check can't see. Those tests hard-fail (rather than
       # silently skip) when the `CI` env var is set, so this toolchain must be present here.
-      # 22.18.0 is the supported Node.js floor, so every leg runs the suite on it.
+      # 24.7.0 is the supported Node.js floor, so every leg runs the suite on it.
       - name: Install Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22.18.0"
+          node-version: "24.7.0"
 
       # `tsc` comes from the committed lockfile in .github/tools. The PATH entry is absolute
       # because the CLI drops relative ones when it looks for `tsc`.
@@ -320,7 +320,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22.18.0"
+          node-version: "24.7.0"
 
       - name: Install TypeScript
         shell: bash
@@ -470,6 +470,50 @@ jobs:
       - name: Publish dry run (workspace)
         run: cargo publish --workspace --dry-run --locked
 
+  # The release's Linux build: it links against the oldest supported glibc and runs the
+  # binaries there, so a dependency that breaks either fails before a tag exists.
+  linux-release:
+    name: Linux Release Binaries (${{ matrix.target }})
+    needs: [changes]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    if: needs.changes.outputs.run-publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          # The repository cache quota is 10 GB, and a release takes no cached input.
+          use-cache: false
+          version: 0.16.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Build and smoke-test
+        run: .github/scripts/build-linux-release.sh ${{ matrix.target }}
+
   # Semver compatibility against the latest release tag before HEAD. The semver-checks step
   # blocks from a 1.0.0 baseline; against a 0.x baseline a breaking change is allowed.
   # Dependencies are resolved without Cargo.lock, on both sides, so every registry
@@ -535,11 +579,20 @@ jobs:
       # per excluded crate above the key, and remove the entry when its comment says:
       #   # Temporary (#<issue>, approved <date>): <crate>: <dep> <version> too new or yanked; remove from <date + 7 days>
       #   # Temporary (#<issue>, approved <date>): <crate> added after the baseline; remove after v<next release>
+      # Both versions are fixed so the same commit gives the same result. Bump them together:
+      # a cargo-semver-checks release reads only certain rustdoc JSON format versions.
+      # Dependabot updates neither.
+      - name: Install cargo-semver-checks
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-semver-checks@0.52.0
+
       - name: Run cargo-semver-checks
         # A missing `blocking` output leaves the step blocking.
         continue-on-error: ${{ steps.baseline.outputs.blocking == 'false' }}
         uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
         with:
+          rust-toolchain: "1.101.0"
           baseline-rev: ${{ steps.baseline.outputs.tag }}
           release-type: ${{ steps.baseline.outputs.release-type }}
 
@@ -654,7 +707,7 @@ jobs:
   # All checks passed
   ci-success:
     name: CI Success
-    needs: [changes, check, security, lockfile-age, build, test, coverage, msrv, benchmark, publish-dry-run, semver, node-latest]
+    needs: [changes, check, security, lockfile-age, build, test, coverage, msrv, benchmark, publish-dry-run, linux-release, semver, node-latest]
     runs-on: ubuntu-latest
     if: always()
     permissions:

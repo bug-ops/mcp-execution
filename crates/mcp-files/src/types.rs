@@ -129,6 +129,33 @@ pub enum FilesError {
         source: std::io::Error,
     },
 
+    /// The publish step failed and the directory it had moved aside could not
+    /// be moved back, so the export target is missing and the previous content
+    /// sits at `displaced`.
+    #[error(
+        "I/O error at {path}: {source}; the previous directory could not be restored \
+         ({rollback}) and remains at {displaced}: move it back before the next export, \
+         which may delete it"
+    )]
+    RollbackFailed {
+        /// The export target that is now missing.
+        path: String,
+        /// The sibling that holds the previous content.
+        displaced: String,
+        /// The error that stopped the publish step.
+        source: std::io::Error,
+        /// The error that stopped the rollback.
+        rollback: std::io::Error,
+    },
+
+    /// [`ReplacePolicy::GeneratedPackageOnly`](crate::ReplacePolicy) refused to
+    /// replace the export target.
+    #[error("refusing to replace {path}: it is neither an empty directory nor a generated package")]
+    NotAGeneratedPackage {
+        /// The export target that was left untouched.
+        path: String,
+    },
+
     /// The virtual filesystem being exported exceeds a configured file-count or total-byte-size
     /// limit (denial-of-service protection, CWE-400).
     #[error("export exceeds resource limit for {resource}: {actual} exceeds limit of {limit}")]

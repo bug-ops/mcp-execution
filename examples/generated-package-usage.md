@@ -19,9 +19,9 @@ Only text a model reads costs context. Importing a module when a script runs put
 
 ### Requirements
 
-Generated files are TypeScript that Node.js runs directly, which needs Node.js 22.18.0 or newer (on the 23 line, 23.6.0 or newer). Run `mcp-execution-cli setup` to check the installed version.
+Generated files are TypeScript that Node.js runs directly, which needs Node.js 24.7.0 or newer (the end-of-life 25 line is not supported). Run `mcp-execution-cli setup` to check the installed version.
 
-- Node.js below 22.18: run a tool file through a TypeScript loader, e.g. `npx tsx <tool>.ts '<json>'`; `run`, `typecheck` and `--restrict` still need Node.js 22.18+.
+- Unsupported Node.js: run a tool file through a TypeScript loader, e.g. `npx tsx <tool>.ts '<json>'`; `run`, `typecheck` and `--restrict` still need Node.js 24.7+ (not 25).
 
 ## Quick Start
 
@@ -422,7 +422,7 @@ cp examples/mcp.json.example ~/.claude/mcp.json
 
 ### Error: Unsupported file extension ".ts" (or similar from Node.js)
 
-**Solution**: Your Node.js is too old to run TypeScript directly. Install Node.js 22.18.0 or newer (23.6.0 or newer on the 23 line) and run `mcp-execution-cli setup`.
+**Solution**: Your Node.js is too old to run TypeScript directly. Install Node.js 24.7.0 or newer (not 25) and run `mcp-execution-cli setup`.
 
 ### Error: helper channel closed (running a tool file with `node`)
 

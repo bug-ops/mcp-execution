@@ -361,6 +361,30 @@ pub enum LogFormat {
 }
 
 impl LogFormat {
+    /// The format in effect for `flag`, with `MCP_EXECUTION_LOG_FORMAT` read from the process
+    /// environment: [`resolve`](Self::resolve) plus the decision whether to log
+    /// [`REJECTED_LOG_FORMAT_ENV_WARNING`], shared by the workspace binaries (#815).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::cli::LogFormat;
+    ///
+    /// let choice = LogFormat::from_flag_and_env(Some(LogFormat::Json));
+    /// assert_eq!(choice.format, LogFormat::Json);
+    /// assert!(!choice.rejected_env_value);
+    /// ```
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_flag_and_env(flag: Option<Self>) -> LogFormatChoice {
+        let env_value = std::env::var(LOG_FORMAT_ENV_VAR).ok();
+        LogFormatChoice {
+            format: Self::resolve(flag, env_value.as_deref()),
+            rejected_env_value: flag.is_none()
+                && env_value.as_deref().is_some_and(Self::is_invalid_env_value),
+        }
+    }
+
     /// Returns the string representation of the format.
     ///
     /// # Examples
@@ -497,6 +521,80 @@ impl FromStr for LogFormat {
     }
 }
 
+/// The log format a binary uses, and whether it has to report a rejected environment value.
+///
+/// Workspace-internal, built by [`LogFormat::from_flag_and_env`].
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::cli::{LogFormat, LogFormatChoice};
+///
+/// let choice: LogFormatChoice = LogFormat::from_flag_and_env(Some(LogFormat::Text));
+/// assert_eq!(choice.format, LogFormat::Text);
+/// ```
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LogFormatChoice {
+    /// The format to log in.
+    pub format: LogFormat,
+    /// `true` when the flag was not passed and the environment value is neither format.
+    pub rejected_env_value: bool,
+}
+
+/// What a binary logs for a rejected `MCP_EXECUTION_LOG_FORMAT` value.
+///
+/// Fixed text: the value is untrusted input, and echoing it would open a log-injection vector.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::cli::{LOG_FORMAT_ENV_VAR, REJECTED_LOG_FORMAT_ENV_WARNING};
+///
+/// assert!(REJECTED_LOG_FORMAT_ENV_WARNING.contains(LOG_FORMAT_ENV_VAR));
+/// ```
+#[doc(hidden)]
+pub const REJECTED_LOG_FORMAT_ENV_WARNING: &str =
+    "invalid value for MCP_EXECUTION_LOG_FORMAT (expected 'text' or 'json'), falling back to text";
+
+/// The [`RmcpLogCap`](cli::RmcpLogCap) filter a binary layers on top of its base `EnvFilter`.
+///
+/// Evaluates to `Result<Targets, ParseError>`: the directives of
+/// [`cap_filter_directives`](cli::RmcpLogCap::cap_filter_directives), every level of which is
+/// lowered to the base filter's max level hint, so that the cap does not raise the hint of the
+/// combined subscriber (#713). A macro rather than a function so that the `tracing-subscriber`
+/// types are named only in the crate that expands it, which must depend on that crate with its
+/// `env-filter` feature.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::cli::RmcpLogCap;
+/// use tracing_subscriber::EnvFilter;
+///
+/// let base = EnvFilter::new("warn");
+/// let cap = mcp_execution_core::rmcp_log_cap_targets!(RmcpLogCap::Info, &base).unwrap();
+/// assert_eq!(cap.default_level(), Some(tracing_subscriber::filter::LevelFilter::WARN));
+/// ```
+#[doc(hidden)]
+#[macro_export]
+macro_rules! rmcp_log_cap_targets {
+    ($cap:expr, $base:expr) => {{
+        use ::tracing_subscriber::filter::{LevelFilter, Targets};
+        let base: &::tracing_subscriber::EnvFilter = $base;
+        let hint = base.max_level_hint().unwrap_or(LevelFilter::TRACE);
+        $crate::cli::RmcpLogCap::cap_filter_directives($cap, &base.to_string())
+            .parse::<Targets>()
+            .map(|cap| {
+                cap.into_iter()
+                    .map(|(target, level)| (target, level.min(hint)))
+                    .collect::<Targets>()
+                    .with_default(hint)
+            })
+    }};
+}
+
 /// Level to which the workspace binaries cap `rmcp`'s own `tracing` targets.
 ///
 /// `rmcp`'s transport layer logs raw, unsanitized peer input at `debug` level (for example the
@@ -507,13 +605,17 @@ impl FromStr for LogFormat {
 /// The cap is a second filter applied on top of the user's filter, so it only ever lowers
 /// verbosity: a stricter `RUST_LOG=error` or `rmcp=error` stays in force, while a looser
 /// `rmcp=debug` is lowered to the cap. A *more specific* target such as
-/// `RUST_LOG=rmcp::transport=debug` is exempt, which is the escape hatch. A binary also lowers
-/// every level of the parsed cap filter to its base filter's max level hint, so that the cap does
-/// not raise the hint of the combined subscriber.
+/// `RUST_LOG=rmcp::transport=debug` is exempt, which is the escape hatch.
+/// [`rmcp_log_cap_targets!`](crate::rmcp_log_cap_targets) builds the filter, also lowering every
+/// level of it to the base filter's max level hint, so that the cap does not raise the hint of the
+/// combined subscriber.
 ///
-/// The type carries no `tracing` types, so `mcp-execution-core` stays free of that dependency:
-/// each binary parses [`cap_filter_directives`](Self::cap_filter_directives) into its own
-/// filter. It is workspace-internal and not part of the documented 1.0 API.
+/// Both variants also cap the HTTP client transport,
+/// `rmcp::transport::streamable_http_client`, at `error`. Only a directive naming that target
+/// lifts this; one for a parent module does not.
+///
+/// The type carries no `tracing` types, so `mcp-execution-core` stays free of that dependency.
+/// It is workspace-internal and not part of the documented 1.0 API.
 ///
 /// # Examples
 ///
@@ -533,6 +635,9 @@ pub enum RmcpLogCap {
 }
 
 impl RmcpLogCap {
+    /// Applied by both variants on top of [`directive`](Self::directive).
+    const HTTP_CLIENT_DIRECTIVE: &'static str = "rmcp::transport::streamable_http_client=error";
+
     /// The `tracing` filter directive that applies this cap, always a valid directive.
     ///
     /// # Examples
@@ -553,8 +658,9 @@ impl RmcpLogCap {
     /// The directives of the cap filter that a binary combines (logical AND) with its base
     /// filter, given in `base_filter` as comma-separated `tracing` directives.
     ///
-    /// The result enables every target at `trace`, so only `rmcp` is restricted, and repeats
-    /// the `rmcp::` target directives of `base_filter` so that they stay exempt from the cap.
+    /// The result enables every target at `trace`, so only `rmcp` is restricted, caps the HTTP
+    /// client transport at `error`, and repeats the `rmcp::` target directives of `base_filter`
+    /// so that they stay exempt from the cap.
     /// Directives with a span or field part are not repeated.
     ///
     /// # Examples
@@ -564,7 +670,7 @@ impl RmcpLogCap {
     ///
     /// assert_eq!(
     ///     RmcpLogCap::Info.cap_filter_directives("debug,rmcp::transport=debug"),
-    ///     "trace,rmcp=info,rmcp::transport=debug"
+    ///     "trace,rmcp=info,rmcp::transport::streamable_http_client=error,rmcp::transport=debug"
     /// );
     /// ```
     #[must_use]
@@ -572,7 +678,8 @@ impl RmcpLogCap {
         let exempt = base_filter.split(',').filter(|directive| {
             directive.starts_with("rmcp::") && !directive.contains(['[', ']', '{', '}'])
         });
-        ["trace", self.directive()]
+        // A repeated directive for the same target replaces the earlier one.
+        ["trace", self.directive(), Self::HTTP_CLIENT_DIRECTIVE]
             .into_iter()
             .chain(exempt)
             .collect::<Vec<_>>()
@@ -721,19 +828,25 @@ mod tests {
     #[test]
     fn cap_filter_directives_repeat_only_plain_rmcp_submodule_directives() {
         let cases = [
-            ("", "trace,rmcp=warn"),
-            ("error", "trace,rmcp=warn"),
+            (
+                "",
+                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error",
+            ),
+            (
+                "error",
+                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error",
+            ),
             (
                 "rmcp=debug,rmcpx::a=trace,other::rmcp::b=trace",
-                "trace,rmcp=warn",
+                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error",
             ),
             (
                 "rmcp::a[span]=debug,rmcp::b[{field}]=debug",
-                "trace,rmcp=warn",
+                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error",
             ),
             (
                 "rmcp::transport=debug,info,rmcp::service=off",
-                "trace,rmcp=warn,rmcp::transport=debug,rmcp::service=off",
+                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error,rmcp::transport=debug,rmcp::service=off",
             ),
         ];
 
@@ -1067,5 +1180,62 @@ mod tests {
         // 257 characters should be rejected
         let too_long = "a".repeat(257);
         assert!(ServerConnectionString::new(&too_long).is_err());
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "edition 2024 env::set_var in tests, each block documents its SAFETY"
+)]
+mod env_tests {
+    use super::*;
+
+    /// Serializes the tests below under plain `cargo test`, which shares one process.
+    static LOG_FORMAT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn choice_with_env(value: Option<&str>, flag: Option<LogFormat>) -> LogFormatChoice {
+        let _guard = LOG_FORMAT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
+        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test reads or writes the variable.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(LOG_FORMAT_ENV_VAR, value),
+                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
+            }
+        }
+        let choice = LogFormat::from_flag_and_env(flag);
+        // SAFETY: see above.
+        unsafe {
+            match original {
+                Some(value) => std::env::set_var(LOG_FORMAT_ENV_VAR, value),
+                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
+            }
+        }
+        choice
+    }
+
+    #[test]
+    fn from_flag_and_env_reads_the_environment_variable() {
+        let cases = [
+            (Some("json"), None, LogFormat::Json, false),
+            (Some("xml"), None, LogFormat::Text, true),
+            (Some("xml"), Some(LogFormat::Json), LogFormat::Json, false),
+            (Some("  "), None, LogFormat::Text, false),
+            (None, None, LogFormat::Text, false),
+        ];
+
+        for (value, flag, format, rejected_env_value) in cases {
+            assert_eq!(
+                choice_with_env(value, flag),
+                LogFormatChoice {
+                    format,
+                    rejected_env_value
+                },
+                "{value:?} {flag:?}"
+            );
+        }
     }
 }

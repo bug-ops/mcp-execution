@@ -447,11 +447,11 @@ pub const LOG_FORMAT_ENV_VAR: &str = "MCP_EXECUTION_LOG_FORMAT";
 // LogFormat::parse_env(raw: &str) -> Option<LogFormat>: `resolve`'s env-parsing step, exposed
 // separately -- None for both an empty/whitespace value and an unrecognized one.
 // LogFormat::is_invalid_env_value(raw: &str) -> bool: true only for a non-empty value
-// `parse_env` rejects, i.e. the "should a caller warn about this" question `resolve` itself
-// doesn't answer. Lets a caller (both `mcp-cli`'s `init_logging` and `mcp-server`'s
-// `resolve_log_format`/`log_format_env_is_invalid`) decide whether to warn without `resolve`
-// carrying a second, production-dead return value -- an earlier `(LogFormat, Option<String>)`
-// shape was reworked away for exactly that reason.
+// `parse_env` rejects.
+// Workspace-internal (#815): LogFormat::from_flag_and_env(flag: Option<LogFormat>) -> LogFormatChoice
+// { format, rejected_env_value } reads the variable for both binaries (`rejected_env_value` is false
+// whenever the flag was passed); REJECTED_LOG_FORMAT_ENV_WARNING is the fixed text they log then,
+// which never contains the rejected value (log injection).
 pub struct ExitCode(i32); // SUCCESS=0, ERROR=1, INVALID_INPUT=2, SERVER_ERROR=3, TIMEOUT=4, CHECK_FAILED=5, SCRIPT_FAILED=6,
                           // HANGUP=129 (SIGHUP), INTERRUPTED=130 (SIGINT), QUIT=131 (SIGQUIT), TERMINATED=143 (SIGTERM); each is 128 + the signal number (#627, #646)
 // ExitCode::from_i32(code: i32) -> Option<ExitCode>: None outside 0..=255 (std::process::exit's
@@ -470,8 +470,8 @@ it here means `mcp-core` gains a second CLI-adjacent enum but no new
 dependency (it's a plain enum), and the two binaries' `--log-format`
 flag/`MCP_EXECUTION_LOG_FORMAT` fallback logic can never drift apart the
 way two independently hand-rolled copies could. Both
-`mcp-cli::runner::init_logging` and `mcp-server`'s `resolve_log_format`
-call `LogFormat::resolve` and then build the same `.boxed()`-branched
+`mcp-cli::runner::init_logging` and `mcp-server`'s `main`
+call `LogFormat::from_flag_and_env` and then build the same `.boxed()`-branched
 `fmt::layer()`/`fmt::layer().json()` pair — see
 [[../cli/spec#5. runner.rs|cli spec §5]] and
 [[../server/spec#Logging & CLI Surface|server spec §9]].
@@ -1208,12 +1208,16 @@ The one statement of the `rmcp` log cap policy, free of `tracing` types, so `mcp
 `log_filter` module (`cap_rmcp_log_level`) and the `tracing-filter` feature were removed (#678).
 
 The cap is a second filter combined with the base filter by logical AND, so it only lowers verbosity.
-`cap_filter_directives(base_filter)` returns `trace`, then `directive()`, then every comma-separated directive of
-`base_filter` that starts with `rmcp::` and has no span or field part, comma-joined. Those repeated directives keep
-their targets exempt from the cap; an `rmcp::` directive with a span or field part is not repeated, so the cap applies
-to it. Each binary parses the result into a `Targets` filter and replaces the `trace` default with the base filter's
-max level hint, and lowers every level of the parsed cap to that hint, so the cap does not raise the combined
-subscriber's max level hint at any base level (#713).
+`cap_filter_directives(base_filter)` returns `trace`, then `directive()`, then
+`rmcp::transport::streamable_http_client=error` (both variants cap the HTTP client transport at `error`, #760), then
+every comma-separated directive of `base_filter` that starts with `rmcp::` and has no span or field part,
+comma-joined. Those repeated directives keep their targets exempt from the cap; for the HTTP client transport only a
+directive naming it, or a module below it, does so, not one for a parent such as `rmcp::transport`; an `rmcp::` directive with a span or field part is not repeated, so the cap applies
+to it. The `#[doc(hidden)]` macro `rmcp_log_cap_targets!(cap, &env_filter)` (#815), expanded by both binaries, parses
+the result into a `Targets` filter, replaces the `trace` default with the base filter's max level hint, and lowers
+every level of the parsed cap to that hint, so the cap does not raise the combined subscriber's max level hint at any
+base level (#713). It is a macro so that this crate has no `tracing-subscriber` dependency (a dev-dependency only, for
+its doc test).
 
 ### Bounded read and counted nouns (workspace-internal, #730, #731)
 
@@ -1249,8 +1253,8 @@ a capture of the function. The `untrusted_text` section of `mcp-codegen`'s `shar
 | `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` and `counted` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::ToolDigestEntry` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
 | `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::open_confined_write` directly (issue #504) |
 | `mcp-skill` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path}` |
-| `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LOG_FORMAT_ENV_VAR, RmcpLogCap}`, `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path, write_confined_file}` |
-| `mcp-cli` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LOG_FORMAT_ENV_VAR, RmcpLogCap}`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
+| `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path, write_confined_file}` |
+| `mcp-cli` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
 
 ## 4. Defense in Depth
 
@@ -1389,7 +1393,8 @@ digest, so it is Ask First and lands only with a schema bump.
 
 ### Workspace-internal (`NFR-COM-032`)
 
-`cli::RmcpLogCap` (with `directive` and `cap_filter_directives`), `is_reserved_device_name`, `read_bounded`,
+`cli::RmcpLogCap` (with `directive` and `cap_filter_directives`), `rmcp_log_cap_targets!`,
+`cli::LogFormatChoice`, `cli::REJECTED_LOG_FORMAT_ENV_WARNING`, `LogFormat::from_flag_and_env`, `is_reserved_device_name`, `read_bounded`,
 `BoundedBytes` and `counted` (all `#[doc(hidden)]`), excluded from the semver promise.
 
 ### Removed before 1.0.0 (#687)

@@ -12,7 +12,7 @@ use mcp_execution_core::{ServerSlug, counted};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::context::skill_field;
+use crate::context::{distinct_mcp_name, skill_field};
 use crate::inert::{first_command_form, first_mention_form, first_placeholder};
 use crate::parser::frontmatter_block;
 use crate::types::{GenerateSkillResult, ServersDirText, SkillDescription};
@@ -115,13 +115,36 @@ impl LoadTimeCatalog {
     }
 }
 
-/// The paths and the command of the workflow that depend on the servers directory, shared by the
+/// The `mcp.json` text that registers `server_id`, with a placeholder for the server's command.
+///
+/// `mcp-execution-cli call` and `run` start a server only from such an entry, so a generated skill
+/// and the CLI's warning show the same one.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::ServerSlug;
+/// use mcp_execution_skill::server_entry_example;
+///
+/// let entry = server_entry_example(&ServerSlug::new("github").unwrap());
+/// assert!(entry.starts_with(r#"{"mcpServers":{"github":"#));
+/// ```
+#[must_use]
+pub fn server_entry_example(server_id: &ServerSlug) -> String {
+    format!(r#"{{"mcpServers":{{"{server_id}":{{"command":"<server command>","args":[]}}}}}}"#)
+}
+
+/// The paths and the commands of the workflow that depend on the servers directory, shared by the
 /// render and the generation prompt so the two cannot diverge.
 pub struct WorkflowPaths {
     /// The server's catalog file.
     pub catalog_path: String,
     /// The command that runs a script against this servers directory.
     pub run_command: String,
+    /// The command that runs a saved script of this server.
+    pub saved_run_command: String,
+    /// The command that runs a script and saves it.
+    pub save_command: String,
     /// The directory `generate` replaces, with a trailing separator.
     pub servers_root: String,
 }
@@ -129,25 +152,56 @@ pub struct WorkflowPaths {
 impl WorkflowPaths {
     /// `None` means the default directory, written with a literal `~`.
     pub fn new(server_id: &ServerSlug, servers_dir: Option<&ServersDirText>) -> Self {
-        servers_dir.map_or_else(
-            || Self {
-                catalog_path: format!("~/.claude/servers/{server_id}/{CATALOG_FILE_NAME}"),
-                run_command: "mcp-execution-cli run script.ts".to_string(),
-                servers_root: "~/.claude/servers/".to_string(),
+        let mut run = "mcp-execution-cli run".to_string();
+        let (catalog_path, servers_root) = servers_dir.map_or_else(
+            || {
+                (
+                    format!("~/.claude/servers/{server_id}/{CATALOG_FILE_NAME}"),
+                    "~/.claude/servers/".to_string(),
+                )
             },
             |dir| {
+                run = format!("{run} --servers-dir '{}'", dir.as_str());
                 let root = Path::new(dir.as_str());
                 let catalog = root.join(server_id.as_str()).join(CATALOG_FILE_NAME);
-                Self {
-                    catalog_path: catalog.display().to_string(),
-                    run_command: format!(
-                        "mcp-execution-cli run --servers-dir '{}' script.ts",
-                        dir.as_str()
-                    ),
-                    servers_root: root.join("").display().to_string(),
-                }
+                (
+                    catalog.display().to_string(),
+                    root.join("").display().to_string(),
+                )
             },
-        )
+        );
+        Self {
+            catalog_path,
+            run_command: format!("{run} script.ts"),
+            // `run --save` writes under the default skills directory, whatever `--output` was.
+            saved_run_command: format!("{run} ~/.claude/skills/{server_id}/scripts/<name>.ts"),
+            save_command: format!("{run} --save <name> script.ts"),
+            servers_root,
+        }
+    }
+
+    /// Adds the variables of the workflow partial to `value`.
+    fn insert_into(self, server_id: &ServerSlug, value: &mut serde_json::Value) {
+        value["server_entry"] = server_entry_example(server_id).into();
+        value["catalog_path"] = self.catalog_path.into();
+        value["run_command"] = self.run_command.into();
+        value["saved_run_command"] = self.saved_run_command.into();
+        value["save_command"] = self.save_command.into();
+        value["servers_root"] = self.servers_root.into();
+    }
+
+    /// The workflow and privilege sections exactly as [`render_skill_md`] writes them.
+    pub fn render_workflow(self, server_id: &ServerSlug) -> String {
+        let mut value = serde_json::json!({ "server_id": server_id.as_str() });
+        self.insert_into(server_id, &mut value);
+        #[expect(
+            clippy::expect_used,
+            reason = "the embedded partial only reads the variables set above; tests render it"
+        )]
+        let rendered = HANDLEBARS
+            .render("workflow", &value)
+            .expect("embedded workflow partial renders");
+        rendered.replace("\r\n", "\n")
     }
 }
 
@@ -267,6 +321,8 @@ struct ListedCategory<'a> {
 #[derive(Serialize)]
 struct ListedTool<'a> {
     typescript_name: &'a str,
+    /// The name `call` takes, when it is not the TypeScript name.
+    mcp_name: Option<String>,
     description: &'a str,
 }
 
@@ -285,6 +341,7 @@ impl<'a> Listing<'a> {
                     .take(MAX_LISTED_TOOLS_PER_CATEGORY)
                     .map(|tool| ListedTool {
                         typescript_name: &tool.typescript_name,
+                        mcp_name: distinct_mcp_name(tool),
                         description: &tool.description,
                     })
                     .collect(),
@@ -415,10 +472,8 @@ pub fn render_skill_md(
     )]
     let listing = serde_json::to_value(Listing::new(context)).expect("Listing is infallible");
     value["listing"] = listing;
-    let paths = WorkflowPaths::new(&context.server_id, context.servers_dir.as_ref());
-    value["catalog_path"] = paths.catalog_path.into();
-    value["run_command"] = paths.run_command.into();
-    value["servers_root"] = paths.servers_root.into();
+    WorkflowPaths::new(&context.server_id, context.servers_dir.as_ref())
+        .insert_into(&context.server_id, &mut value);
 
     // The frontmatter `name:` above is YAML-safe via `to_yaml_block`, but the body's
     // `# {{{skill_name}}}` heading is a separate splice point with a separate safety
@@ -468,6 +523,21 @@ mod tests {
     use crate::types::{SkillCategory, SkillTool, ToolExample};
     use mcp_execution_core::{ServerId, ServerSlug};
     use std::assert_matches;
+
+    /// Heading lines and fence delimiter lines after the frontmatter: the Markdown structure a
+    /// hostile value must not change.
+    fn structure(md: &str) -> (usize, usize) {
+        let body = md
+            .split("\n---\n")
+            .nth(1)
+            .expect("a body after frontmatter");
+        let headings = body.lines().filter(|l| l.starts_with('#')).count();
+        let fences = body
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        (headings, fences)
+    }
 
     fn description(text: &str) -> SkillDescription {
         SkillDescription::new(text).unwrap()
@@ -588,23 +658,15 @@ mod tests {
         );
 
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
+        let mut benign = context;
+        benign.use_case_hints = vec!["safe hint".to_string()];
+        let benign = render_skill_md(&benign, CatalogInsertion::Static).unwrap();
 
         assert!(md.contains("## Use Cases"), "{md}");
-        // With no tools/categories, only the static H1 title, "## Use Cases", "## Workflow",
-        // "## Privileges" and "## Tools" headings may start a line (5 total); the injected "###
-        // Injected Heading" must have been flattened into the hint's single bullet line
-        // instead of starting its own.
         assert_eq!(
-            md.lines().filter(|l| l.starts_with('#')).count(),
-            5,
-            "hostile hint must not introduce a new heading line: {md}"
-        );
-        assert_eq!(
-            md.lines()
-                .filter(|l| l.trim_start().starts_with("```"))
-                .count(),
-            6,
-            "hostile hint must not introduce a new fenced-code-block delimiter line: {md}"
+            structure(&md),
+            structure(&benign),
+            "hostile hint must not add a heading or fence line: {md}"
         );
         assert!(
             md.contains("Injected Heading"),
@@ -807,24 +869,15 @@ mod tests {
         );
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
-        // The hostile description must be flattened to a single line before reaching
-        // the template: no new heading line (only the one legitimate "### Test"
-        // category heading may start a line), and no new fenced-code-block *delimiter
-        // line* beyond the 3 static fenced pairs already present in the
-        // "Workflow" section. A literal "```" surviving mid-line (not at line start) is
-        // inert Markdown-wise — a fence only opens/closes at the start of a line —
-        // so the check must look at line starts, not raw substring counts.
+        // A literal "```" surviving mid-line is inert: a fence only opens or closes at the start
+        // of a line, so the check looks at line starts.
+        let mut benign = context;
+        benign.categories[0].tools[0].description = "safe text".to_string();
+        let benign = render_skill_md(&benign, CatalogInsertion::Static).unwrap();
         assert_eq!(
-            md.lines().filter(|l| l.starts_with("###")).count(),
-            1,
-            "tool description must not introduce a new heading line: {md}"
-        );
-        assert_eq!(
-            md.lines()
-                .filter(|l| l.trim_start().starts_with("```"))
-                .count(),
-            6,
-            "tool description must not introduce a new fenced-code-block delimiter line: {md}"
+            structure(&md),
+            structure(&benign),
+            "tool description must not add a heading or fence line: {md}"
         );
         assert!(
             md.contains("Injected Heading"),
@@ -890,31 +943,17 @@ mod tests {
 
         let md = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
-        // Everything up to the frontmatter's closing "---" is YAML, not Markdown — a
-        // "```"-shaped line inside `name`'s YAML block-literal scalar is inert there, so
-        // only the *body* (after the frontmatter) is meaningful to scan for injected
-        // Markdown structure.
+        // Everything up to the frontmatter's closing "---" is YAML, not Markdown.
         let body = md
             .split("\n---\n")
             .nth(1)
             .expect("md must have a body after frontmatter");
-
-        // Only the static "## Workflow"/"## Privileges"/"## Tools" headings, the H1 title
-        // heading, and the one legitimate "### Test" category heading may start a line (5
-        // total); the injected "### Injected Heading" must have been flattened into the H1
-        // line instead of starting its own.
+        context.skill_name = "evil".to_string();
+        let benign = render_skill_md(&context, CatalogInsertion::Static).unwrap();
         assert_eq!(
-            body.lines().filter(|l| l.starts_with('#')).count(),
-            5,
-            "hostile skill_name must not introduce a new heading line in the body: {body}"
-        );
-        assert_eq!(
-            body.lines()
-                .filter(|l| l.trim_start().starts_with("```"))
-                .count(),
-            6,
-            "hostile skill_name must not introduce a new fenced-code-block delimiter line in \
-             the body: {body}"
+            structure(&md),
+            structure(&benign),
+            "hostile skill_name must not add a heading or fence line in the body: {body}"
         );
         assert!(
             body.contains("Injected Heading"),
@@ -1089,6 +1128,121 @@ mod tests {
         assert!(!rendered.contains(" @notes"), "{rendered}");
     }
 
+    /// Issue #790: `call` takes the MCP name, so the skill and the prompt give it wherever the
+    /// TypeScript name differs.
+    #[test]
+    fn a_tool_is_listed_with_the_mcp_name_where_the_typescript_name_differs() {
+        let tool = |name: &str, typescript_name: &str| {
+            crate::ParsedToolFile::new(
+                name.to_string(),
+                typescript_name.to_string(),
+                ServerId::new("test").unwrap(),
+                vec![],
+                vec![],
+            )
+        };
+        let context = crate::build_skill_context(
+            &ServerSlug::new("test").unwrap(),
+            &[
+                tool("create_item", "createItem"),
+                tool("list-items", "listItems"),
+                tool("echo", "echo"),
+            ],
+            None,
+            None,
+            None,
+        );
+
+        let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
+
+        for expected in [
+            "- `createItem` (MCP name `create_item`) — ",
+            "- `listItems` (MCP name `list-items`) — ",
+            "- `echo` — ",
+        ] {
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+        }
+        for expected in [
+            "**create_item** (TypeScript name: createItem)",
+            "**list-items** (TypeScript name: listItems)",
+            "**echo**: ",
+        ] {
+            assert!(
+                context.generation_prompt.contains(expected),
+                "{expected}: {}",
+                context.generation_prompt
+            );
+        }
+    }
+
+    #[test]
+    fn colliding_tool_names_are_each_listed_with_their_own_mcp_name() {
+        let tool = |name: &str, typescript_name: &str| {
+            crate::ParsedToolFile::new(
+                name.to_string(),
+                typescript_name.to_string(),
+                ServerId::new("test").unwrap(),
+                vec![],
+                vec![],
+            )
+        };
+        let context = crate::build_skill_context(
+            &ServerSlug::new("test").unwrap(),
+            &[tool("get_item", "getItem"), tool("getItem", "getItem_2")],
+            None,
+            None,
+            None,
+        );
+
+        let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
+
+        for expected in [
+            "- `getItem` (MCP name `get_item`) — ",
+            "- `getItem_2` (MCP name `getItem`) — ",
+        ] {
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+        }
+    }
+
+    /// Issues #791 and #794: the render and the prompt carry the same workflow, which covers
+    /// saved scripts and the `mcp.json` entry `call` and `run` need.
+    #[test]
+    fn render_and_prompt_cover_saved_scripts_and_the_server_entry() {
+        let context =
+            crate::build_skill_context(&ServerSlug::new("manual1").unwrap(), &[], None, None, None);
+
+        let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
+
+        for expected in [
+            "mcp-execution-cli scripts list --server manual1",
+            "mcp-execution-cli run ~/.claude/skills/manual1/scripts/<name>.ts",
+            "mcp-execution-cli run --save <name> script.ts",
+            "the `manual1` entry under `mcpServers` in `~/.claude/mcp.json`",
+            r#"{"mcpServers":{"manual1":{"command":"<server command>","args":[]}}}"#,
+        ] {
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+            assert!(context.generation_prompt.contains(expected), "{expected}");
+        }
+    }
+
+    /// The header the skill shows must be one `run --save` accepts once its blanks are filled.
+    #[test]
+    fn the_shown_script_header_parses_once_filled_in() {
+        let context =
+            crate::build_skill_context(&ServerSlug::new("acme").unwrap(), &[], None, None, None);
+        let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
+
+        let start = rendered.find("/*! mcp-script").expect("a header example");
+        let end = start + rendered[start..].find("\n*/").expect("a closed header") + 3;
+        let filled = rendered[start..end]
+            .replace("<name>", "triage")
+            .replace("<what it does>", "Triage issues")
+            .replace("<MCP tool name>", "list_issues");
+
+        let header = crate::scripts::parse_header(&filled).expect("the shown header parses");
+        assert_eq!(header.server().map(ServerId::as_str), Some("acme"));
+    }
+
     #[test]
     fn a_non_identifier_tool_name_is_shown_unescaped_in_its_code_span() {
         let tool = crate::ParsedToolFile::new(
@@ -1108,7 +1262,10 @@ mod tests {
 
         let rendered = render_skill_md(&context, CatalogInsertion::Static).unwrap();
 
-        assert!(rendered.contains("- `\"a b\"` — "), "{rendered}");
+        assert!(
+            rendered.contains("- `\"a b\"` (MCP name `t`) — "),
+            "{rendered}"
+        );
         assert!(!rendered.contains("&quot;"), "{rendered}");
     }
 }

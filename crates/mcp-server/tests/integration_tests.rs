@@ -11,8 +11,9 @@
 use jiff::{SignedDuration, Timestamp};
 use mcp_execution_core::{ServerConfig, ServerId, ToolName};
 use mcp_execution_introspector::{ServerCapabilities, ServerInfo, ToolInfo};
+use mcp_execution_server::state::StateError;
 use mcp_execution_server::{
-    CategorizedTool, GeneratorService, PendingGeneration, StateManager, SystemClock,
+    CategorizedTool, GeneratorService, OutputDirError, PendingGeneration, StateManager, SystemClock,
 };
 use rmcp::ServiceExt;
 use rmcp::handler::server::ServerHandler;
@@ -250,7 +251,7 @@ async fn test_state_manager_workflow() {
         .unwrap();
 
     // Store pending generation
-    let pending = PendingGeneration::new(server_id, server_info, config, None, &SystemClock);
+    let pending = PendingGeneration::new(server_id, server_info, config, &SystemClock);
     let session_id = state.store(pending.clone()).await.unwrap();
 
     // Verify it's stored
@@ -294,7 +295,7 @@ async fn test_multiple_concurrent_sessions() {
             .build()
             .unwrap();
 
-        let pending = PendingGeneration::new(server_id, server_info, config, None, &SystemClock);
+        let pending = PendingGeneration::new(server_id, server_info, config, &SystemClock);
         let session_id = state.store(pending).await.unwrap();
         sessions.push(session_id);
     }
@@ -324,7 +325,7 @@ async fn test_state_manager_handles_expiration() {
         .unwrap();
 
     // Create and manually expire a session
-    let mut pending = PendingGeneration::new(server_id, server_info, config, None, &SystemClock);
+    let mut pending = PendingGeneration::new(server_id, server_info, config, &SystemClock);
     pending.expires_at = Timestamp::now() - SignedDuration::from_hours(1);
 
     let session_id = state.store(pending).await.unwrap();
@@ -383,6 +384,47 @@ async fn test_state_manager_get_without_consuming() {
     // Now it should be gone
     let gone = state.get(session_id).await;
     assert!(gone.is_none());
+}
+
+// ============================================================================
+// Error Enum Tests
+// ============================================================================
+
+// A wildcard arm after every variant is reachable only while the enum is `#[non_exhaustive]`, so
+// removing the attribute fails this file to compile (issue #824).
+
+#[deny(unreachable_patterns)]
+const fn output_dir_error_kind(error: &OutputDirError) -> &'static str {
+    match error {
+        OutputDirError::InvalidServerId { .. }
+        | OutputDirError::AbsolutePath { .. }
+        | OutputDirError::ParentTraversal { .. }
+        | OutputDirError::ServerDirIsSymlink { .. }
+        | OutputDirError::Escape { .. }
+        | OutputDirError::NotADirectory { .. } => "caller",
+        OutputDirError::CreateDir { .. } | OutputDirError::Io(_) => "environment",
+        _ => "unknown",
+    }
+}
+
+#[deny(unreachable_patterns)]
+const fn state_error_kind(error: &StateError) -> &'static str {
+    match error {
+        StateError::AtCapacity { .. } => "count",
+        StateError::MemoryBudgetExceeded { .. } => "bytes",
+        _ => "unknown",
+    }
+}
+
+#[test]
+fn test_public_error_enums_are_non_exhaustive() {
+    let io = OutputDirError::Io(std::io::Error::other("boom"));
+
+    assert_eq!(output_dir_error_kind(&io), "environment");
+    assert_eq!(
+        state_error_kind(&StateError::AtCapacity { limit: 1 }),
+        "count"
+    );
 }
 
 // ============================================================================
@@ -520,5 +562,5 @@ fn create_test_pending(server_id_str: &str) -> PendingGeneration {
         .build()
         .unwrap();
 
-    PendingGeneration::new(server_id, server_info, config, None, &SystemClock)
+    PendingGeneration::new(server_id, server_info, config, &SystemClock)
 }

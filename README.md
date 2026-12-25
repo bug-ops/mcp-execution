@@ -66,6 +66,13 @@ The install uses the `Cargo.lock` shipped with the release, so dependency fixes 
 
 Download from [GitHub Releases](https://github.com/bug-ops/mcp-execution/releases/latest):
 
+Releases after 0.13.0 need:
+
+- **Linux:** glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8 and later). There is no musl build; on Alpine use `cargo install`.
+- **Windows:** no Visual C++ redistributable.
+
+The 0.13.0 Linux binaries need glibc 2.39.
+
 ```bash
 # macOS (Apple Silicon)
 curl -L https://github.com/bug-ops/mcp-execution/releases/latest/download/mcp-execution-cli-macos-arm64.tar.gz | tar xz
@@ -83,6 +90,17 @@ curl -L https://github.com/bug-ops/mcp-execution/releases/latest/download/mcp-ex
 # Download mcp-execution-cli-windows-amd64.zip or
 # mcp-execution-cli-windows-arm64.zip from the releases page
 ```
+
+Each archive of a release after 0.13.0 has a build provenance attestation. To check, with the [GitHub CLI](https://cli.github.com/), that a download was built by this repository's release workflow:
+
+```bash
+gh attestation verify mcp-execution-cli-linux-amd64.tar.gz \
+  --repo bug-ops/mcp-execution \
+  --signer-workflow bug-ops/mcp-execution/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
+Download the archive to a file to verify it (the `curl ... | tar` commands above do not keep one).
 
 </details>
 
@@ -174,7 +192,7 @@ node ~/.claude/servers/github/createIssue.ts '{"owner":"myorg","repo":"myrepo","
 Outside `run` this starts a hidden `mcp-execution-cli helper` process. The binary is `$MCP_EXECUTION_CLI` when set, otherwise `mcp-execution-cli` on `PATH`; a set but unusable `MCP_EXECUTION_CLI` is an error and never falls back to `PATH`.
 
 > [!NOTE]
-> Generated files are TypeScript that Node.js runs directly. This needs Node.js 22.18.0 or newer (on the 23 line, 23.6.0 or newer), or Bun or Deno (see [Supported Runtimes](#supported-runtimes)); `mcp-execution-cli setup` checks for one, and reports whether the helper binary is found.
+> Generated files are TypeScript that Node.js runs directly. This needs Node.js 24.7.0 or newer (the end-of-life 25 line is not supported), or Bun or Deno (see [Supported Runtimes](#supported-runtimes)); `mcp-execution-cli setup` checks for one, and reports whether the helper binary is found.
 
 ### Run a Script
 
@@ -211,7 +229,7 @@ Optional checks and limits:
 | `--typecheck` | Runs `tsc --noEmit` first and exits 2 before node starts on a type error. Skipped with a note, and the script runs, when `tsc` is missing, when Node type definitions are not installed, or when the dependencies of the generated SDK are not installed (run `npm install` in the server directory to enable the check). Real type errors in your script still exit 2. |
 | `--dry-run` | Executes only the tools listed under `reads` in the policy file and skips every other call, rejecting it with `write_skipped`; the report lists the skipped writes and says the result is incomplete. |
 | `--policy FILE` | Policy file for `--dry-run`: JSON `{"version":1,"reads":["github/list_issues"]}`. Default: `mcp-execution/policy.json` in the per-user config directory. The default policy is empty, so every call counts as a write. |
-| `--restrict` | Limits file reads to the script, the servers directory and the run directory, and grants no file writes, child processes or workers. Network access is narrowed only on Node.js 25 and later. On Windows the flag needs Node.js below 25 (exit 2 otherwise), so network access is not narrowed there. |
+| `--restrict` | Limits file reads to the script, the servers directory and the run directory, and grants no file writes, child processes or workers. Network access is narrowed only on Node.js 26 and later. On Windows the flag needs Node.js 24 (exit 2 otherwise), so network access is not narrowed there. |
 | `--save NAME` | Saves the script as a named recipe after it exits 0 (see below). `--overwrite` replaces an existing recipe. |
 
 > [!WARNING]
@@ -253,7 +271,7 @@ Exit 0: no drift. Exit 5: the tool list or endpoint differs from the recorded on
 
 | Runtime | Generated tool files (`<runtime> <tool>.ts '<json>'`) | `run`, `--typecheck`, `--restrict` |
 |---------|------------------------------------------------------|-------------------------------------|
-| Node.js 22.18+ (on the 23 line, 23.6+) | Supported | Supported; on 22.18 name a script with a top-level `for await` `.mts` |
+| Node.js 24.7+ (not 25) | Supported | Supported |
 | Bun | Supported (tested with `bun <tool>.ts '<json>'`) | Not supported: `run` starts Node.js |
 | Deno | Supported (tested with `deno run -A <tool>.ts '<json>'`) | Not supported: `run` starts Node.js |
 
@@ -261,7 +279,7 @@ The Bun and Deno rows are exercised by `acceptance_runtime_compat` against the f
 
 `setup` accepts a suitable Node.js. Without one it runs a one-line `.ts` file with Bun, then Deno, and reports the first that works together with a caveat: `run`, `--typecheck` and `--restrict` still need Node.js. With `--format json` the result names it in `runtime` (`name`, `version`) and carries `caveat` (`null` for Node.js).
 
-- **Node.js below 22.18:** run a tool file through a TypeScript loader, for example `npx tsx <tool>.ts '<json>'`; `run`, `typecheck` and `--restrict` still need Node.js 22.18 or newer.
+- **Unsupported Node.js:** run a tool file through a TypeScript loader, for example `npx tsx <tool>.ts '<json>'`; `run`, `typecheck` and `--restrict` still need Node.js 24.7 or newer (not 25).
 
 ## Key Features
 

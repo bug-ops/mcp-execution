@@ -80,14 +80,12 @@ concurrently-discovered servers' log output be correlated.
      process — deliberately *not* relying on `rmcp`'s own `TokioChildProcess`
      cleanup, whose `tokio::spawn`-based `Drop` can be starved under a
      short-lived runtime); wires stdout through a **size-bounded** decoder
-     (`bounded_response_stream`, see [[#Response-line bounding (stdio)]])
+     (`bounded_response_stream`, see [[#4. Response-Line Bounding (stdio)]])
      instead of `rmcp`'s default unbounded `AsyncRwTransport`; always kills
      the child afterward regardless of outcome.
    - `Http`/`Sse` → `discover_via_http`: builds a `StreamableHttpClientTransport`
-     with caller headers converted to `http::HeaderValue`/`HeaderName`. **SSE
-     events are bounded** by `rmcp`'s `max_sse_event_size`, set explicitly to
-     match rmcp's own default; **JSON bodies (success and error) are
-     unbounded** — see [[#Known gap HTTP JSON response size]].
+     with caller headers converted to `http::HeaderValue`/`HeaderName` and the
+     response limits of [[#5. HTTP Response Limits]] set explicitly.
 
    Both branches converge on a single private `connect_and_list_tools`
    helper, generic over the connect future each transport builds (issue
@@ -134,68 +132,71 @@ concurrently-discovered servers' log output be correlated.
    any violation, naming the specific tool. Also enforces
    [`ToolName::new`]'s invariant on every tool's `name` — see the error table
    below.
-7. Cache result in `self.servers`, keyed by the just-built `ServerInfo`'s own
-   `info.id.clone()` — **not** the `server_id` parameter threaded through
-   steps 1–6 — so the map key is structurally derived from the value's own
-   identity and cannot drift from it, even though both are sourced from the
-   same identifier in every call today (issue #317, no public API change).
-   Return `ServerInfo`.
+7. Return `ServerInfo`; nothing is retained.
 
 ## 4. Response-Line Bounding (stdio)
 
 `rmcp`'s default `(ChildStdout, ChildStdin)` transport reads lines via an
 unbounded `BufReader::read_until`, bypassing `JsonRpcMessageCodec`'s own
 `max_length` entirely. This crate replaces that with an explicit
-`FramedRead` over a custom `BoundedResponseDecoder` wrapping
-`JsonRpcMessageCodec`, capped at `MAX_RESPONSE_LINE_SIZE` = 4 MiB (private
-constant, matches `mcp-server`'s `MAX_REQUEST_LINE_SIZE` for consistency,
-not derivation — this bounds an **untrusted server's** responses, that one
-bounds an already-trusted local client's requests).
+`FramedRead` over `RecoveringCodec<RoleClient>` (`codec.rs`), capped at
+`MAX_RESPONSE_LINE_SIZE` = 4 MiB (private constant, matches `mcp-server`'s
+`MAX_REQUEST_LINE_SIZE` for consistency, not derivation — this bounds an
+**untrusted server's** responses, that one bounds an already-trusted local
+client's requests).
 
-- An oversized/malformed/skipped line is **dropped, logged at WARN**, not
-  treated as a hard error — the request it was answering then runs out its
-  timeout and surfaces as `Error::Timeout` rather than a distinct
-  size-limit error (there is no request id to correlate a dropped, unparsed
-  line back to).
+**One decoder for both directions (#814).** `RecoveringCodec<R: ServiceRole>`
+and its item `DecodedFrame<R>` hold the blank-line peek and the mid-discard
+state once. They are `#[doc(hidden)]` public items so `mcp-execution-server`
+can use them; each side adds only its own policy (the server: admission
+control; the client: ending the stream).
+
+- A blank or whitespace-only line is skipped without a log entry.
+- An oversized or unparsable line is dropped and logged at WARN, with the parser
+  message sanitized. Free-form text a server prints on stdout is such a line.
+- **A dropped line that was a reply ends discovery at once (#834).** An
+  oversized line fails with `ResourceLimitExceeded` /
+  `ResourceKind::ResponseLine`. A line that does not decode and has the shape of
+  a JSON-RPC response (`"jsonrpc": "2.0"`, a number or string `id`, no `method`,
+  a `result` or `error`) fails with `ConnectionFailed`, whose cause names the
+  parser error (for example `recursion limit exceeded`). The shape is read
+  without recursion, so depth does not hide it. Discovery has one request in
+  flight, so no id matching is needed. The private `ReplyWatch` carries the
+  reason from the stream to the failed request.
+- A `Session` ends only on an oversized line (section 10): concurrent calls
+  share its stream, so one undecodable reply does not end it. `Introspector::connect` reports such a line in the
+  handshake with the same `ResourceLimitExceeded` as discovery.
 - A genuine I/O error still ends the session immediately (not retried).
-- Blank/whitespace-only lines are silently skipped without a WARN log
-  (avoids log-volume amplification from noisy stdout).
 - `tokio_util`'s internal buffer grows by doubling, so peak buffer capacity
   during an oversized-line attack can reach ~4x `MAX_RESPONSE_LINE_SIZE`
   before rejection — still strictly bounded, just not 1:1 with the cap.
 
-## 5. Known Gap: HTTP JSON Response Size
+## 5. HTTP Response Limits
 
-As of `rmcp` 3.1.2, SSE events are bounded: `discover_via_http` sets
-`StreamableHttpClientTransportConfig::max_sse_event_size` explicitly (16 MiB,
-matching `rmcp`'s own default, pinned locally so an upstream default change
-cannot silently loosen this crate's bound) — an oversized SSE event is
-rejected instead of buffered (issue #226, narrowed by #390).
+`connect_http_client` sets the three `StreamableHttpClientTransportConfig`
+limits explicitly, each equal to `rmcp` 3.16's default, so an upstream change
+cannot silently loosen them (#226, #390, #782):
 
-The plain JSON response path remains unbounded: `rmcp` deserializes it via
-`reqwest::Response::json`, buffering the body **fully in memory** before this
-crate's own `MAX_TOOL_COUNT`/`MAX_SCHEMA_SIZE_BYTES` checks ever run, with no
-`rmcp`-provided config knob to bound it. A non-2xx error response is read
-the same unbounded way and folded into the resulting error's message, so a
-hostile server can force a large buffer (plus a copy of it in the error
-value) by answering with an oversized error body — same root cause, no
-separate tracking needed. The only mitigation is
-`ServerConfig::discover_timeout` (bounds *how long* an unbounded body can be
-read, not *how large* it can grow).
+| Setting | Value | Applies to |
+|---|---|---|
+| `max_json_response_size` | 16 MiB | a complete `application/json` reply, including a JSON-RPC error body |
+| `max_error_response_size` | 64 KiB | the diagnostic prefix kept of a non-success response body |
+| `max_sse_event_size` | 16 MiB | one SSE event |
 
-This is a known upstream limitation, not something fixable from this crate:
-the unbounded `.json()`/`.text()` calls live inside `rmcp`'s own
-`impl StreamableHttpClient for reqwest::Client`, and the only override point
-(`StreamableHttpClientTransport::with_client`) requires reimplementing
-`post_message`/`get_stream`/`delete_session` against helpers (`bounded_sse_stream`,
-`DEFAULT_MAX_SSE_EVENT_SIZE`, `validate_custom_header`, `RESERVED_HEADERS`)
-that `rmcp` keeps `pub(crate)`. Doing so would trade the JSON bound for the
-loss of the already-working SSE bound and of reserved-header validation — a
-net regression — while adding a direct `reqwest` dependency this crate
-deliberately avoids. A `Content-Length` pre-check is also unsound: the
-header is absent for chunked responses, exactly what an attacker would send.
-There is no version-gated condition left to revisit this under; it stays
-open until `rmcp` exposes a JSON-body size knob.
+A reply over a limit fails the request with `ConnectionFailed`; this covers tool
+results of a `Session` as well.
+
+### Transport security
+
+- The HTTP client is `reqwest` over `rustls` with `aws-lc-rs`. The crate
+  requires `rustls` 0.23.49 or later with `prefer-post-quantum`, so the first
+  key share is `X25519MLKEM768` (#781); downstream users of the library get the
+  same minimum. `tests/post_quantum_test.rs` checks the `ClientHello` on the
+  wire, and `deny.toml` bans `ring` and older `rustls` (#806).
+- When headers are configured for an `http://` URL whose host is not loopback,
+  or that URL carries userinfo (which the client sends as `Authorization`),
+  `connect_http_client` logs a WARN naming the server and the header names,
+  never the values (#810). The connection is not refused.
 
 ## 6. Error Conditions
 
@@ -205,6 +206,9 @@ open until `rmcp` exposes a JSON-body size knob.
 | Process spawn fails (stdio) | `ConnectionFailed { server, source }` |
 | Connect handshake exceeds `connect_timeout` | `Timeout { operation: "connect to {id}", duration_secs }` |
 | `tools/list` exceeds `discover_timeout` | `Timeout { operation: "list_all_tools for {id}", duration_secs }` |
+| A stdio line over the line cap | `ResourceLimitExceeded { resource: ResourceKind::ResponseLine { server_id }, .. }` |
+| A stdio response that does not decode | `ConnectionFailed`, the cause naming the parser error |
+| An HTTP or SSE reply over its limit | `ConnectionFailed` |
 | Accumulated tool count > `MAX_TOOL_COUNT` during paging | `ResourceLimitExceeded { resource: ResourceKind::ToolCount { server_id }, .. }` |
 | Single tool's name/description/schema exceeds its bound | `ResourceLimitExceeded { resource: ResourceKind::ToolNameLength \| DescriptionLength { tool_name } \| InputSchemaSize { tool_name } \| OutputSchemaSize { tool_name }, .. }` |
 | Tool name fails `ToolName::new`'s invariant (e.g. contains `/`, empty) | `ValidationError { field: "tool name", reason }` — hard-fails the *entire* `discover_server` call via `?`-propagation, exactly like an oversized name/description/schema above: a single malformed tool name is not skipped-with-a-warning while the rest of the server's tools are returned (#287) |
@@ -300,8 +304,8 @@ Ask first: making any consumer read a hint for a decision (that belongs to the d
   `ResourceKind` variant, and the helper pool evicts that session, so the next call reconnects rather than reading a
   desynchronised stream. Architect ruling (D18): this applies to session streams only; the flag is raised, the pending
   call fails at once with `ResourceLimitExceeded` / `ResourceKind::ResponseLine`, the session is poisoned and the pool
-  evicts it via `Arc::ptr_eq`. Discovery passes no flag, so `discover_server` is unchanged (FR-039.33). `actual` is set to
-  the limit plus 1, a lower bound and not the observed size; `Session::is_poisoned` reports the state.
+  evicts it via `Arc::ptr_eq`. `actual` is set to the limit plus 1, a lower bound and not the observed size;
+  `Session::is_poisoned` reports the state. Discovery fails the same way since #834 (section 4).
 - **Limitation.** Multi-round-trip (MRTR) and task replies are `ConnectionFailed`: the client handler is `()` and
   cannot answer input requests (verified against rmcp 3.11.0).
 - **Measured cost.** See [[../decisions/ADR-569-runtime-strategy-single-mcp-client]] section 5a for the per-call and cold
@@ -369,8 +373,7 @@ project avoids.
 
 **Constraints.** The call path itself, its output bounds and its exit codes are specified in the
 [[../cli/spec]] (sections 16 to 19); this block owns only the shared connect
-step. The known unbounded HTTP JSON response gap ([[#5. Known Gap: HTTP JSON Response Size]]) is
-inherited by the call path and stated there, not hidden. The `2024-11-05` handshake pin of the
+step. The HTTP response limits ([[#5. HTTP Response Limits]]) apply to the call path too. The `2024-11-05` handshake pin of the
 generated bridge is not copied; negotiation follows the existing connect step and the
 protocol-version decision record.
 
@@ -405,7 +408,8 @@ protocol-version decision record.
 ### Workspace-internal
 
 The `test-fixtures` feature (server-side `rmcp` features for fixture servers) is not a public feature
-(`NFR-COM-033`).
+(`NFR-COM-033`). `RecoveringCodec` and `DecodedFrame` are `#[doc(hidden)]`, shared with `mcp-server` only (#814), and
+outside the semver promise.
 
 ### Foreign types (`NFR-COM-044`)
 

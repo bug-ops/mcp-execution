@@ -7,12 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **Workspace**: the Node.js minimum is 24.7.0 and Node.js 25 is rejected; `NodeVersion::runs_typescript_natively` is renamed to `is_supported`; issue #785
+- **`mcp-execution-cli`, `-server`**: `generate` and `save_categorized_tools` refuse to replace a non-empty directory that is not a generated package; issue #789
+- **`mcp-execution-files`**: export I/O failures are `FilesError::IoError` instead of `InvalidPath`; issue #816
+- **`mcp-execution-server`**: `introspect_server` no longer accepts `output_dir`, and a value still sent is ignored; issue #799
+- **`mcp-execution-server`**: `resolve_output_dir` and `PendingGeneration::new` lose their `output_dir` argument, and `PendingGeneration::output_dir_override` and `IntrospectServerParams::output_dir` are removed; issue #799
+- **`mcp-execution-server`**: the `generate_skill` response no longer carries `categories`; issue #835
+- **`mcp-execution-server`, `-skill`**: `success` and `errors` result fields and `ToolGenerationError` are removed, and `SaveSkillResult::new` drops `success`; issue #823
+- **`mcp-execution-server`**: `OutputDirError` and `StateError` are `#[non_exhaustive]`; issue #824
+- **`mcp-execution-cli`**: flags that do not apply to the transport and repeated `--env` or `--header` names are refused; issues #797, #822
+
+### Added
+
+- **`mcp-execution-files`**: `ReplacePolicy` limits which directories an export may replace; issue #789
+- **`mcp-execution-skill`**: the generated skill shows the required `mcp.json` entry, MCP tool names and saved scripts; issues #790, #791, #794
+- **Release**: release archives carry build provenance attestations; issue #809
+
 ### Changed
 
 - **Dependencies**: `rmcp` 3.16.0, `serde-saphyr` 3.1.0, `tokio` 1.54.2 and `jiff` 1.1.1 (#778)
+- **`mcp-execution-files`**: an export does one full disk sync instead of one per file; issue #833
+- **`mcp-execution-cli`**: `generate` on a server without tools writes an empty package and prints a result; issue #792
+- **`mcp-execution-cli`**: an unsupported `mcp.json` entry is skipped and listed as `unsupported`, and `server list` is sorted; issues #798, #820
+- **CI**: Dependabot updates transitive dependencies, the semver tools are pinned, and PR workflows use `pull_request`; issues #748, #754, #767, #776, #788
+
+### Fixed
+
+- **Release**: Linux binaries are built against glibc 2.28; issue #783
+- **`mcp-execution-files`**: a failed export rollback reports where the previous package is; issue #817
+- **`mcp-execution-introspector`, `-server`**: a lost or over-long reply fails at once and names the cause; issues #814, #834
+- **`mcp-execution-server`**: `generated_at` is the recorded generation time; issue #826
+- **`mcp-execution-cli`, `-server`**: an unreadable `mcp.json` or servers directory is an error, not an empty list; issue #819
+- **`mcp-execution-cli`**: `server validate` reports the parse cause and documents its argument; issues #796, #821
+- **`mcp-execution-skill`**: saved-script headers accept a byte order mark and CRLF; issue #793
+- **Binaries**: `--help` prints plain text with one example per line; issue #795
+- **Docs**: rustdoc, specs and README examples match the code and are compiled as doctests; issues #757, #758, #782
+- **Internal**: response handling, log setup and pending-session storage are deduplicated; issues #815, #825, #827
 
 ### Security
 
+- **`mcp-execution-introspector`**: remote transports send a post-quantum key share first; issue #781
+- **`mcp-execution-introspector`**: a warning when credentials go to a remote host over plain `http`; issue #810
+- **Dependencies**: `deny.toml` rejects `ring`, old `rustls`, `openssl-sys` and `native-tls`; issue #806
+- **`mcp-execution-core`**: the `rmcp` log cap also covers the HTTP client transport; issue #760
+- **`mcp-execution-cli`**: `mcp.json` type errors no longer quote values
+- **CI**: a person's push to a Dependabot branch disables auto-merge; issue #754
 - **Dependencies**: `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, and the yanked `pin-project-lite` 0.2.17 is replaced (#763)
 - **Dependencies**: the yanked `serde`, `serde_core` and `serde_derive` 1.0.229 are replaced with 1.0.230 (#775)
 

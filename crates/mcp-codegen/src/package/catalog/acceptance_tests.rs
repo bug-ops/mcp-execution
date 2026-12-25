@@ -5,6 +5,7 @@ use super::*;
 fn entry(name: &str, params: &str, result: &str) -> CatalogEntry {
     CatalogEntry {
         typescript_name: name.to_string(),
+        tool_name: name.to_string(),
         description: format!("Does {name}"),
         params_type: params.to_string(),
         result_type: result.to_string(),

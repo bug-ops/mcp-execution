@@ -2,7 +2,7 @@
 //! run directly with `node <tool>.ts '<json>'` reaches its server through
 //! `mcp-execution-cli helper` (found via `MCP_EXECUTION_CLI`), over stdio and HTTP.
 //!
-//! Requires the `test-fixtures` feature and Node.js 22.18+.
+//! Requires the `test-fixtures` feature and Node.js 24.7+.
 
 #![cfg(feature = "test-fixtures")]
 #![cfg_attr(

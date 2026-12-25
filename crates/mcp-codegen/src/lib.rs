@@ -52,3 +52,8 @@ pub use common::types::{GeneratedCode, GeneratedFile};
 pub use package::{PackageGenerator, TSCONFIG_JSON};
 #[doc(hidden)]
 pub use template_engine::TemplateEngine;
+
+/// Compiles the README examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

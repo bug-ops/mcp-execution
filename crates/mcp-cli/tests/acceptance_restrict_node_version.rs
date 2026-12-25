@@ -28,7 +28,7 @@ fn grants(paths: [&str; 3]) -> Vec<OsString> {
 fn unix_grants_the_three_reads_on_every_node_version() {
     let paths = ["/work/script.ts", "/home/u/.claude/servers", "/state/r1"];
 
-    for node in ["22.18.0", "24.0.0", "25.0.0", "26.1.0"] {
+    for node in ["24.7.0", "24.9.0", "26.1.0"] {
         assert_eq!(args(paths, node), Some(grants(paths)), "{node}");
     }
 }
@@ -47,7 +47,7 @@ fn windows_grants_plain_paths_below_node_25() {
         r"C:\state\r1",
     ];
 
-    for node in ["22.18.0", "24.9.0"] {
+    for node in ["24.7.0", "24.9.0"] {
         assert_eq!(args(verbatim, node), Some(grants(plain)), "{node}");
     }
 }

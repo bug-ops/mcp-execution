@@ -2,8 +2,8 @@
 //!
 //! File reads are limited to the script, the servers directory and the run directory; no file
 //! writes, child processes or workers are granted, so a script cannot spawn processes either.
-//! Network is narrowed on Node 25 and later only (the permission model does not cover it on
-//! Node 22 to 24); the inherited helper channel needs no network grant on Unix. Windows accepts
+//! Network is narrowed on Node 26 and later only (the permission model does not cover it on
+//! Node 24); the inherited helper channel needs no network grant on Unix. Windows accepts
 //! the flag only below Node 25, so it never narrows the network there. Reads the script imports
 //! from other locations are denied by design.
 
@@ -55,7 +55,7 @@ fn without_verbatim_prefix(path: &Path) -> Cow<'_, Path> {
 /// use mcp_execution_cli::runtime::restrict::permission_args;
 /// use std::path::Path;
 ///
-/// let node = NodeVersion::parse("22.18.0").unwrap();
+/// let node = NodeVersion::parse("24.7.0").unwrap();
 /// let args = permission_args(
 ///     Path::new("script.ts"),
 ///     Path::new("/home/user/.claude/servers"),
@@ -106,7 +106,7 @@ mod tests {
 
     #[cfg(unix)]
     fn node() -> NodeVersion {
-        NodeVersion::parse("22.18.0").unwrap()
+        NodeVersion::parse("24.7.0").unwrap()
     }
 
     #[cfg(unix)]

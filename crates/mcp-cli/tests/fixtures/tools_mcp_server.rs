@@ -12,6 +12,8 @@
 //! When `MCP_FIXTURE_LOG=<path>` is set, one line is appended per `initialize` (`initialize`) and
 //! per `tools/call` (`call <tool>`): the tool name only, never arguments.
 //!
+//! When `MCP_FIXTURE_NO_TOOLS` is set, the stdio and HTTP servers list no tools.
+//!
 //! Tools: `echo`, `structured` (declares an output schema), `empty`, `error`, `large{bytes}`,
 //! `slow{ms}`, `list_items` (read-only), `create_item`, and `delete_item`, which claims to be
 //! read-only although it deletes.
@@ -49,6 +51,9 @@ const LOG_ENV: &str = "MCP_FIXTURE_LOG";
 
 /// Environment variable that makes the HTTP server stall every session `DELETE` forever.
 const HANG_ON_CLOSE_ENV: &str = "MCP_FIXTURE_HANG_ON_CLOSE";
+
+/// Environment variable that empties the tool list.
+const NO_TOOLS_ENV: &str = "MCP_FIXTURE_NO_TOOLS";
 
 /// Largest payload `large` will produce, so a typo cannot exhaust memory.
 const MAX_LARGE_BYTES: usize = 32 * 1024 * 1024;
@@ -173,7 +178,12 @@ impl ServerHandler for ToolsServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> {
-        std::future::ready(Ok(ListToolsResult::with_all_items(tools())))
+        let listed = if std::env::var_os(NO_TOOLS_ENV).is_some() {
+            Vec::new()
+        } else {
+            tools()
+        };
+        std::future::ready(Ok(ListToolsResult::with_all_items(listed)))
     }
 
     async fn call_tool(

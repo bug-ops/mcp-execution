@@ -4,7 +4,7 @@
 //! matched by id, a lost channel rejecting later calls).
 //!
 //! Raw-protocol tests drive an in-process `HelperServer` with a tiny Node client; the rest run
-//! scripts through `run`. Requires the `test-fixtures` feature and Node.js 22.18+.
+//! scripts through `run`. Requires the `test-fixtures` feature and Node.js 24.7+.
 
 #![cfg(feature = "test-fixtures")]
 #![expect(

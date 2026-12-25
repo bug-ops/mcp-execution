@@ -89,7 +89,7 @@ let fs = FilesBuilder::new()
 // The target is one server's directory; its parent must exist
 let target = Path::new("/home/user/.claude/servers/github");
 
-// Default options (atomic writes enabled)
+// Default options (files are synced to disk before the export is published)
 fs.export_to_filesystem(target)?;
 
 // Or with custom options
@@ -101,6 +101,9 @@ fs.export_to_filesystem_with_options(target, &options)?;
 > [!CAUTION]
 > Export replaces the target directory as a whole: files already there that the virtual filesystem
 > does not hold are removed. Never pass a shared directory such as `~/.claude/servers` itself.
+> When a user chooses the target, set `ExportOptions::with_replace_policy` to
+> `ReplacePolicy::GeneratedPackageOnly`, which replaces only an empty directory or a generated
+> package.
 
 > [!NOTE]
 > Paths are used as given (`~` is not expanded) and are validated against directory traversal.
@@ -134,6 +137,7 @@ mcp-execution-files = { version = "0.13", features = ["parallel"] }
 | `FilePath` | Validated file path (newtype) |
 | `FileEntry` | Content and size of one file |
 | `ExportOptions` | Options for disk export |
+| `ReplacePolicy` | Which existing target an export may replace |
 | `FilesError` | Error type for file operations |
 | `FilesResourceKind` | Which export limit was exceeded |
 

@@ -122,7 +122,7 @@ graph LR
 - **User interfaces**: a `clap`-derived command-line interface only; no GUI.
 - **Hardware interfaces**: none beyond a standard POSIX/Windows filesystem
   and process-spawning capability.
-- **Software interfaces**: Node.js 22.18.0 (23.6.0 on the 23 line) or later (external, executes generated
+- **Software interfaces**: Node.js 24.7.0 or later, not 25 (external, executes generated
   output); `tsx`/`deno` (external, alternative execution runtimes; not
   invoked by this project itself).
 - **Communication interfaces**: stdio (subprocess JSON-RPC, both as an MCP
@@ -163,7 +163,7 @@ graph LR
   `setup`'s Unix-only executable-bit step degrades gracefully — always
   reports `files_made_executable: 0` — on non-Unix).
 - Rust: edition 2024, MSRV 1.100 (CI-enforced, rolling stable-minus-two policy; one-time exception, `NFR-POR-012`).
-- Node.js: 22.18.0 (23.6.0 on the 23 line) or later required to execute generated output (not to build/run
+- Node.js: 24.7.0 or later (not 25) required to execute generated output (not to build/run
   `mcp-execution` itself); generated tool files also run under Bun and Deno (#605), `run` needs Node.js.
 - Network: required only for HTTP/SSE-transport target servers and for
   installing the tool/its dependencies; stdio-transport introspection uses
@@ -275,12 +275,9 @@ rather than accepting it.
   2. A single tool exceeding `MAX_TOOL_NAME_LEN` (256 B), `MAX_TOOL_DESCRIPTION_LEN`
      (8 KiB), or `MAX_SCHEMA_SIZE_BYTES` (64 KiB, per input **or** output
      schema) causes discovery to fail, naming the offending tool.
-  3. **Known gap** (not a violation of this requirement, but a documented
-     limitation of the transport it runs over): on an HTTP/SSE-transport
-     server, `rmcp`'s client buffers a full response/SSE event in memory
-     *before* this bound is checked; only `discover_timeout` bounds how long
-     an unbounded read is allowed to run, not how large it grows. This is
-     attributed to `rmcp` 2.2.0, not to this project's own code.
+  3. On an HTTP/SSE-transport server a reply is buffered before this bound is
+     checked, so the transport caps it first: 16 MiB per JSON reply or SSE
+     event, 64 KiB of an error body.
 - *Dependencies*: FR-001
 
 **FR-003**: The system shall validate every `ServerConfig` (shell
@@ -630,7 +627,7 @@ for the single-target views.
      configured `connect_timeout_secs`; stdio entries are checked via `PATH`
      lookup only, http/sse entries via URL well-formedness plus a bounded
      real introspection attempt.
-  2. `server info <server>`/`server validate <command>` perform a full
+  2. `server info <server>`/`server validate <server>` perform a full
      introspection handshake using the entry's own configured timeout.
   3. A server merely slower than 3s but within its own configured timeout
      may legitimately report `unavailable` in `list` while reporting
@@ -639,7 +636,7 @@ for the single-target views.
 - *Dependencies*: FR-001, FR-003
 
 **FR-019**: The system shall validate that the local runtime is ready to
-execute generated tools: Node.js is present and at least version 22.18.0 (23.6.0 on the 23 line),
+execute generated tools: Node.js is present and at least version 24.7.0 and not on the 25 line,
 generated `.ts` files are executable (on Unix), and `~/.claude/mcp.json`
 exists.
 
@@ -649,7 +646,7 @@ exists.
 - *Priority*: Should
 - *Acceptance criteria*:
   1. `setup` fails with a clear error if `node --version` is missing or
-     below 22.18.0 (23.6.0 on the 23 line).
+     below 24.7.0 or on the 25 line.
   2. On Unix, every `.ts` file under `~/.claude/servers/` is made
      executable, and the count of files changed is reported.
   3. On non-Unix platforms, `setup` reports `servers_dir_found: false` and

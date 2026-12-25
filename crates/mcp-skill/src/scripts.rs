@@ -49,7 +49,7 @@ pub const MAX_HEADER_TEXT_CHARS: usize = 200;
 /// Attempts at an unused staging name before `save` gives up.
 const MAX_STAGING_ATTEMPTS: usize = 8;
 
-const HEADER_OPEN: &str = "/*! mcp-script\n";
+const HEADER_OPEN: &str = "/*! mcp-script";
 const HEADER_CLOSE: &str = "\n*/";
 const HEADER_VERSION: u8 = 1;
 const SCRIPTS_DIR: &str = "scripts";
@@ -558,6 +558,8 @@ fn parse_tool_ref(raw: &str) -> Result<ToolRef, ScriptError> {
 
 /// Reads and validates the header block at the start of `text` without executing anything.
 ///
+/// A leading byte order mark and CRLF line endings are accepted, as common editors write them.
+///
 /// Only the header is inspected: the closing `*/` must come within [`MAX_HEADER_BYTES`], the
 /// JSON must have the shape of ADR-579 (version 1, unknown keys refused), the name must be a
 /// valid [`RecipeName`], the text fields bounded, and every referenced tool on one server.
@@ -579,9 +581,20 @@ fn parse_tool_ref(raw: &str) -> Result<ToolRef, ScriptError> {
 /// assert!(parse_header("console.log(1);").is_err());
 /// ```
 pub fn parse_header(text: &str) -> Result<ScriptHeader, ScriptError> {
+    // A `\r` left before the JSON or the closing `*/` is JSON whitespace.
     let rest = text
+        .trim_prefix('\u{feff}')
         .strip_prefix(HEADER_OPEN)
-        .ok_or_else(|| invalid("the script must start with an mcp-script header block"))?;
+        .and_then(|rest| {
+            rest.strip_prefix('\n')
+                .or_else(|| rest.strip_prefix("\r\n"))
+        })
+        .ok_or_else(|| {
+            invalid(&format!(
+                "the script must start with an mcp-script header block, whose first line is \
+                 exactly `{HEADER_OPEN}`"
+            ))
+        })?;
     let end = rest
         .find(HEADER_CLOSE)
         .filter(|end| *end <= MAX_HEADER_BYTES)
@@ -1036,6 +1049,32 @@ mod tests {
         let padding = "x".repeat(MAX_HEADER_BYTES + 1);
         let text = format!("/*! mcp-script\n{{\"v\":1,\"name\":\"{padding}\"}}\n*/\n");
         assert!(parse_header(&text).is_err());
+    }
+
+    #[test]
+    fn header_accepts_crlf_line_endings_and_a_byte_order_mark() {
+        let lf = header_text("");
+        let crlf = lf.replace('\n', "\r\n");
+        for text in [
+            crlf.clone(),
+            format!("\u{feff}{lf}"),
+            format!("\u{feff}{crlf}"),
+        ] {
+            let header = parse_header(&text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert_eq!(header.name.as_str(), "a");
+        }
+    }
+
+    #[test]
+    fn a_missing_header_names_the_required_first_line() {
+        for text in [
+            "console.log(1);",
+            "/* mcp-script\n{}\n*/\n",
+            "/*! mcp-script {}",
+        ] {
+            let message = parse_header(text).unwrap_err().to_string();
+            assert!(message.contains("`/*! mcp-script`"), "{message}");
+        }
     }
 
     #[test]

@@ -7,7 +7,10 @@
 //! 3. Generates structured context for skill creation
 //! 4. Returns a prompt for Claude to generate optimal SKILL.md content
 
-use super::common::{ServersDir, SkillsDir};
+use super::common::{
+    ServersDir, SkillsDir, load_mcp_config, lookup_server_entry, mcp_config_exists, mcp_config_path,
+};
+use crate::formatters::error_chain;
 use anyhow::{Context, Result, bail};
 use mcp_execution_core::Error as CoreError;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
@@ -15,7 +18,7 @@ use mcp_execution_core::{ServerSlug, counted};
 use mcp_execution_skill::{
     CatalogInsertion, GenerateSkillResult, ParsedToolFile, ScanResult, ServersDirText, SkillName,
     TemplateError, build_skill_context, render_skill_md, scan_tools_directory,
-    skill_directory_name,
+    server_entry_example, skill_directory_name,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -199,12 +202,12 @@ pub async fn run(
         counted(context.tool_count, "tool", "tools"),
     );
 
-    // Two independent, additive warning sources (issue #473): scan-time drift
-    // (`scan_result.warnings`) and `use_case_hints` sanitization warnings already carried on
-    // `context.warnings` (populated by `build_skill_context`, see its doc comment). Neither
-    // overwrites the other.
+    // Additive warning sources (issue #473): scan-time drift (`scan_result.warnings`), the
+    // `use_case_hints` sanitization warnings carried on `context.warnings`, and a missing
+    // `mcp.json` entry. None overwrites another.
     let mut warnings = scan_result.warnings;
     warnings.extend(context.warnings.iter().cloned());
+    warnings.extend(missing_server_entry_warning(&server));
 
     let result = SkillWriteResult {
         success: true,
@@ -215,6 +218,33 @@ pub async fn run(
     };
 
     crate::formatters::emit(&result, output_format, ExitCode::SUCCESS)
+}
+
+/// The warning for a package whose skill commands cannot run yet: `call` and `run` start a server
+/// only from the `~/.claude/mcp.json` entry named by its id. `None` when that entry is usable.
+#[must_use]
+pub fn missing_server_entry_warning(server: &ServerSlug) -> Option<String> {
+    match has_usable_entry(server.as_str()) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "'call' and 'run' cannot start server '{server}': ~/.claude/mcp.json has no usable \
+             entry of that name. Add {} with the command the server was generated from (an HTTP \
+             server takes \"type\":\"http\" and \"url\")",
+            server_entry_example(server)
+        )),
+        Err(error) => Some(format!(
+            "cannot tell whether 'call' and 'run' can start server '{server}': {}",
+            error_chain(&error)
+        )),
+    }
+}
+
+/// Whether `~/.claude/mcp.json` holds a usable entry `name`. A missing file holds none.
+fn has_usable_entry(name: &str) -> Result<bool> {
+    if !mcp_config_exists(&mcp_config_path()?)? {
+        return Ok(false);
+    }
+    Ok(lookup_server_entry(&load_mcp_config()?, name).is_ok())
 }
 
 /// Resolves and validates the server's tool directory under `servers_dir` (or its default).
@@ -279,11 +309,11 @@ async fn scan_server_tools(tool_dir: &Path, server: &str) -> Result<ScanResult> 
         .context("Failed to scan tools directory")?;
 
     if scan_result.tools.is_empty() {
+        // The scan succeeded, so the package was generated from an empty tool list.
         bail!(
-            "No TypeScript tool files found in {}\n\
-             Run 'mcp-execution-cli generate --from-config {}' first.",
-            tool_dir.display(),
-            server
+            "No tools are recorded in {}: server '{server}' listed none when the package was \
+             generated. A skill written earlier still names the old tools.",
+            tool_dir.display()
         );
     }
 
@@ -526,6 +556,8 @@ fn has_path_traversal(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::common::home_env::HomeEnv;
+    use crate::commands::common::test_isolation::process_per_test;
     use crate::formatters::format_output;
     use mcp_execution_core::metadata::{
         METADATA_FILE_NAME, METADATA_SCHEMA_VERSION, ParameterMetadata, ServerMetadata,
@@ -535,6 +567,25 @@ mod tests {
     use mcp_execution_core::{ServerConfig, ServerId, ToolName};
     use std::assert_matches;
     use tempfile::TempDir;
+
+    #[test]
+    fn an_unreadable_mcp_config_is_reported_instead_of_a_missing_entry() {
+        if !process_per_test("an_unreadable_mcp_config_is_reported_instead_of_a_missing_entry") {
+            return;
+        }
+        let home = TempDir::new().unwrap();
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        let _env = HomeEnv::set(home.path());
+        let server = ServerSlug::new("demo").unwrap();
+
+        let missing = missing_server_entry_warning(&server).unwrap();
+        assert!(missing.contains("no usable entry"), "{missing}");
+
+        std::fs::write(home.path().join(".claude/mcp.json"), "not json").unwrap();
+        let broken = missing_server_entry_warning(&server).unwrap();
+        assert!(broken.contains("failed to parse MCP config"), "{broken}");
+        assert!(!broken.contains("no usable entry"), "{broken}");
+    }
 
     fn test_provenance() -> GenerationProvenance {
         let config = ServerConfig::builder()

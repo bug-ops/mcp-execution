@@ -1,11 +1,11 @@
 //! Shared path-confinement algorithm for caller-supplied output paths.
 //!
-//! `mcp-execution-skill`'s `save_skill` and `mcp-execution-server`'s `introspect_server` both
-//! accept an optional caller-supplied relative path (`output_path`, `output_dir`) that must be
-//! confined to a per-server subdirectory of a trusted base directory: without confinement, an
-//! absolute path, a `..`-relative path, or a path that walks through a symlink planted inside
-//! the base directory lets a caller redirect a write anywhere the process can reach (issues
-//! #184, #216, #217). Both crates walked an identical component-by-component resolve-and-confine
+//! `mcp-execution-skill`'s `save_skill` and `mcp-execution-server`'s `list_generated_servers`
+//! accept an optional caller-supplied relative path (`output_path`, `base_dir`) that must be
+//! confined to a trusted base directory, as is each server's own output directory: without
+//! confinement, an absolute path, a `..`-relative path, or a path that walks through a symlink
+//! planted inside the base directory lets a caller redirect a write anywhere the process can
+//! reach (issues #184, #216, #217). Both crates walked an identical component-by-component resolve-and-confine
 //! loop with their own error types; [`resolve_confined_path`] is that walk, extracted once so
 //! the two copies cannot silently drift apart.
 //!

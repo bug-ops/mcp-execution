@@ -798,7 +798,7 @@ evidenced. See [[NFR-mcp-execution-2026-07-27#5. Usability]].
 - No `unsafe` code anywhere in the workspace (`#![deny(unsafe_code)]` in
   every crate except the two binaries, which don't need it).
 - Workspace-wide Clippy `all`/`cargo`/`nursery`/`pedantic` set to `deny`.
-- Generated output executes via Node.js 22.18.0 (23.6.0 on the 23 line) or later (checked by `setup`), `tsx`, or
+- Generated output executes via Node.js 24.7.0 or later, not 25 (checked by `setup`), `tsx`, or
   `deno` — not bundled with this project, and not verified by this
   project's own CI beyond generating syntactically valid TypeScript.
 

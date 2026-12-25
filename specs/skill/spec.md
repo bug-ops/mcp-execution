@@ -128,7 +128,8 @@ pub async fn resolve_skill_output_path(base_dir: &Path, server_id: &ServerSlug, 
 Key types (`types.rs`): `GenerateSkillParams`/`GenerateSkillResult` (the
 MCP-tool-shaped request/response — `GenerateSkillResult` doubles as the
 Handlebars render context for both templates), `SkillCategory`/`SkillTool`/
-`ToolExample`, `SaveSkillParams`/`SaveSkillResult`/`SkillMetadata`.
+`ToolExample`, `SaveSkillParams`/`SaveSkillResult`/`SkillMetadata`. `SaveSkillResult` has no `success` field: a
+returned result means the file was written, and a failure is an MCP error (#823).
 `GenerateSkillResult::use_case_hints: Vec<String>` (`#[serde(default)]`) holds the
 sanitized/capped `use_case_hints` that `render_skill_md` renders as SKILL.md's "Use
 Cases" section — see §4 and §6 (issue #473).
@@ -779,12 +780,25 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 
 ## 12. Script-First Skill (as built)
 
-- **Shared text.** `templates/workflow.hbs` is the one partial that names
-  `mcp-execution-cli call --from-config <id> -- <tool> '<json>'` and `mcp-execution-cli run script.ts`, plus the
-  privileges statement. `skill-md.hbs` includes it, and `GENERATION_INSTRUCTIONS` in `context.rs` teaches the same
-  workflow (`__SERVER_ID__`, `__CATALOG_PATH__` and `__RUN_COMMAND__` are substituted; the paths and command follow a
-  custom servers directory, §6). `skill-generation.hbs` was removed with `render_generation_prompt` in
-  wave 2.
+- **Shared text.** `templates/workflow.hbs` is the one partial that holds the workflow and the privileges statement.
+  `skill-md.hbs` includes it, and the generation prompt embeds its rendering verbatim (the instructions around it are
+  in `context.rs`), so the two cannot name different commands. The paths and commands follow a custom servers
+  directory (§6). `skill-generation.hbs` was removed with `render_generation_prompt` in wave 2. The workflow names,
+  in order:
+  1. saved scripts (#794): `mcp-execution-cli scripts list --server <id>` and
+     `mcp-execution-cli run ~/.claude/skills/<id>/scripts/<name>.ts`;
+  2. the catalog;
+  3. `mcp-execution-cli call --from-config <id> -- <tool> '<json>'`, where `<tool>` is the MCP tool name (#790);
+  4. `mcp-execution-cli run script.ts`, importing from `mcp:<id>` by TypeScript name;
+  5. `mcp-execution-cli run --save <name> script.ts` with the header it needs (§13); a test fills the shown header
+     and parses it with `parse_header`.
+- **Server entry (#791).** `call` and `run` start a server only from the `~/.claude/mcp.json` entry named by the
+  server id, and generation records no command (arguments, environment and headers may hold secrets). The workflow
+  therefore states the requirement and shows `server_entry_example(&ServerSlug) -> String`, a public function. The
+  CLI `skill` command adds a warning with the same text when `mcp.json` has no usable entry of that name.
+- **Tool names (#790).** Where the MCP name and the TypeScript name differ, the listing shows
+  `` `createItem` (MCP name `create_item`) `` and the prompt shows `**create_item** (TypeScript name: createItem)`.
+  An MCP name outside `[A-Za-z0-9_.-]` is shown quoted, like `display_identifier` shows a TypeScript name.
 - **Bounded listing.** `template.rs` builds a `Listing` view of at most `MAX_LISTED_CATEGORIES` 12 categories times
   `MAX_LISTED_TOOLS_PER_CATEGORY` 3 tools plus "and N more", so the body size does not depend on the tool count.
   `ToolExample.cli_command` is the `call` form; a tool name outside `[A-Za-z0-9_.-]` is shown as `<tool>`.
@@ -810,6 +824,8 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
   (`[{name, description}]`); unknown keys refused; all tools on one server.
   `v` is read by exact match for the whole 1.x line; any format change, including a new `v`, is a major release
   (`NFR-COM-054`).
+  A leading byte order mark and a CRLF after the opening line `/*! mcp-script` are accepted (#793); the rejection of
+  a missing header names that line.
 - **Types and API** (`scripts.rs`, additive to the frozen W0 signatures): `RecipeName` is 1 to 64 of `[a-z0-9-]` with
   no leading hyphen and is not a Windows device name (`ScriptError::InvalidName`, #701); `parse_header(&str) ->
   Result<ScriptHeader, ScriptError>` is the one header parser used by `save`, `list`, `check` and by `run --save`

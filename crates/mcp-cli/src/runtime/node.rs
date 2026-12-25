@@ -1,7 +1,7 @@
 //! Node.js detection shared by `setup` and the script runner.
 //!
 //! Generated tools and saved scripts are TypeScript files run directly by Node.js, so both
-//! commands need the same rule for "this Node.js can run a `.ts` file without a flag".
+//! commands need the same rule for which Node.js releases are supported.
 
 use anyhow::{Context, Result, anyhow};
 use tokio::process::Command;
@@ -10,18 +10,18 @@ use super::probe::{CaptureError, PROBE_TIMEOUT, capped_stdout};
 
 /// Parsed Node.js version, as printed by `node --version`.
 ///
-/// Exists so the "can run `.ts` files unflagged" rule lives in one typed place
-/// instead of an ad-hoc major-version comparison.
+/// Exists so the supported-release rule lives in one typed place instead of an ad-hoc
+/// major-version comparison.
 ///
 /// # Examples
 ///
 /// ```
 /// use mcp_execution_cli::runtime::node::NodeVersion;
 ///
-/// let version = NodeVersion::parse("v22.18.0").unwrap();
-/// assert!(version.runs_typescript_natively());
-/// assert_eq!(version.major(), 22);
-/// assert!(!NodeVersion::parse("22.17.1").unwrap().runs_typescript_natively());
+/// let version = NodeVersion::parse("v24.7.0").unwrap();
+/// assert!(version.is_supported());
+/// assert_eq!(version.major(), 24);
+/// assert!(!NodeVersion::parse("22.18.0").unwrap().is_supported());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeVersion {
@@ -31,37 +31,32 @@ pub struct NodeVersion {
 }
 
 impl NodeVersion {
-    /// First release on each release line that runs `.ts` files without a flag, ascending by
-    /// major. Every later major runs them too. The check and the message both derive from this.
-    const FIRST_NATIVE_TS: [Self; 2] = [
-        Self {
-            major: 22,
-            minor: 18,
-            patch: 0,
-        },
-        Self {
-            major: 23,
-            minor: 6,
-            patch: 0,
-        },
-    ];
+    /// Oldest supported release: the first 24.x that runs a `.ts` file with a top-level
+    /// `for await` without a flag.
+    const MINIMUM: Self = Self {
+        major: 24,
+        minor: 7,
+        patch: 0,
+    };
 
-    /// Human-readable minimum shown in messages, e.g. `22.18.0 (23.6.0 on the 23 line)`.
+    /// End-of-life line above the floor; lines below it are rejected by [`Self::MINIMUM`].
+    const END_OF_LIFE_MAJOR: u32 = 25;
+
+    /// Human-readable minimum shown in messages.
     ///
     /// # Examples
     ///
     /// ```
     /// use mcp_execution_cli::runtime::node::NodeVersion;
     ///
-    /// assert_eq!(NodeVersion::minimum_text(), "22.18.0 (23.6.0 on the 23 line)");
+    /// assert_eq!(NodeVersion::minimum_text(), "24.7.0");
     /// ```
     #[must_use]
     pub fn minimum_text() -> String {
-        let [first, second] = Self::FIRST_NATIVE_TS;
-        format!("{first} ({second} on the {} line)", second.major)
+        Self::MINIMUM.to_string()
     }
 
-    /// Parses `v22.18.0` or `22.18.0`; a pre-release suffix on the patch is ignored.
+    /// Parses `v24.7.0` or `24.7.0`; a pre-release suffix on the patch is ignored.
     ///
     /// # Examples
     ///
@@ -103,25 +98,19 @@ impl NodeVersion {
         self.major
     }
 
-    /// Whether Node.js executes `.ts` files without `--experimental-strip-types`: at or after
-    /// the first native release of its own line (see `FIRST_NATIVE_TS`), or on a later
-    /// major than any listed line.
+    /// Whether this release is supported: 24.7.0 or later, except the end-of-life 25 line.
     ///
     /// # Examples
     ///
     /// ```
     /// use mcp_execution_cli::runtime::node::NodeVersion;
     ///
-    /// assert!(NodeVersion::parse("23.6.0").unwrap().runs_typescript_natively());
-    /// assert!(!NodeVersion::parse("23.5.0").unwrap().runs_typescript_natively());
+    /// assert!(NodeVersion::parse("26.0.0").unwrap().is_supported());
+    /// assert!(!NodeVersion::parse("25.9.0").unwrap().is_supported());
     /// ```
     #[must_use]
-    pub fn runs_typescript_natively(self) -> bool {
-        let newest_listed = Self::FIRST_NATIVE_TS[Self::FIRST_NATIVE_TS.len() - 1].major;
-        self.major > newest_listed
-            || Self::FIRST_NATIVE_TS
-                .iter()
-                .any(|first| first.major == self.major && self >= *first)
+    pub fn is_supported(self) -> bool {
+        self >= Self::MINIMUM && self.major != Self::END_OF_LIFE_MAJOR
     }
 }
 
@@ -133,8 +122,7 @@ impl std::fmt::Display for NodeVersion {
 
 /// Checks Node.js version requirement.
 ///
-/// Verifies that a Node.js able to run generated `.ts` files without a flag
-/// is installed (22.18.0 or later; 23.6.0 or later on the 23 line) and
+/// Verifies that a supported Node.js (24.7.0 or later, except the 25 line) is installed and
 /// accessible, and returns its version string without the leading `v`.
 ///
 /// `node --version` gets 10 seconds. It runs as a process tree that is killed on timeout and
@@ -146,7 +134,7 @@ impl std::fmt::Display for NodeVersion {
 /// - Node.js command not found in PATH
 /// - `node --version` does not answer within 10 seconds
 /// - Node.js version cannot be determined
-/// - Node.js cannot execute `.ts` files without a flag
+/// - The Node.js release is not supported (see [`NodeVersion::is_supported`])
 ///
 /// # Examples
 ///
@@ -199,16 +187,16 @@ pub async fn check_node() -> Result<NodeVersion> {
     let version_str = version_str.trim().trim_start_matches('v');
     let version = NodeVersion::parse(version_str).context("Failed to parse Node.js version")?;
 
-    if !version.runs_typescript_natively() {
+    if !version.is_supported() {
         anyhow::bail!(
-            "Node.js version {version_str} cannot run generated TypeScript tools.\n\
+            "Node.js version {version_str} is not supported.\n\
              \n\
-             Required: Node.js {minimum} or higher\n\
+             Required: Node.js {minimum} or higher, excluding the end-of-life 25 line\n\
              Current:  Node.js {version_str}\n\
              \n\
              Please upgrade Node.js:\n\
              - Download: https://nodejs.org\n\
-             - Or use nvm: nvm install 22",
+             - Or use nvm: nvm install 24",
             minimum = NodeVersion::minimum_text(),
         );
     }
@@ -227,7 +215,7 @@ fn node_failure(failure: CaptureError) -> anyhow::Error {
              Or use a version manager:\n\
              - nvm: https://github.com/nvm-sh/nvm\n\
              - fnm: https://github.com/Schniz/fnm",
-            NodeVersion::FIRST_NATIVE_TS[0]
+            NodeVersion::MINIMUM
         )),
         failure @ (CaptureError::Read(_) | CaptureError::Wait(_) | CaptureError::Exit(_)) => {
             anyhow!(failure).context("Node.js is installed but not working correctly")
@@ -260,38 +248,22 @@ mod tests {
     }
 
     #[test]
-    fn node_version_floor_matches_native_typescript_support() {
-        let runs = |raw: &str| NodeVersion::parse(raw).unwrap().runs_typescript_natively();
+    fn node_version_supports_maintained_lines_from_the_floor() {
+        let supported = |raw: &str| NodeVersion::parse(raw).unwrap().is_supported();
         for rejected in [
-            "18.20.4", "20.19.0", "21.7.3", "22.6.0", "22.17.1", "23.0.0", "23.5.0",
+            "18.20.4", "20.19.0", "22.18.0", "23.11.0", "24.0.0", "24.6.9", "25.0.0", "25.9.0",
         ] {
-            assert!(!runs(rejected), "{rejected} must be rejected");
+            assert!(!supported(rejected), "{rejected} must be rejected");
         }
-        for accepted in [
-            "22.18.0", "22.20.1", "23.6.0", "23.11.0", "24.0.0", "26.1.2",
-        ] {
-            assert!(runs(accepted), "{accepted} must be accepted");
+        for accepted in ["24.7.0", "24.24.0", "26.0.0", "27.1.2"] {
+            assert!(supported(accepted), "{accepted} must be accepted");
         }
     }
 
     #[test]
-    fn node_version_minimum_text_and_check_share_the_constants() {
-        assert_eq!(
-            NodeVersion::minimum_text(),
-            "22.18.0 (23.6.0 on the 23 line)"
-        );
-        for first in NodeVersion::FIRST_NATIVE_TS {
-            assert!(first.runs_typescript_natively(), "{first} must be accepted");
-            let before = NodeVersion {
-                minor: first.minor - 1,
-                patch: 99,
-                ..first
-            };
-            assert!(
-                !before.runs_typescript_natively(),
-                "{before} must be rejected"
-            );
-        }
+    fn node_version_minimum_text_matches_the_floor() {
+        assert_eq!(NodeVersion::minimum_text(), "24.7.0");
+        assert!(NodeVersion::MINIMUM.is_supported());
     }
 
     #[test]

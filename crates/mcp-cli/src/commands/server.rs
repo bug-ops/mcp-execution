@@ -5,10 +5,10 @@
 
 use crate::actions::ServerAction;
 use crate::commands::common::{
-    McpServerEntry, McpTransport, build_core_config, get_mcp_server_entry, list_mcp_servers,
-    load_mcp_config, lookup_server_entry,
+    ConfigEntry, McpServerEntry, McpTransport, build_core_config, get_mcp_server_entry,
+    list_mcp_servers, load_mcp_config, lookup_server_entry,
 };
-use crate::formatters::escape_error_text;
+use crate::formatters::{error_chain, escape_error_text};
 use anyhow::{Context, Result};
 use mcp_execution_core::ServerConfig;
 use mcp_execution_core::ServerId;
@@ -60,15 +60,24 @@ const LIST_AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(3);
 /// a PATH lookup while `info`/`validate` perform a full handshake, so the
 /// two can disagree about more than timing (pre-existing behavior, unrelated
 /// to #280's http/sse scope).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "lowercase")]
 pub enum ServerStatus {
-    /// `list`: command in PATH / URL well-formed and reachable. `info`:
-    /// introspection succeeded.
-    Available,
-    /// `list`: command missing / URL malformed or unreachable. `info`:
-    /// introspection failed.
-    Unavailable,
+    /// `list`: command in PATH / URL well-formed and reachable.
+    Available {
+        /// Command used to start the server.
+        command: String,
+    },
+    /// `list`: command missing / URL malformed or unreachable.
+    Unavailable {
+        /// Command used to start the server.
+        command: String,
+    },
+    /// The `mcp.json` entry cannot be used by this tool, so it was not checked.
+    Unsupported {
+        /// Why the entry is unsupported.
+        reason: String,
+    },
 }
 
 /// Represents a configured server entry for output.
@@ -76,14 +85,14 @@ pub enum ServerStatus {
 pub struct ServerEntry {
     /// Server identifier.
     pub id: String,
-    /// Command used to start the server.
-    pub command: String,
-    /// Current server status. For stdio, a PATH lookup. For http/sse, a
-    /// well-formedness pre-check followed by the same MCP introspection
-    /// handshake `server info`/`server validate` use — but bounded to
-    /// `LIST_AVAILABILITY_TIMEOUT` rather than the entry's full configured
-    /// timeout, so this is a time-bounded, best-effort signal. Run `server
-    /// validate <name>` for an authoritative answer on one specific server.
+    /// Current server status; flattened into `status` plus `command` or `reason`.
+    /// For stdio, a PATH lookup. For http/sse, a well-formedness pre-check
+    /// followed by the same MCP introspection handshake `server info`/`server
+    /// validate` use — but bounded to `LIST_AVAILABILITY_TIMEOUT` rather than
+    /// the entry's full configured timeout, so this is a time-bounded,
+    /// best-effort signal. Run `server validate <name>` for an authoritative
+    /// answer on one specific server.
+    #[serde(flatten)]
     pub status: ServerStatus,
 }
 
@@ -194,7 +203,7 @@ pub async fn run(action: ServerAction, output_format: OutputFormat) -> Result<Ex
     match action {
         ServerAction::List => list_servers(output_format).await,
         ServerAction::Info { server } => show_server_info(server, output_format).await,
-        ServerAction::Validate { command } => validate_command(command, output_format).await,
+        ServerAction::Validate { server } => validate_command(server, output_format).await,
     }
 }
 
@@ -222,24 +231,31 @@ async fn list_servers(output_format: OutputFormat) -> Result<ExitCode> {
     // Each server's status check may include a full MCP introspection
     // attempt (see `transport_available`); run them concurrently so `list`'s
     // total latency is bounded by the slowest single check, not their sum.
-    let checks = servers.into_iter().map(|(name, entry)| async move {
-        let command = build_command_string(&entry);
-        let status = if transport_available(&name, &entry).await {
-            ServerStatus::Available
-        } else {
-            ServerStatus::Unavailable
-        };
-
-        ServerEntry {
-            id: name,
-            command,
-            status,
-        }
-    });
+    let checks = servers
+        .into_iter()
+        .map(|(name, entry)| async move { list_entry(name, entry).await });
     let entries = futures_util::future::join_all(checks).await;
 
     let server_list = ServerList { servers: entries };
     crate::formatters::emit(&server_list, output_format, ExitCode::SUCCESS)
+}
+
+/// Checks one configured entry for `server list`.
+async fn list_entry(name: String, entry: ConfigEntry) -> ServerEntry {
+    let status = match entry {
+        Ok(entry) => {
+            let command = build_command_string(&entry);
+            if transport_available(&name, &entry).await {
+                ServerStatus::Available { command }
+            } else {
+                ServerStatus::Unavailable { command }
+            }
+        }
+        Err(reason) => ServerStatus::Unsupported {
+            reason: reason.to_string(),
+        },
+    };
+    ServerEntry { id: name, status }
 }
 
 /// Shows detailed information about a specific server.
@@ -354,6 +370,19 @@ fn unavailable_server_info(
     }
 }
 
+/// Looks up the entry `server validate` checks, or the message saying why it cannot.
+fn validation_target(server_name: &str) -> Result<(ServerId, McpServerEntry), String> {
+    let config = load_mcp_config()
+        .map_err(|e| format!("Failed to read server configuration: {}", error_chain(&e)))?;
+    if let Some(Err(reason)) = config.mcp_servers.get(server_name) {
+        return Err(format!(
+            "Server '{server_name}' has an unsupported entry: {reason}"
+        ));
+    }
+    lookup_server_entry(&config, server_name)
+        .map_err(|e| format!("Server not found in configuration: {}", error_chain(&e)))
+}
+
 /// Validates a server by checking its command and attempting introspection.
 ///
 /// The server must be configured in `~/.claude/mcp.json`. An entry that is present but fails
@@ -361,31 +390,19 @@ fn unavailable_server_info(
 /// message describing that specific problem, not the "not found" message reserved for a
 /// genuinely absent entry (#304).
 ///
-/// Config loading and name lookup are performed as two separate steps (via [`load_mcp_config`]
-/// and [`lookup_server_entry`], rather than the combined [`get_mcp_server_entry`]) so a missing
+/// Config loading and name lookup are performed as two separate steps (in `validation_target`,
+/// rather than the combined [`get_mcp_server_entry`]) so a missing
 /// or malformed `~/.claude/mcp.json` produces its own message instead of being collapsed into
 /// "server not found" — mirroring how `generate --from-config`/`server info`/`server list`
 /// report the same underlying conditions (#479).
 async fn validate_command(server_name: String, output_format: OutputFormat) -> Result<ExitCode> {
-    let config = match load_mcp_config() {
-        Ok(config) => config,
-        Err(e) => {
+    let (server_id, entry) = match validation_target(&server_name) {
+        Ok(target) => target,
+        Err(message) => {
             let result = ValidationResult {
                 command: server_name,
                 valid: false,
-                message: format!("Failed to read server configuration: {e}"),
-            };
-            return crate::formatters::emit(&result, output_format, ExitCode::ERROR);
-        }
-    };
-
-    let (server_id, entry) = match lookup_server_entry(&config, &server_name) {
-        Ok(result) => result,
-        Err(e) => {
-            let result = ValidationResult {
-                command: server_name,
-                valid: false,
-                message: format!("Server not found in configuration: {e}"),
+                message,
             };
             return crate::formatters::emit(&result, output_format, ExitCode::ERROR);
         }
@@ -429,7 +446,10 @@ async fn validate_command(server_name: String, output_format: OutputFormat) -> R
             let result = ValidationResult {
                 command,
                 valid: false,
-                message: format!("Server '{server_name}' has an invalid configuration: {e}"),
+                message: format!(
+                    "Server '{server_name}' has an invalid configuration: {}",
+                    error_chain(&e)
+                ),
             };
             return crate::formatters::emit(&result, output_format, ExitCode::ERROR);
         }
@@ -612,13 +632,30 @@ mod tests {
 
     #[test]
     fn test_server_status_serializes_lowercase() {
+        let json = |status| {
+            serde_json::to_value(ServerEntry {
+                id: "s".to_string(),
+                status,
+            })
+            .unwrap()
+        };
         assert_eq!(
-            serde_json::to_string(&ServerStatus::Available).unwrap(),
-            "\"available\""
+            json(ServerStatus::Available {
+                command: "node".to_string()
+            }),
+            serde_json::json!({"id": "s", "status": "available", "command": "node"})
         );
         assert_eq!(
-            serde_json::to_string(&ServerStatus::Unavailable).unwrap(),
-            "\"unavailable\""
+            json(ServerStatus::Unavailable {
+                command: "node".to_string()
+            }),
+            serde_json::json!({"id": "s", "status": "unavailable", "command": "node"})
+        );
+        assert_eq!(
+            json(ServerStatus::Unsupported {
+                reason: "why".to_string()
+            }),
+            serde_json::json!({"id": "s", "status": "unsupported", "reason": "why"})
         );
     }
 
@@ -924,8 +961,9 @@ mod tests {
     fn test_server_entry_serialization() {
         let entry = ServerEntry {
             id: "test".to_string(),
-            command: "test-cmd".to_string(),
-            status: ServerStatus::Available,
+            status: ServerStatus::Available {
+                command: "test-cmd".to_string(),
+            },
         };
 
         let json = serde_json::to_string(&entry).unwrap();
@@ -939,8 +977,9 @@ mod tests {
         let list = ServerList {
             servers: vec![ServerEntry {
                 id: "test".to_string(),
-                command: "test-cmd".to_string(),
-                status: ServerStatus::Available,
+                status: ServerStatus::Available {
+                    command: "test-cmd".to_string(),
+                },
             }],
         };
 
@@ -1074,7 +1113,7 @@ mod tests {
         let result = with_home_pointed_at(temp.path(), || {
             run(
                 ServerAction::Validate {
-                    command: "badhttp".to_string(),
+                    server: "badhttp".to_string(),
                 },
                 OutputFormat::Json,
             )
@@ -1096,7 +1135,7 @@ mod tests {
         let result = with_home_pointed_at(temp.path(), || {
             run(
                 ServerAction::Validate {
-                    command: "badsse".to_string(),
+                    server: "badsse".to_string(),
                 },
                 OutputFormat::Json,
             )
@@ -1118,7 +1157,7 @@ mod tests {
         let result = with_home_pointed_at(temp.path(), || {
             run(
                 ServerAction::Validate {
-                    command: "badstdio".to_string(),
+                    server: "badstdio".to_string(),
                 },
                 OutputFormat::Json,
             )
@@ -1147,7 +1186,7 @@ mod tests {
         let result = with_home_pointed_at(temp.path(), || {
             run(
                 ServerAction::Validate {
-                    command: "unreachable".to_string(),
+                    server: "unreachable".to_string(),
                 },
                 OutputFormat::Json,
             )
@@ -1175,7 +1214,7 @@ mod tests {
         let result = with_home_pointed_at(temp.path(), || {
             run(
                 ServerAction::Validate {
-                    command: "badtimeout".to_string(),
+                    server: "badtimeout".to_string(),
                 },
                 OutputFormat::Json,
             )
@@ -1280,7 +1319,7 @@ mod tests {
         let result = with_home_pointed_at(temp.path(), || {
             run(
                 ServerAction::Validate {
-                    command: "anything".to_string(),
+                    server: "anything".to_string(),
                 },
                 OutputFormat::Json,
             )
@@ -1288,6 +1327,52 @@ mod tests {
         .await;
 
         assert_eq!(result.unwrap(), ExitCode::ERROR);
+    }
+
+    #[tokio::test]
+    async fn validation_target_reports_the_parse_error_position() {
+        if !process_per_test("validation_target_reports_the_parse_error_position") {
+            return;
+        }
+        let temp = write_test_mcp_config(r#"{"mcpServers": {"a": {"command": "x",}}}"#);
+
+        let message = with_home_pointed_at(temp.path(), || async {
+            validation_target("a").unwrap_err()
+        })
+        .await;
+
+        assert!(
+            message.contains("trailing comma at line 1 column"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_entry_is_listed_and_named_by_validate() {
+        if !process_per_test("unsupported_entry_is_listed_and_named_by_validate") {
+            return;
+        }
+        let temp = write_test_mcp_config(
+            r#"{"mcpServers": {"w": {"type": "ws", "url": "ws://x"}, "ok": {"command": "node"}}}"#,
+        );
+
+        let (message, entries) = with_home_pointed_at(temp.path(), || async {
+            let message = validation_target("w").unwrap_err();
+            let mut entries = Vec::new();
+            for (name, entry) in list_mcp_servers().unwrap() {
+                entries.push(list_entry(name, entry).await);
+            }
+            (message, entries)
+        })
+        .await;
+
+        assert!(message.contains("unsupported transport type"), "{message}");
+        assert_eq!(entries[0].id, "ok");
+        assert_eq!(entries[1].id, "w");
+        assert!(matches!(
+            entries[1].status,
+            ServerStatus::Unsupported { .. }
+        ));
     }
 
     #[tokio::test]
@@ -1300,7 +1385,7 @@ mod tests {
         let result = with_home_pointed_at(temp.path(), || {
             run(
                 ServerAction::Validate {
-                    command: "anything".to_string(),
+                    server: "anything".to_string(),
                 },
                 OutputFormat::Json,
             )
@@ -1320,7 +1405,7 @@ mod tests {
         let result = with_home_pointed_at(temp.path(), || {
             run(
                 ServerAction::Validate {
-                    command: "nonexistent-server".to_string(),
+                    server: "nonexistent-server".to_string(),
                 },
                 OutputFormat::Json,
             )

@@ -50,6 +50,7 @@ pub const MAX_TOTAL_PENDING_BYTES: usize = MAX_SINGLE_SESSION_BYTES * 4;
 
 /// Errors from [`StateManager::store`].
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StateError {
     /// The pending-session table is already at its configured capacity.
     #[error("too many pending generation sessions: at capacity limit of {limit}")]
@@ -72,7 +73,7 @@ pub enum StateError {
 /// Estimates a [`PendingGeneration`]'s in-memory footprint from its serialized
 /// [`ServerInfo`](mcp_execution_introspector::ServerInfo) size.
 ///
-/// This is an approximation (it ignores `config`/`output_dir_override`, both small relative to
+/// This is an approximation (it ignores `config`, which is small relative to
 /// `server_info`'s tool list), used only to enforce [`MAX_TOTAL_PENDING_BYTES`]. A serialization
 /// failure is treated as exceeding any bound, rather than silently under-counting a session
 /// that could not be measured.
@@ -175,7 +176,6 @@ impl PendingTable {
 ///     ServerId::new("github").unwrap(),
 ///     server_info,
 ///     ServerConfig::builder().command("npx".to_string()).build().unwrap(),
-///     None,
 ///     &SystemClock,
 /// );
 ///
@@ -606,7 +606,7 @@ mod tests {
             .build()
             .unwrap();
 
-        PendingGeneration::new(server_id, server_info, config, None, clock)
+        PendingGeneration::new(server_id, server_info, config, clock)
     }
 
     /// Builds an already-expired pending generation by constructing it with a

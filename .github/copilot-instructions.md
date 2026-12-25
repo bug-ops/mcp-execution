@@ -29,7 +29,7 @@ This document provides comprehensive guidelines for GitHub Copilot to generate h
 **MCP Execution** is a Rust workspace that turns Model Context Protocol (MCP) servers into typed TypeScript SDKs: it introspects a server and generates one TypeScript file per tool, a type-only catalog and a runtime bridge that scripts import.
 
 **Key Properties**:
-- Generated TypeScript runs directly on Node.js (22.18.0+)
+- Generated TypeScript runs directly on Node.js (24.7.0+, not 25)
 - Server-controlled text is sanitized before it reaches generated code or output
 - Cross-platform support (Linux, macOS, Windows)
 

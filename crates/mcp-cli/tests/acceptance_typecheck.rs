@@ -2,7 +2,7 @@
 //! stops the run with exit 2 before node starts and before any call; a missing `@types/node` or
 //! a missing `tsc` is skipped with a notice and the run proceeds.
 //!
-//! Requires the `test-fixtures` feature, Node.js 22.18+ and `tsc` (hard-fails under CI).
+//! Requires the `test-fixtures` feature, Node.js 24.7+ and `tsc` (hard-fails under CI).
 
 #![cfg(feature = "test-fixtures")]
 

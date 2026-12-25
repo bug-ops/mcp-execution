@@ -8,6 +8,10 @@ updates:
       day: "monday"
       time: "09:00"
       timezone: Etc/GMT-0
+    # Indirect dependencies too: otherwise the lockfile keeps them where they were first
+    # resolved and fixes without an advisory never arrive.
+    allow:
+      - dependency-type: "all"
     # Cooldown applies to version updates only; security updates skip it in every ecosystem,
     # so only Cargo is auto-merged. Cargo security updates may still honour
     # global-min-publish-age in .cargo/config.toml once Dependabot runs cargo 1.100+; a delayed

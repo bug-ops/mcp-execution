@@ -43,7 +43,7 @@ const STALE_TEXT: &[(&str, &str)] = &[
     ("WASM", "the project no longer has a WebAssembly runtime"),
     (
         "Node.js 18",
-        "generated `.ts` files need Node.js 22.18.0 or newer",
+        "generated `.ts` files need Node.js 24.7.0 or newer",
     ),
 ];
 

@@ -18,9 +18,11 @@ pub enum ServerAction {
         server: String,
     },
 
-    /// Validate a server command
+    /// Validate a configured server
+    ///
+    /// Takes a server name from ~/.claude/mcp.json, not a command line.
     Validate {
-        /// Server command to validate
-        command: String,
+        /// Server name as configured in ~/.claude/mcp.json
+        server: String,
     },
 }

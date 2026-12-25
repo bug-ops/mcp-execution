@@ -7,9 +7,11 @@ use std::io::{self, Write};
 use anyhow::Result;
 use mcp_execution_core::Error as CoreError;
 use mcp_execution_core::HomeDirError;
-use mcp_execution_core::cli::{ExitCode, LOG_FORMAT_ENV_VAR, LogFormat, OutputFormat, RmcpLogCap};
+use mcp_execution_core::cli::{
+    ExitCode, LogFormat, LogFormatChoice, OutputFormat, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap,
+};
 use mcp_execution_files::FilesError;
-use tracing_subscriber::filter::{LevelFilter, ParseError, Targets};
+use tracing_subscriber::filter::{ParseError, Targets};
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::cli::{Commands, LogProfile};
@@ -49,29 +51,6 @@ impl<W: Write> Write for RedactingWriter<W> {
     }
 }
 
-/// Resolves the effective log format from `log_format` (the `--log-format` flag value) and the
-/// `MCP_EXECUTION_LOG_FORMAT` environment variable, mirroring `mcp-execution-server`'s
-/// `resolve_log_format`. Kept as its own function (rather than inlined in [`init_logging`]) so a
-/// test can assert the environment variable is actually consulted -- see
-/// `resolve_log_format_reads_env_var_when_flag_unset` -- rather than only exercising the pure
-/// `LogFormat::resolve` this delegates to.
-fn resolve_log_format(log_format: Option<LogFormat>) -> LogFormat {
-    let env_value = std::env::var(LOG_FORMAT_ENV_VAR).ok();
-    LogFormat::resolve(log_format, env_value.as_deref())
-}
-
-/// Whether [`init_logging`] should warn about a rejected `MCP_EXECUTION_LOG_FORMAT` value: the
-/// flag was not passed (matching `LogFormat::resolve`'s own precedence -- a bad env value is not
-/// even inspected once the flag has decided, so it must not warn either) and the environment
-/// variable is set to a non-empty value [`LogFormat::is_invalid_env_value`] rejects. Kept
-/// separate from [`resolve_log_format`] (rather than a second return value there) since
-/// production code needs only a yes/no answer, not the rejected value itself -- see
-/// [`LogFormat::resolve`]'s own doc comment on why that value isn't threaded through.
-fn log_format_env_is_invalid(log_format: Option<LogFormat>) -> bool {
-    log_format.is_none()
-        && std::env::var(LOG_FORMAT_ENV_VAR).is_ok_and(|raw| LogFormat::is_invalid_env_value(&raw))
-}
-
 /// Selects the log filter and the `rmcp` cap applied on top of it: `--verbose` is `debug`, an
 /// explicit `RUST_LOG` (`env`) is honoured, otherwise the default of `profile`. Only a
 /// [`LogProfile::Quiet`] default caps `rmcp` at `warn`; every other case caps it at `info`.
@@ -86,16 +65,7 @@ fn log_filter(
         (false, None, LogProfile::Quiet) => (EnvFilter::new("warn"), RmcpLogCap::Warn),
         (false, None, LogProfile::Standard) => (EnvFilter::new("info"), RmcpLogCap::Info),
     };
-    let cap = cap
-        .cap_filter_directives(&base.to_string())
-        .parse::<Targets>()?;
-    // Rebuilt and clamped: any cap level above the base's would raise the combined max level hint.
-    let hint = base.max_level_hint().unwrap_or(LevelFilter::TRACE);
-    let cap = cap
-        .into_iter()
-        .map(|(target, level)| (target, level.min(hint)))
-        .collect::<Targets>()
-        .with_default(hint);
+    let cap = mcp_execution_core::rmcp_log_cap_targets!(cap, &base)?;
     Ok((base, cap))
 }
 
@@ -109,7 +79,7 @@ fn log_filter(
 /// `Debug`/[`escape_error_text`] redaction paths.
 ///
 /// `log_format` selects text or JSON output. When `None` (the flag was not passed),
-/// [`LogFormat::resolve`] consults the `MCP_EXECUTION_LOG_FORMAT` environment variable; an unset
+/// [`LogFormat::from_flag_and_env`] consults the `MCP_EXECUTION_LOG_FORMAT` environment variable; an unset
 /// or invalid environment value falls back to text with a `WARN`-level log line (never echoing
 /// the rejected raw value — see the project's log-injection hardening for this switch).
 ///
@@ -135,7 +105,11 @@ pub fn init_logging(
 ) -> Result<()> {
     let (filter, rmcp_cap) = log_filter(verbose, profile, EnvFilter::try_from_default_env().ok())?;
 
-    let format = resolve_log_format(log_format);
+    let LogFormatChoice {
+        format,
+        rejected_env_value,
+        ..
+    } = LogFormat::from_flag_and_env(log_format);
 
     let fmt_layer = tracing_subscriber::fmt::layer().with_writer(|| RedactingWriter(io::stderr()));
     let layer = match format {
@@ -149,13 +123,8 @@ pub fn init_logging(
         .with(layer)
         .try_init()?;
 
-    // No raw value interpolation: the rejected value already comes from an external environment
-    // variable, and echoing it into a log line — even truncated — would open a log-injection
-    // vector for whoever controls the process environment.
-    if log_format_env_is_invalid(log_format) {
-        tracing::warn!(
-            "invalid value for {LOG_FORMAT_ENV_VAR} (expected 'text' or 'json'), falling back to text"
-        );
+    if rejected_env_value {
+        tracing::warn!("{REJECTED_LOG_FORMAT_ENV_WARNING}");
     }
 
     Ok(())
@@ -1110,162 +1079,5 @@ mod tests {
         assert!(written.contains("own debug event"), "{written}");
         assert!(written.contains("rmcp info event"), "{written}");
         assert!(!written.contains("raw untrusted peer line"), "{written}");
-    }
-
-    /// Serializes tests in this module that mutate `MCP_EXECUTION_LOG_FORMAT`, mirroring
-    /// `BACKTRACE_ENV_LOCK` above and `mcp-execution-server`'s own `LOG_FORMAT_ENV_LOCK`: a
-    /// safety net for plain `cargo test` (which shares one process across a crate's tests), not
-    /// required by the mandated `cargo nextest run` (which isolates every test in its own
-    /// process).
-    static LOG_FORMAT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Proves `resolve_log_format` -- the function `init_logging` actually calls -- reads the
-    /// real `MCP_EXECUTION_LOG_FORMAT` environment variable itself, not just that the pure
-    /// `LogFormat::resolve` it delegates to works given a hand-built `Option<&str>`. A version of
-    /// `resolve_log_format` that dropped the `std::env::var` call entirely would still pass every
-    /// other test in this module.
-    #[test]
-    fn resolve_log_format_reads_env_var_when_flag_unset() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "json");
-        }
-
-        let format = resolve_log_format(None);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert_eq!(format, LogFormat::Json);
-    }
-
-    #[test]
-    fn resolve_log_format_flag_wins_over_bad_env() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "xml");
-        }
-
-        let format = resolve_log_format(Some(LogFormat::Json));
-        let is_invalid = log_format_env_is_invalid(Some(LogFormat::Json));
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert_eq!(format, LogFormat::Json);
-        assert!(
-            !is_invalid,
-            "a bad env value must not be reported once the flag has already decided"
-        );
-    }
-
-    #[test]
-    fn resolve_log_format_bad_env_value_falls_back_to_text() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "xml");
-        }
-
-        let format = resolve_log_format(None);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert_eq!(format, LogFormat::Text);
-    }
-
-    /// Proves `log_format_env_is_invalid` -- the function that actually gates `init_logging`'s
-    /// warning -- reads the real environment variable itself, not just that
-    /// `LogFormat::is_invalid_env_value` works given a hand-built `&str`.
-    #[test]
-    fn log_format_env_is_invalid_true_for_bad_value_when_flag_unset() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "xml");
-        }
-
-        let is_invalid = log_format_env_is_invalid(None);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert!(is_invalid);
-    }
-
-    #[test]
-    fn log_format_env_is_invalid_false_for_valid_value() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::set_var(LOG_FORMAT_ENV_VAR, "json");
-        }
-
-        let is_invalid = log_format_env_is_invalid(None);
-
-        // SAFETY: see above.
-        unsafe {
-            match &original {
-                Some(v) => std::env::set_var(LOG_FORMAT_ENV_VAR, v),
-                None => std::env::remove_var(LOG_FORMAT_ENV_VAR),
-            }
-        }
-
-        assert!(!is_invalid);
-    }
-
-    #[test]
-    fn log_format_env_is_invalid_false_when_unset() {
-        let _guard = LOG_FORMAT_ENV_LOCK.lock().unwrap();
-        let original = std::env::var_os(LOG_FORMAT_ENV_VAR);
-        // SAFETY: guarded by `LOG_FORMAT_ENV_LOCK`; no other test in this process reads or
-        // writes `MCP_EXECUTION_LOG_FORMAT` while the guard is held.
-        unsafe {
-            std::env::remove_var(LOG_FORMAT_ENV_VAR);
-        }
-
-        let is_invalid = log_format_env_is_invalid(None);
-
-        // SAFETY: see above.
-        unsafe {
-            if let Some(v) = &original {
-                std::env::set_var(LOG_FORMAT_ENV_VAR, v);
-            }
-        }
-
-        assert!(!is_invalid);
     }
 }

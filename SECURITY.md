@@ -15,6 +15,12 @@
 
 Only the latest minor line receives security fixes. This table is updated as part of each release.
 
+## Verifying Release Binaries
+
+Release archives carry a build provenance attestation (releases after 0.13.0); the README shows how to verify it.
+
+The attestation is signed through Sigstore with a classical ECDSA signature, which is not post-quantum secure. It shows where an archive was built as long as that signature scheme holds.
+
 ## Reporting a Vulnerability
 
 https://github.com/bug-ops/mcp-execution/security/advisories/new

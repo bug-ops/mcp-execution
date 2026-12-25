@@ -208,6 +208,31 @@ fn catalog_entries_show_declared_results_undefined_and_annotation_hints() {
 }
 
 #[test]
+fn catalog_names_the_mcp_tool_where_the_typescript_name_differs() {
+    let catalog = catalog_of(vec![
+        typical_tool("create_item"),
+        typical_tool("list-items"),
+        typical_tool("echo"),
+    ]);
+
+    assert!(catalog.contains("[MCP name create_item]"), "{catalog}");
+    assert!(catalog.contains("[MCP name list-items]"), "{catalog}");
+    assert!(!catalog.contains("[MCP name echo]"), "{catalog}");
+}
+
+#[test]
+fn catalog_names_the_mcp_tool_behind_each_colliding_typescript_name() {
+    let catalog = catalog_of(vec![typical_tool("get_item"), typical_tool("getItem")]);
+
+    for expected in [
+        "[MCP name get_item] */\n  getItem(params:",
+        "[MCP name getItem] */\n  getItem_2(params:",
+    ] {
+        assert!(catalog.contains(expected), "{expected}: {catalog}");
+    }
+}
+
+#[test]
 fn catalog_tool_names_are_disambiguated_from_the_catalog_file() {
     let tools = vec![
         typical_tool("catalog"),

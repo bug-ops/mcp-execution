@@ -1,7 +1,7 @@
 //! `run --typecheck` accepts what node runs: a `.ts` script with top-level `await`, and a
 //! correct script against a generated SDK whose own dependencies were never installed.
 //!
-//! Requires the `test-fixtures` feature, Node.js 22.18+ and `tsc`. Unix only: the relative
+//! Requires the `test-fixtures` feature, Node.js 24.7+ and `tsc`. Unix only: the relative
 //! `PATH` entry test, which plants an executable `tsc` shim as a shell script.
 
 #![cfg(feature = "test-fixtures")]

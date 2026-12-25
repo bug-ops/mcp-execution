@@ -1,12 +1,12 @@
 //! Setup command implementation.
 //!
 //! Validates the runtime environment for MCP tool execution:
-//! - Checks a Node.js that runs `.ts` files without a flag (22.18.0+) is installed, or else
+//! - Checks a supported Node.js (24.7.0+, not 25) is installed, or else
 //!   that Bun or Deno runs a `.ts` file
 //! - Verifies generated files are executable
 //! - Provides helpful error messages and suggestions
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 #[cfg(unix)]
 use mcp_execution_core::counted;
@@ -18,7 +18,7 @@ use std::path::Path;
 
 #[cfg(unix)]
 use crate::commands::common::ServersDir;
-use crate::commands::common::mcp_config_path;
+use crate::commands::common::{mcp_config_exists, mcp_config_path};
 use crate::runtime::helper::{CliBinary, discover_cli_binary};
 use crate::runtime::node::{NodeVersion, check_node_version};
 use crate::runtime::probe::{DetectedRuntime, RuntimeName, detect_alternative_runtime};
@@ -67,7 +67,7 @@ pub struct SetupResult {
 ///
 /// # Checks Performed
 ///
-/// 1. **Runtime**: Looks for Node.js 22.18.0 or higher (23.6.0 or higher on the 23 line), the first
+/// 1. **Runtime**: Looks for Node.js 24.7.0 or higher (not the 25 line), the first
 ///    versions that run generated `.ts` files without a flag. Without one, Bun and then Deno run a
 ///    one-line `.ts` probe; the first success is reported with a caveat, because `run`,
 ///    `--typecheck` and `--restrict` need Node.js
@@ -89,7 +89,7 @@ pub struct SetupResult {
 /// mcp-execution-cli setup
 ///
 /// # Output:
-/// # ✓ Node.js v22.18.0 detected
+/// # ✓ Node.js v24.7.0 detected
 /// # ✓ Runtime setup complete
 /// # Claude Code can now execute MCP tools via:
 /// #   node ~/.claude/servers/<server>/<tool>.ts '{"param":"value"}'
@@ -101,7 +101,7 @@ pub struct SetupResult {
 /// # Errors
 ///
 /// Returns an error if:
-/// - No suitable Node.js is installed (missing, below 22.18.0, or 23.0.0 to 23.5.x) and neither
+/// - No suitable Node.js is installed (missing, below 24.7.0, or on the 25 line) and neither
 ///   Bun nor Deno passes the probe
 /// - Home directory cannot be determined
 /// - Output formatting fails (serialization error)
@@ -127,7 +127,7 @@ async fn check_and_report(output_format: OutputFormat) -> Result<ExitCode> {
     let runtime = detect_runtime().await?;
 
     let mcp_config_path = mcp_config_path()?;
-    let mcp_config_found = mcp_config_path.exists();
+    let mcp_config_found = mcp_config_exists(&mcp_config_path)?;
 
     let scan = check_files_executable().await?;
 
@@ -364,7 +364,13 @@ async fn check_files_executable() -> Result<Option<WalkReport>> {
 async fn check_files_executable_in(servers_dir: &Path) -> Result<Option<WalkReport>> {
     use tokio::fs;
 
-    if !servers_dir.exists() {
+    let present = fs::try_exists(servers_dir).await.with_context(|| {
+        format!(
+            "failed to read the servers directory {}",
+            servers_dir.display()
+        )
+    })?;
+    if !present {
         return Ok(None);
     }
 
@@ -495,6 +501,8 @@ async fn make_executable(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::commands::common::log_capture::LogBuffer;
     #[cfg(unix)]
     use crate::commands::common::test_isolation::process_per_test;
 
@@ -686,23 +694,6 @@ mod tests {
         );
     }
 
-    /// Collects formatted log output in memory for assertions.
-    #[cfg(unix)]
-    #[derive(Clone, Default)]
-    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    #[cfg(unix)]
-    impl std::io::Write for LogBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     // A directory without the search bit still lists its entries (`read_dir`, `d_type`) but
     // fails `metadata()` on each one, so it forces a per-entry failure inside the walk.
     #[cfg(unix)]
@@ -740,14 +731,7 @@ mod tests {
         }
 
         let logs = LogBuffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer({
-                let logs = logs.clone();
-                move || logs.clone()
-            })
-            .with_ansi(false)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+        let guard = logs.capture();
         let result = check_files_executable_in(servers_dir.path()).await;
         drop(guard);
 
@@ -773,7 +757,7 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o755);
 
-        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let output = logs.contents();
         assert!(
             output.contains("permissions cannot be changed"),
             "expected a skip warning, got: {output}"
@@ -936,9 +920,7 @@ mod tests {
         for name in [RuntimeName::Bun, RuntimeName::Deno] {
             assert_eq!(
                 caveat_for(name).as_deref(),
-                Some(
-                    "run, --typecheck and --restrict need Node.js 22.18.0 (23.6.0 on the 23 line)"
-                )
+                Some("run, --typecheck and --restrict need Node.js 24.7.0")
             );
         }
     }
@@ -946,7 +928,7 @@ mod tests {
     #[test]
     fn test_setup_result_serialization() {
         let result = SetupResult {
-            runtime: node("22.18.0"),
+            runtime: node("24.7.0"),
             caveat: None,
             mcp_config_path: "/home/user/.claude/mcp.json".to_string(),
             mcp_config_found: true,
@@ -958,7 +940,7 @@ mod tests {
         };
 
         let json = serde_json::to_string(&result).unwrap();
-        assert!(json.contains("\"runtime\":{\"name\":\"node\",\"version\":\"22.18.0\"}"));
+        assert!(json.contains("\"runtime\":{\"name\":\"node\",\"version\":\"24.7.0\"}"));
         assert!(json.contains("\"caveat\":null"));
         assert!(json.contains("\"mcp_config_found\":true"));
         assert!(json.contains("\"files_made_executable\":3"));
@@ -967,7 +949,7 @@ mod tests {
     #[test]
     fn test_setup_result_format_output_json() {
         let result = SetupResult {
-            runtime: node("22.18.0"),
+            runtime: node("24.7.0"),
             caveat: None,
             mcp_config_path: "/home/user/.claude/mcp.json".to_string(),
             mcp_config_found: false,
@@ -982,7 +964,7 @@ mod tests {
             crate::formatters::format_output(&result, mcp_execution_core::cli::OutputFormat::Json)
                 .unwrap();
         assert!(formatted.contains("\"name\": \"node\""));
-        assert!(formatted.contains("\"version\": \"22.18.0\""));
+        assert!(formatted.contains("\"version\": \"24.7.0\""));
         assert!(formatted.contains("\"mcp_config_path\": \"/home/user/.claude/mcp.json\""));
         assert!(formatted.contains("\"mcp_config_found\": false"));
         assert!(formatted.contains("\"servers_dir_found\": true"));
@@ -992,7 +974,7 @@ mod tests {
     #[test]
     fn test_setup_result_format_output_text() {
         let result = SetupResult {
-            runtime: node("22.18.0"),
+            runtime: node("24.7.0"),
             caveat: None,
             mcp_config_path: "/home/user/.claude/mcp.json".to_string(),
             mcp_config_found: true,

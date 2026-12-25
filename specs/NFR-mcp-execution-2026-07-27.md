@@ -193,7 +193,7 @@ service-level Availability target (no hosted component exists).
 | NFR-SEC-021 | Resource-exhaustion (CWE-400) bounds at every layer, each derived from the layer below rather than independently chosen | See table below; this cascading-by-value relationship is itself a tested invariant (data that already cleared a lower layer's bound must never be deterministically rejected by a higher layer for merely being as large as already allowed) |
 | NFR-SEC-022 | Prompt-injection / Markdown-injection defense for LLM-facing or document-embedded untrusted text | `sanitize_untrusted_text` (control-character, line-separator, and bidi-override/isolate flattening to spaces, plus bidi-mark removal, plus — #425 — removal of the Unicode Tags block U+E0000-U+E007F, U+FEFF, and the U+2060-U+2064 invisible-operator run, and flattening of U+200B to a space; closes an invisible-payload smuggling channel a tokenizer reads but a human reviewer can't see, for that specific enumerated character set; plus — #431 — on the already-filtered text, a whole-value variation-selector total (drops every selector once the total exceeds 16, regardless of distribution across runs/base characters) combined with a per-run threshold (drops a run over 2 when the total stays under that bound) — the whole-value total specifically closes the case a per-run-only check does not: a payload spread as many short runs across many base characters; plus length truncation) plus `wrap_untrusted_block` (`<untrusted-data>...</untrusted-data>`, `&`/`<`/`>`-escaped body) — applied by `mcp-skill` (tool metadata, `skill_name`, and — #429 — `use_case_hints`, itself also count-bounded via `MAX_USE_CASE_HINTS`) and `mcp-server`, regression-tested against an explicit boundary-forgery attempt |
 | NFR-SEC-023 | The generated TypeScript runtime bridge cannot silently drift from the Rust source of truth for its own security rules | The `mcp_execution_core::helper_protocol` values, the observed-shape bounds and the identifier pattern are rendered into `_runtime/mcp-bridge.ts` from the Rust constants at generation time (via `BridgeContext::default()`, hand-written with no `derive(Default)`), not hand-copied; the bridge mirrors no configuration validation since #575, and the accessors that fed the former mirror are removed (#687)
-| NFR-SEC-024 | Log-injection (forged log lines via embedded control characters/newlines in attacker-influenced text) defense-in-depth for the plain-text log format | `mcp-execution-server`'s `SanitizedCodecError` reuses `sanitize_untrusted_text` (the same primitive NFR-SEC-022 uses for a different purpose) to guard a `JsonRpcMessageCodecError`'s `Display` before it reaches the `tracing::warn!` for a dropped malformed/oversized stdin line. Defense-in-depth, not a fix for a currently reachable path: with `rmcp` 3.1.2, where this was analysed (the workspace now requires 3.12; not re-verified against it), `RxJsonRpcMessage`'s request/notification payload types are `#[serde(untagged)]`, so a mismatched inner variant's error — including any attacker-controlled text — is discarded before it can reach a `Serde` error here; the guard exists because that error-swallowing is an `rmcp` implementation detail this project does not control and `JsonRpcMessageCodecError` is `#[non_exhaustive]` (#415). `--log-format json` needs no equivalent guard — `serde_json` already escapes whatever string ends up in the field |
+| NFR-SEC-024 | Log-injection (forged log lines via embedded control characters/newlines in attacker-influenced text) defense-in-depth for the plain-text log format | `mcp-execution-server`'s `SanitizedCodecError` reuses `sanitize_untrusted_text` (the same primitive NFR-SEC-022 uses for a different purpose) to guard a `JsonRpcMessageCodecError`'s `Display` before it reaches the `tracing::warn!` for a dropped malformed/oversized stdin line. Defense-in-depth, not a fix for a currently reachable path: with `rmcp` 3.16 (first analysed against 3.1.2), `RxJsonRpcMessage`'s request/notification payload types are `#[serde(untagged)]`, so a mismatched inner variant's error — including any attacker-controlled text — is discarded before it can reach a `Serde` error here; the guard exists because that error-swallowing is an `rmcp` implementation detail this project does not control and `JsonRpcMessageCodecError` is `#[non_exhaustive]` (#415). `--log-format json` needs no equivalent guard — `serde_json` already escapes whatever string ends up in the field |
 | NFR-SEC-025 | Visual-spoofing ("Trojan Source"-style) defense, plus invisible-payload-smuggling defense against a specific enumerated character set plus the variation-selector channel (with documented residual limits), for untrusted text shown to a human or an LLM reader | Same mechanism as NFR-SEC-022 (`sanitize_untrusted_text`'s bidi-character flattening, its #425 handling of the Unicode Tags block and the enumerated zero-width characters, and its #431 whole-value-total-plus-per-run variation-selector mitigation, total threshold 16 — a global count, not a semantic check, so it cannot distinguish several independent legitimate emoji from an equal count of payload-carrying selectors once the total is crossed, and the allowance is per sanitized field, so many fields can aggregate a larger surviving total in a full introspection response; see `specs/core/spec.md`'s "Known limitation" notes) — listed as its own requirement because it addresses a distinct threat (text that misrepresents itself, or is entirely invisible, to the human reviewer even though an LLM reader sees it in full) rather than structural injection, even though one function implements both. Extends, at a construction-time validation boundary rather than a display-time repair, to `ToolName::new`/`ServerId::new` (#432, #431, #444): the UTS #39 `Identifier_Status=Allowed` allowlist gate (`ToolNameError`/`ServerIdError::DisallowedCharacter`, issue #444) rejects a name/id carrying a Tags-block, bidi, or zero-width-operator payload, or *any* variation selector (stricter than the display-text thresholds above, since an identifier has no rendering to protect), as a side effect of accepting only allowlisted identifier characters — none of those characters carry that status. `sanitize_ts_string_literal` independently neutralizes the same character classes plus the same variation-selector thresholds NFR-SEC-022 uses, at the codegen boundary (tool name and server id embedded in generated TypeScript). That codegen-boundary function truncates its **raw** input to `MAX_UNTRUSTED_FIELD_LEN` *before* escaping (not the escaped output — an earlier version that capped post-escape could split a multi-character escape sequence and leave the generated string literal unterminated, critic finding C3), since neither newtype enforces a length bound — so the defense holds regardless of which code path produced the string. An earlier draft of #432/#431 added denylist predicates (`contains_invisible_payload_char`/`contains_variation_selector`) as a `ToolName::new` construction-time gate; these were removed before merge once #444's allowlist gate landed on the same constructor and left them with no in-tree caller |
 
 **CWE-400 bound cascade** (root constants and their direct, by-value
@@ -245,7 +245,16 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 > ecosystem. Dependabot auto-merge is therefore Cargo only (#744,
 > `dependabot-automerge.yml`): patch and minor updates of `package-ecosystem`
 > `cargo`; GitHub Actions and npm updates, and an empty or unknown ecosystem, are
-> merged by hand.
+> merged by hand. The workflow runs on `pull_request`, not `pull_request_target`,
+> which GitHub blocks on public repositories by default (#767, #754), and is
+> gated on the pull request author, on `github.actor` and on a head branch in
+> this repository; a person's push to a Dependabot branch disables an
+> auto-merge that an earlier run enabled. The
+> labeler runs on `pull_request` too and skips forks.
+> The Cargo entry has `allow: dependency-type: all`, so indirect dependencies are
+> refreshed weekly (#788). Until Dependabot runs cargo 1.100 or later it ignores
+> the publish-age key, so its pull request can fail the `lockfile-age` job;
+> `CONTRIBUTING.md` gives the repair (#776).
 > Cargo's own cooldown is set too: `.cargo/config.toml` has
 > `registry.global-min-publish-age = "7 days"` (#650; cargo honours it from
 > 1.100, the MSRV). It replaces the 2026-11-25 decision not to set it.
@@ -375,7 +384,7 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 | ID | Requirement | Details |
 |----|------------|---------|
 | NFR-COM-010 | OS support (build/run this project itself) | Linux, macOS, Windows — pre-built binaries published for macOS (arm64/amd64), Linux (amd64/arm64); Windows built from source/release zip per `README.md` |
-| NFR-COM-011 | Runtime dependency for executing generated output | Node.js ≥ 22.18.0 (23.6.0 on the 23 line), checked by `setup` |
+| NFR-COM-011 | Runtime dependency for executing generated output | Node.js ≥ 24.7.0, excluding 25, checked by `setup` |
 | NFR-COM-012 | Coexistence with other MCP-aware tools sharing `~/.claude/mcp.json` | `McpServerEntry` deserialization warns (not fails) on unrecognized top-level keys (e.g. another tool's `disabled`/`alwaysAllow` keys), so this project's CLI can read a config file shared with tools it doesn't otherwise know about |
 
 > [!note] Not Applicable
@@ -423,7 +432,7 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 
 | ID | Requirement | Details |
 |----|------------|---------|
-| NFR-POR-010 | Installation methods | `cargo install mcp-execution-cli` (crates.io, recommended); pre-built release binaries (GitHub Releases, per-platform archives); build from source (`cargo install --path crates/mcp-cli`); individual library crates via `cargo add` (all seven are stable libraries from 1.0.0, `NFR-COM-030`). `cargo install` from crates.io uses the `Cargo.lock` packaged with the release (cargo 1.100 default, no `--locked` in the documented command, #735). Every channel carries the tagged version, and nothing is published unless the condition of `NFR-MNT-041` holds |
+| NFR-POR-010 | Installation methods | `cargo install mcp-execution-cli` (crates.io, recommended); pre-built release binaries (GitHub Releases, per-platform archives with a build provenance attestation, #809; Linux binaries need glibc 2.28 or later, #783; Windows binaries link the Visual C++ runtime statically); build from source (`cargo install --path crates/mcp-cli`); individual library crates via `cargo add` (all seven are stable libraries from 1.0.0, `NFR-COM-030`). `cargo install` from crates.io uses the `Cargo.lock` packaged with the release (cargo 1.100 default, no `--locked` in the documented command, #735). Every channel carries the tagged version, and nothing is published unless the condition of `NFR-MNT-041` holds |
 | NFR-POR-011 | Configuration management | A single JSON file, `~/.claude/mcp.json`, read directly from the filesystem, plus one narrow environment-variable exception: `MCP_EXECUTION_LOG_FORMAT` (issue #399) selects diagnostic log format (`text`/`json`) for `mcp-execution-cli` and the `mcp-execution` server binary — an operational logging-output switch, not a secrets-manager-style configuration path, with no secret-shaped value ever accepted or echoed. No other environment-variable-based or secrets-manager-based configuration path exists for this project's *own* configuration (as opposed to the *target* MCP servers it introspects, whose env vars it explicitly validates — see [[#4.1 Confidentiality]]) |
 | NFR-POR-012 | MSRV policy | Rust 1.100 minimum, enforced by a dedicated CI job (`msrv`); rolling policy: MSRV = stable minus two, raised in a minor release (README states it). **One-time exception** (user decision 2026-11-29, #650): 1.100 is newer than stable minus two, so that cargo honours the dependency cooldown (section 4); it ends when Rust 1.102 is stable and the rolling rule applies again. APIs available since 1.100 are adopted where they leave behaviour unchanged (`trim_prefix`/`trim_suffix`, the never type `!`; #733). An MSRV raise is not a breaking change of the library crates (OD-3 (a), `NFR-COM-072`): it ships in a minor release only, never a patch, is at most stable minus two (the 1.100 exception stands) and is recorded under `### Changed` |
 
@@ -512,7 +521,7 @@ project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 | ID | Requirement | Details |
 |----|------------|---------|
 | NFR-COM-020 | The `_meta.json` version 3 bump is a breaking change | Existing version 2 directories are rejected with a message that says to regenerate; the bump happens once, with one registry of fields; the change is recorded in `CHANGELOG.md` and no compatibility shim is added before 1.0 (FR-034, #568) |
-| NFR-POR-020 | Minimum Node.js version for running generated files and scripts | Node.js 22.18.0 (23.6.0 on the 23 line) or later, the first versions that run `.ts` files without a flag; `setup` enforces it (NFR-COM-011, #564). A script runner may need a higher floor (#571) |
+| NFR-POR-020 | Minimum Node.js version for running generated files and scripts | Node.js 24.7.0 or later, except the end-of-life 25 line (#785): the oldest maintained release that runs a `.ts` file with top-level `for await` unflagged; `setup` enforces it (NFR-COM-011, #564). A script runner may need a higher floor (#571) |
 
 ## 12. 1.0 Contract Requirements
 
@@ -606,17 +615,18 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > `.github/workflows/release.yml` runs on a `v*.*.*` tag as this graph:
 >
 > ```text
-> preflight -+-> wait-ci -+-> publish-crates -> release
->            +-> build ---+
+> preflight -+-> wait-ci -+-> attest ---------+-> release
+>            +-> build ---+-> publish-crates -+
 > ```
 >
 > | Job | `needs` | Content |
 > |---|---|---|
 > | `preflight` | none | the tagged commit (`${GITHUB_REF}^{commit}`) is reachable from `origin/master` (full-history checkout); the tag equals every workspace crate version and every non-dev intra-workspace dependency requirement; `.github/scripts/changelog-section.sh` finds a non-empty `[X.Y.Z]` section, and `[Unreleased]` is empty |
 > | `wait-ci` | `preflight` | `.github/scripts/wait-ci-success.sh <sha>`; job timeout 65 minutes |
-> | `build` | `preflight` | six targets, release profile; does not wait for CI |
+> | `build` | `preflight` | six targets, release profile; does not wait for CI. Linux targets are built natively per architecture by `.github/scripts/build-linux-release.sh` (cargo-zigbuild, glibc 2.28) and each binary is run on a glibc 2.28 system (#783); Windows binaries must not import the Visual C++ runtime |
+> | `attest` | `wait-ci`, `build` | build provenance attestation of every archive (`actions/attest`, #809); the only job with `attestations: write`, and it runs no project code. The Sigstore signature is classical ECDSA, not post-quantum |
 > | `publish-crates` | `preflight`, `wait-ci`, `build` | `release` environment, trusted publishing, `.github/scripts/publish-crates.sh`; job timeout 30 minutes |
-> | `release` | `wait-ci`, `build`, `publish-crates` | GitHub Release with the changelog section as the body, no generated notes, and only the `mcp-execution*` build artifacts |
+> | `release` | `wait-ci`, `build`, `attest`, `publish-crates` | GitHub Release with the changelog section as the body, no generated notes, and only the `mcp-execution*` build artifacts |
 >
 > The release workflow repeats no CI check. No job on the path to a publication uses `always()`, `!cancelled()` or
 > `continue-on-error`, so the environment approval is requested only after `wait-ci` and every `build` leg succeeded.
@@ -662,13 +672,13 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > workspace, and the order, skip and failure paths against stub `cargo` and `curl` commands; the stub rejects an
 > upload without the override, and the test unsets an inherited one.
 >
-> **CI.** Jobs: `check` (fmt, `cargo sort`, clippy, docs), `security`, `lockfile-age` (section 4.5), `build`, `test` (Node.js 22.18.0; clippy also
+> **CI.** Jobs: `check` (fmt, `cargo sort`, clippy, docs), `security`, `lockfile-age` (section 4.5), `build`, `test` (Node.js 24.7.0; clippy also
 > on the macOS and Windows stable legs), `coverage`, `msrv`, `benchmark`, `publish-dry-run` ("Publish Dry Run": the
 > step "Test the release scripts" runs `wait-ci-success.test.sh` and `publish-crates.test.sh`, then the changelog
-> section, two license files per package and `cargo publish --workspace --dry-run --locked`), `semver`
+> section, two license files per package and `cargo publish --workspace --dry-run --locked`), `linux-release` (the release's Linux build and smoke test on both architectures, under the same condition as `publish-dry-run`), `semver`
 > (`cargo-semver-checks` on a full-history checkout against a release tag, `NFR-MNT-046`; the step blocks once the
 > baseline tag is 1.0.0 or later, #686, and a failed checkout, tag lookup or version check fails the job with any
-> baseline) and `node-latest` (latest Node.js, Bun,
+> baseline; `cargo-semver-checks` 0.52.0 and Rust 1.101.0 are pinned and bumped together, #748) and `node-latest` (latest Node.js, Bun,
 > Deno; fails if the runtime tests skip). `test`, `coverage` and `node-latest` take `tsc` from the committed npm
 > lockfile `.github/tools/package-lock.json` (`typescript` 7.0.2, `npm ci --ignore-scripts`, updated by Dependabot with
 > a 7 day cooldown; #737). `CI Success` needs all of them. Warnings are errors through
@@ -681,7 +691,7 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 >   too, because the `!LICENSE*` exclusion matches the repository root only. The `code`
 >   filter of the `changes` job uses `predicate-quantifier: some-with-excludes`, so an exclusion takes effect.
 > - Elsewhere `CI Success` accepts `skipped`. On pull requests and other branches `publish-dry-run` runs only for
->   changes to manifests, the lockfile, license files, `ci.yml`, `release.yml` or `.github/scripts/`. Scheduled runs
+>   changes to manifests, the lockfile, license files, `ci.yml`, `release.yml` or `.github/scripts/` (`linux-release` likewise). Scheduled runs
 >   skip it.
 > - Concurrency groups `master` pushes per commit SHA, so a newer push or a scheduled run does not cancel the run of
 >   an earlier `master` commit; other runs are grouped per ref and superseded ones are cancelled.

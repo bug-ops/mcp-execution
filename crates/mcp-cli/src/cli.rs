@@ -152,46 +152,34 @@ impl fmt::Debug for Cli {
 pub struct ServerFlags {
     /// Load server configuration from ~/.claude/mcp.json by name
     ///
-    /// When specified, all other server configuration options are rejected as
-    /// conflicting arguments. The server must be defined in ~/.claude/mcp.json
-    /// with matching name.
-    ///
-    /// Example mcp.json (stdio and http entries can be mixed freely):
-    /// ```json
-    /// {
-    ///   "mcpServers": {
-    ///     "github": {
-    ///       "command": "docker",
-    ///       "args": ["run", "-i", "--rm", "..."],
-    ///       "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "..."}
-    ///     },
-    ///     "remote": {
-    ///       "type": "http",
-    ///       "url": "https://api.example.com/mcp",
-    ///       "headers": {"Authorization": "Bearer ..."}
-    ///     }
-    ///   }
-    /// }
-    /// ```
+    /// When specified, all other server configuration options are rejected as conflicting
+    /// arguments. The entry of that name holds "command", "args" and "env", or "type": "http" with
+    /// "url" and "headers".
     #[arg(long = "from-config", conflicts_with_all = ["server", "args", "env", "cwd", "http", "sse", "headers", "connect_timeout_secs", "discover_timeout_secs"])]
     from_config: Option<String>,
 
     /// Server command (binary name or path)
     ///
-    /// For stdio transport: command to execute (e.g., "docker", "npx", "github-mcp-server")
+    /// For stdio transport: command to execute (e.g., "docker", "npx", "github-mcp-server").
     /// Not required when using --from-config, --http, or --sse
     server: Option<String>,
 
     /// Arguments to pass to the server command
-    #[arg(short, long = "arg", num_args = 1)]
+    ///
+    /// Stdio only: conflicts with `--http` and `--sse`.
+    #[arg(short, long = "arg", num_args = 1, conflicts_with_all = ["http", "sse"])]
     args: Vec<String>,
 
     /// Environment variables in KEY=VALUE format
-    #[arg(short, long = "env", num_args = 1)]
+    ///
+    /// Stdio only: conflicts with `--http` and `--sse`.
+    #[arg(short, long = "env", num_args = 1, conflicts_with_all = ["http", "sse"])]
     env: Vec<String>,
 
     /// Working directory for the server process
-    #[arg(long)]
+    ///
+    /// Stdio only: conflicts with `--http` and `--sse`.
+    #[arg(long, conflicts_with_all = ["http", "sse"])]
     cwd: Option<String>,
 
     /// Use HTTP transport with specified URL
@@ -204,9 +192,10 @@ pub struct ServerFlags {
 
     /// HTTP headers in KEY=VALUE format (for HTTP/SSE transport)
     ///
-    /// Conflicts with `--from-config`: to send headers for a server defined
-    /// in `mcp.json`, add them to its `headers` field instead.
-    #[arg(long = "header", num_args = 1)]
+    /// HTTP/SSE only: conflicts with a server command. Conflicts with
+    /// `--from-config`: to send headers for a server defined in `mcp.json`,
+    /// add them to its `headers` field instead.
+    #[arg(long = "header", num_args = 1, conflicts_with = "server")]
     headers: Vec<String>,
 
     /// Override the connection (handshake) timeout, in seconds.
@@ -349,45 +338,15 @@ impl TryFrom<ServerFlags> for ServerSource {
 pub enum Commands {
     /// Introspect an MCP server and display its capabilities.
     ///
-    /// Connects to an MCP server, discovers its tools, and displays
-    /// detailed information about available capabilities.
-    ///
-    /// # Configuration Modes
-    ///
-    /// 1. Load from ~/.claude/mcp.json (recommended):
-    ///    ```bash
-    ///    mcp-execution-cli introspect --from-config github
-    ///    ```
-    ///
-    /// 2. Manual configuration:
-    ///    ```bash
-    ///    mcp-execution-cli introspect github-mcp-server --arg=stdio
-    ///    ```
-    ///
-    /// # Examples
-    ///
-    /// ```bash
-    /// # Load GitHub server config from mcp.json
-    /// mcp-execution-cli introspect --from-config github
-    ///
-    /// # Load with detailed schemas
-    /// mcp-execution-cli introspect --from-config github --detailed
-    ///
-    /// # Manual: Simple binary
-    /// mcp-execution-cli introspect github-mcp-server
-    ///
-    /// # Manual: With arguments
-    /// mcp-execution-cli introspect github-mcp-server --arg=stdio
-    ///
-    /// # Manual: Docker container
-    /// mcp-execution-cli introspect docker --arg=run --arg=-i --arg=--rm \
-    ///     --arg=ghcr.io/github/github-mcp-server \
-    ///     --env=GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx
-    ///
-    /// # HTTP transport
-    /// mcp-execution-cli introspect --http https://api.githubcopilot.com/mcp/ \
-    ///     --header "Authorization=Bearer ghp_xxx"
-    /// ```
+    /// Connects to the server, lists its tools and shows what it can do. Name the server by its
+    /// entry in ~/.claude/mcp.json (`--from-config`, recommended), or by a command, `--http` or
+    /// `--sse`.
+    #[command(after_long_help = "Examples:\n  \
+        mcp-execution-cli introspect --from-config github\n  \
+        mcp-execution-cli introspect --from-config github --detailed\n  \
+        mcp-execution-cli introspect github-mcp-server --arg=stdio\n  \
+        mcp-execution-cli introspect docker --arg=run --arg=-i --arg=--rm --arg=ghcr.io/github/github-mcp-server --env=GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx\n  \
+        mcp-execution-cli introspect --http https://api.githubcopilot.com/mcp/ --header \"Authorization=Bearer ghp_xxx\"")]
     Introspect {
         /// Server selection, transport, and timeout flags (shared with `generate`)
         #[command(flatten)]
@@ -400,35 +359,15 @@ pub enum Commands {
 
     /// Generate Claude Code skill file from a generated server package.
     ///
-    /// Scans the generated TypeScript files and creates
-    /// an instruction skill (SKILL.md) for Claude Code integration.
-    ///
-    /// # Note
-    ///
-    /// For optimal results, prefer using the MCP server (`mcp-server`) for skill generation.
-    /// The MCP server can leverage LLM capabilities to summarize tool descriptions and reduce
-    /// context size, resulting in more concise and effective skill files.
-    ///
-    /// # Examples
-    ///
-    /// ```bash
-    /// # Generate skill for GitHub server
-    /// mcp-execution-cli skill --server github
-    ///
-    /// # With custom output path
-    /// mcp-execution-cli skill --server github --output ~/.claude/skills/github/SKILL.md
-    ///
-    /// # With use case hints
-    /// mcp-execution-cli skill --server github \
-    ///     --hint "managing pull requests" \
-    ///     --hint "reviewing code changes"
-    ///
-    /// # Overwrite existing skill
-    /// mcp-execution-cli skill --server github --overwrite
-    ///
-    /// # Insert the catalog when the skill loads
-    /// mcp-execution-cli skill --server github --catalog at-load
-    /// ```
+    /// Scans the generated TypeScript files and creates an instruction skill (SKILL.md) for Claude
+    /// Code. The `mcp-execution` MCP server can do the same with a model summarizing the tool
+    /// descriptions, which gives a shorter skill.
+    #[command(after_long_help = "Examples:\n  \
+        mcp-execution-cli skill --server github\n  \
+        mcp-execution-cli skill --server github --output ~/.claude/skills/github/SKILL.md\n  \
+        mcp-execution-cli skill --server github --hint \"managing pull requests\" --hint \"reviewing code changes\"\n  \
+        mcp-execution-cli skill --server github --overwrite\n  \
+        mcp-execution-cli skill --server github --catalog at-load")]
     Skill {
         /// Server identifier (e.g., "github")
         ///
@@ -482,36 +421,13 @@ pub enum Commands {
 
     /// Generate a typed TypeScript package from an MCP server.
     ///
-    /// Introspects an MCP server and generates TypeScript files
-    /// one per tool.
-    ///
-    /// # Configuration Modes
-    ///
-    /// 1. Load from ~/.claude/mcp.json (recommended):
-    ///    ```bash
-    ///    mcp-execution-cli generate --from-config github
-    ///    ```
-    ///
-    /// 2. Manual configuration:
-    ///    ```bash
-    ///    mcp-execution-cli generate docker --arg=run --arg=-i --arg=--rm \
-    ///        --arg=ghcr.io/github/github-mcp-server \
-    ///        --env=GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx \
-    ///        --name=github
-    ///    ```
-    ///
-    /// # Examples
-    ///
-    /// ```bash
-    /// # Load GitHub server config from mcp.json
-    /// mcp-execution-cli generate --from-config github
-    ///
-    /// # Manual Docker container
-    /// mcp-execution-cli generate docker --arg=run --arg=-i --arg=--rm \
-    ///     --arg=-e --arg=GITHUB_PERSONAL_ACCESS_TOKEN \
-    ///     --arg=ghcr.io/github/github-mcp-server \
-    ///     --env=GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx
-    /// ```
+    /// Introspects the server and writes one TypeScript file per tool. Name the server by its
+    /// entry in ~/.claude/mcp.json (`--from-config`, recommended), or by a command, `--http` or
+    /// `--sse`.
+    #[command(after_long_help = "Examples:\n  \
+        mcp-execution-cli generate --from-config github\n  \
+        mcp-execution-cli generate docker --arg=run --arg=-i --arg=--rm --arg=ghcr.io/github/github-mcp-server --env=GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx --name=github\n  \
+        mcp-execution-cli generate docker --arg=run --arg=-i --arg=--rm --arg=-e --arg=GITHUB_PERSONAL_ACCESS_TOKEN --arg=ghcr.io/github/github-mcp-server --env=GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx")]
     Generate {
         /// Server selection, transport, and timeout flags (shared with `introspect`)
         #[command(flatten)]
@@ -524,6 +440,9 @@ pub enum Commands {
 
         /// Custom base directory for generated server packages
         /// (default: ~/.claude/servers/)
+        ///
+        /// The server's directory in it is replaced as a whole, so it must be missing, empty or
+        /// a generated package; anything else is refused with exit 2.
         #[arg(long)]
         servers_dir: Option<PathBuf>,
 
@@ -552,23 +471,10 @@ pub enum Commands {
 
     /// Validate runtime environment for MCP tool execution.
     ///
-    /// Checks that the system is ready to execute generated MCP tools:
-    /// - Verifies a Node.js that runs `.ts` files without a flag (22.18.0+) is installed; without
-    ///   one, probes Bun and then Deno and reports that `run` still needs Node.js
-    /// - Checks MCP configuration exists
-    /// - Makes TypeScript files executable (Unix only)
-    ///
-    /// # Examples
-    ///
-    /// ```bash
-    /// # Validate environment
-    /// mcp-execution-cli setup
-    ///
-    /// # Output:
-    /// # ✓ Node.js v22.18.0 detected
-    /// # ✓ MCP configuration found
-    /// # ✓ Runtime setup complete
-    /// ```
+    /// Checks that a supported Node.js (24.7.0+, not 25) is installed (without one, Bun and then
+    /// Deno are probed and `run` is reported to still need Node.js) and that an MCP configuration
+    /// exists, and makes generated TypeScript files executable (Unix only).
+    #[command(after_long_help = "Examples:\n  mcp-execution-cli setup")]
     Setup,
 
     /// Generate shell completions.
@@ -589,7 +495,7 @@ pub enum Commands {
     ///
     /// Security: the script runs with your full privileges and without a sandbox. The journal
     /// and `--dry-run` are diagnostics, not a boundary. `--restrict` is an opt-in that narrows
-    /// file and process access (on Windows it needs Node.js below 25; network on Node 25+ only).
+    /// file and process access (on Windows it needs Node.js 24; network on Node 26+ only).
     ///
     /// Stdin: under `run` the script cannot read stdin; it is reserved for the helper channel
     /// and `process.stdin` reads end-of-file immediately.
@@ -599,9 +505,6 @@ pub enum Commands {
     ///
     /// Output: the default text output wraps the script's output in runner lines and is not
     /// meant for pipelines; use `--format json` for one machine-readable document.
-    ///
-    /// Node.js 22.18: on that version a `.ts` script with a top-level `for await` fails with a
-    /// syntax error; name it `.mts`.
     ///
     /// Signals: SIGINT and SIGTERM, and on Unix also SIGHUP and SIGQUIT, stop the script and any
     /// running type check and exit 130, 143, 129 or 131 (Ctrl-C and Ctrl-Break report as SIGINT
@@ -640,7 +543,8 @@ pub enum Commands {
     /// Call one tool of one server and print its result within the output budget.
     ///
     /// The tool name and an optional JSON object of arguments follow the server flags after
-    /// `--`, e.g. `call --from-config github -- list_issues '{"state":"open"}'`.
+    /// `--`, e.g. `call --from-config github -- list_issues '{"state":"open"}'`. The result is
+    /// printed in one form for every `--format`.
     #[command(after_help = "The tool name goes after `--`, for example:\n  \
         call --from-config github -- create_issue '{\"title\":\"x\"}'\n  \
         call --http URL -- echo\n  \
@@ -655,6 +559,8 @@ pub enum Commands {
     },
 
     /// Print deterministic size figures of a generated server.
+    ///
+    /// The figures are printed in one form for every `--format`.
     Stats(StatsArgs),
 
     /// Print a generated server's catalog for a skill that inserts it when it loads.
@@ -756,6 +662,32 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use std::assert_matches;
+
+    fn assert_plain_help(command: &mut clap::Command) {
+        let help = command.render_long_help().to_string();
+        for markup in ["```", "[`"] {
+            assert!(!help.contains(markup), "{markup}: {help}");
+        }
+        for line in help.lines() {
+            assert!(!line.trim_start().starts_with("# "), "{line}");
+        }
+        if let Some((_, examples)) = help.split_once("\nExamples:\n") {
+            for line in examples.lines().filter(|line| !line.trim().is_empty()) {
+                assert!(line.starts_with("  mcp-execution-cli "), "{line}");
+                assert_eq!(line.matches("mcp-execution-cli ").count(), 1, "{line}");
+            }
+        }
+        for subcommand in command.get_subcommands_mut() {
+            assert_plain_help(subcommand);
+        }
+    }
+
+    #[test]
+    fn every_long_help_is_plain_text_with_one_example_per_line() {
+        let mut command = Cli::command();
+        command.build();
+        assert_plain_help(&mut command);
+    }
 
     #[test]
     fn test_skill_help_states_the_skill_name_directory_rule() {
@@ -1270,37 +1202,49 @@ mod tests {
     #[test]
     fn test_commands_debug_redacts_introspect_env_and_headers() {
         let secret_body = "sk-verySECRETtoken1234567890";
-        let cli = Cli::parse_from([
-            "mcp-cli",
-            "introspect",
-            "docker",
-            "--env",
-            &format!("GITHUB_TOKEN={secret_body}"),
-            "--header",
-            &format!("Authorization=Bearer {secret_body}"),
-        ]);
+        let env = format!("GITHUB_TOKEN={secret_body}");
+        let header = format!("Authorization=Bearer {secret_body}");
+        let argvs: [&[&str]; 2] = [
+            &["mcp-cli", "introspect", "docker", "--env", &env],
+            &[
+                "mcp-cli",
+                "introspect",
+                "--http",
+                "https://h/mcp",
+                "--header",
+                &header,
+            ],
+        ];
 
-        let debug_output = format!("{:?}", cli.command);
-        assert!(debug_output.contains("<redacted>"));
-        assert!(!debug_output.contains(secret_body));
+        for argv in argvs {
+            let debug_output = format!("{:?}", Cli::parse_from(argv).command);
+            assert!(debug_output.contains("<redacted>"));
+            assert!(!debug_output.contains(secret_body));
+        }
     }
 
     #[test]
     fn test_commands_debug_redacts_generate_env_and_headers() {
         let secret_body = "sk-verySECRETtoken1234567890";
-        let cli = Cli::parse_from([
-            "mcp-cli",
-            "generate",
-            "docker",
-            "--env",
-            &format!("GITHUB_TOKEN={secret_body}"),
-            "--header",
-            &format!("Authorization=Bearer {secret_body}"),
-        ]);
+        let env = format!("GITHUB_TOKEN={secret_body}");
+        let header = format!("Authorization=Bearer {secret_body}");
+        let argvs: [&[&str]; 2] = [
+            &["mcp-cli", "generate", "docker", "--env", &env],
+            &[
+                "mcp-cli",
+                "generate",
+                "--http",
+                "https://h/mcp",
+                "--header",
+                &header,
+            ],
+        ];
 
-        let debug_output = format!("{:?}", cli.command);
-        assert!(debug_output.contains("<redacted>"));
-        assert!(!debug_output.contains(secret_body));
+        for argv in argvs {
+            let debug_output = format!("{:?}", Cli::parse_from(argv).command);
+            assert!(debug_output.contains("<redacted>"));
+            assert!(!debug_output.contains(secret_body));
+        }
     }
 
     #[test]
@@ -1608,6 +1552,43 @@ mod tests {
             "https://api.example.com",
         ]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn flags_of_the_other_transport_are_usage_errors() {
+        let cases: [&[&str]; 8] = [
+            &["--http", "http://h/mcp", "--arg", "x"],
+            &["--http", "http://h/mcp", "--env", "A=1"],
+            &["--http", "http://h/mcp", "--cwd", "/tmp"],
+            &["--sse", "http://h/sse", "-a", "x"],
+            &["--sse", "http://h/sse", "-e", "A=1"],
+            &["--sse", "http://h/sse", "--cwd", "/tmp"],
+            &["server-bin", "--header", "Authorization=x"],
+            &["--header", "Authorization=x", "server-bin"],
+        ];
+        let commands: [&[&str]; 3] = [&["introspect"], &["generate"], &["drift"]];
+        for command in commands {
+            for flags in cases {
+                let argv = [&["mcp-execution-cli"][..], command, flags].concat();
+                let error = Cli::try_parse_from(&argv).expect_err("flag must be refused");
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{argv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn server_validate_help_says_the_argument_is_a_configured_name() {
+        let help = Cli::try_parse_from(["mcp-execution-cli", "server", "validate", "--help"])
+            .expect_err("help is reported as an error")
+            .to_string();
+
+        assert!(help.contains("<SERVER>"), "{help}");
+        assert!(help.contains("mcp.json"), "{help}");
+        assert!(!help.contains("server command"), "{help}");
     }
 
     #[test]

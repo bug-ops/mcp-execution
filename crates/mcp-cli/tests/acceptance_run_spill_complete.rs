@@ -1,7 +1,7 @@
 //! Acceptance tests of `spill_complete` in the `run --format json` stream objects (#635): it says
 //! whether the spill file holds the whole stream, and is `null` exactly when `spill` is `null`.
 //!
-//! Requires the `test-fixtures` feature (implied by `--all-features`) and Node.js 22.18+.
+//! Requires the `test-fixtures` feature (implied by `--all-features`) and Node.js 24.7+.
 
 #![cfg(feature = "test-fixtures")]
 

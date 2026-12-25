@@ -35,7 +35,7 @@ This project adheres to a code of conduct that we expect all contributors to fol
 **Required:**
 - Rust 1.100 or higher (Edition 2024)
 - Cargo (comes with Rust)
-- Node.js 22.18.0+ (23.6.0+ on the 23 line; for testing generated TypeScript code)
+- Node.js 24.7.0+, not 25 (for testing generated TypeScript code)
 - Git
 
 **Recommended:**
@@ -328,6 +328,8 @@ A version taken this way also needs an exemption for the [lockfile age check](#l
 
 Once Dependabot runs cargo 1.100 or later, the key may delay its security updates too. A delayed update opens no pull request. Two signals show it: the open Dependabot alert, with the error Dependabot records on it, and the `cargo deny` advisories check in CI (on pushes and weekly). Apply the override by hand.
 
+Dependabot updates indirect Cargo dependencies too. Until it runs cargo 1.100 or later, it ignores the cooldown while resolving, so its pull request can lock a version younger than 7 days and fail the [lockfile age check](#lockfile-age-check). To repair it, check out the branch, run `cargo update` with cargo 1.100 or later (every dependency moves to the newest version old enough), commit `Cargo.lock`, and correct the version numbers in the squash commit message. Dependabot then stops rebasing the pull request. Your push disables auto-merge, so merge it by hand.
+
 #### Lockfile Age Check
 
 Cargo applies the cooldown only while it resolves, so the "Lockfile Publish Age" CI job (`lockfile-age`) checks what is already written to `Cargo.lock`. It runs on pull requests and pushes, not on the weekly schedule. It fails if the registry index shows that a crates.io version absent from the baseline was published more recently than the cooldown. Path, git and other-registry dependencies are skipped; a version without a publish time only raises a warning.
@@ -388,7 +390,7 @@ A new workspace crate is excluded the same way until the first release that cont
 
 #### Dependabot Pull Requests
 
-Only Cargo patch and minor pull requests are merged automatically, after CI. Review and merge GitHub Actions and npm (`.github/tools`) pull requests by hand: Dependabot security updates skip the 7-day cooldown.
+Only Cargo patch and minor pull requests are merged automatically, after CI. A push by a person, "Update branch" included, disables auto-merge. Review and merge GitHub Actions and npm (`.github/tools`) pull requests by hand: Dependabot security updates skip the 7-day cooldown.
 
 ---
 
@@ -509,7 +511,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --workspace
 All pull requests must pass the `CI Success` job, which covers:
 - Formatting (nightly rustfmt), `Cargo.toml` dependency order, Clippy and the documentation build
 - Build, tests and doctests on Linux, macOS and Windows (stable Rust), and on Linux with beta Rust
-- CLI tests with Node.js 26, Bun and Deno
+- Tests on the oldest supported Node.js (24.7.0), and CLI tests with Node.js 26, Bun and Deno
+- Linux release binaries against glibc 2.28, when the publish dry run also runs
 - Code coverage, uploaded to codecov
 - MSRV check (Rust 1.100)
 - Security audit (cargo-deny)

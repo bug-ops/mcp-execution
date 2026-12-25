@@ -109,7 +109,7 @@ pub fn build_skill_context(
         &categories,
         &example_tools,
         &sanitized_hints,
-        &WorkflowPaths::new(server_id, servers_dir),
+        WorkflowPaths::new(server_id, servers_dir),
     );
 
     let server_description = infer_server_description(tools).map(|text| {
@@ -214,9 +214,34 @@ fn display_identifier(raw: &str) -> String {
     if is_plain_identifier(raw) {
         return raw.to_string();
     }
-    serde_json::Value::from(skill_field(raw))
+    quoted_identifier(&skill_field(raw))
+}
+
+/// `inert` text as a JSON string literal that cannot close a code span around it, or end one
+/// with a `!`.
+fn quoted_identifier(inert: &str) -> String {
+    serde_json::Value::from(inert)
         .to_string()
         .replace('`', "\\u0060")
+}
+
+/// Whether an MCP tool name can be written unquoted in a `call` command and in a code span.
+fn is_shell_safe_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// The MCP name of `tool` as text for a code span, when it differs from the TypeScript name.
+pub fn distinct_mcp_name(tool: &SkillTool) -> Option<String> {
+    (tool.name != tool.typescript_name).then(|| {
+        if is_shell_safe_tool_name(&tool.name) {
+            tool.name.clone()
+        } else {
+            quoted_identifier(&tool.name)
+        }
+    })
 }
 
 /// Group tools by category.
@@ -372,12 +397,7 @@ fn build_tool_example(server_id: &ServerSlug, tool: &ParsedToolFile) -> ToolExam
     // (`safe_string_literal`), so the shell quoting cannot be closed early.
     // ASSUMPTION: `ParsedToolFile::name` is the MCP tool name `call` expects; a name outside
     // the shell-safe set falls back to a placeholder instead of being quoted.
-    let tool_arg = if !tool.name.is_empty()
-        && tool
-            .name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
+    let tool_arg = if is_shell_safe_tool_name(&tool.name) {
         tool.name.as_str()
     } else {
         "<tool>"
@@ -599,7 +619,7 @@ fn build_generation_prompt(
     categories: &[SkillCategory],
     examples: &[ToolExample],
     use_case_hints: &[String],
-    paths: &WorkflowPaths,
+    paths: WorkflowPaths,
 ) -> String {
     // Pre-allocate String capacity to reduce reallocations
     // Estimate: 500 base + 100/category + 200/example
@@ -646,7 +666,12 @@ fn build_generation_prompt(
         ));
 
         for tool in &category.tools {
-            untrusted_metadata.push_str(&format!("- **{}**: {}\n", tool.name, tool.description));
+            let typescript_name = distinct_mcp_name(tool)
+                .map_or_default(|_| format!(" (TypeScript name: {})", tool.typescript_name));
+            untrusted_metadata.push_str(&format!(
+                "- **{}**{typescript_name}: {}\n",
+                tool.name, tool.description
+            ));
 
             if !tool.keywords.is_empty() {
                 untrusted_metadata
@@ -703,21 +728,20 @@ fn build_generation_prompt(
         prompt.push('\n');
     }
 
-    // `server_id` is a validated slug, so substituting it cannot inject structure.
-    // Split on one marker and join afterwards, so an inserted path is never scanned again.
-    let instructions: Vec<String> = GENERATION_INSTRUCTIONS
-        .split("__CATALOG_PATH__")
-        .map(|part| {
-            part.replace("__SERVER_ID__", server_id.as_str())
-                .replace("__RUN_COMMAND__", &paths.run_command)
-        })
-        .collect();
-    prompt.push_str(&instructions.join(&paths.catalog_path));
+    // Each marker is replaced by splitting, so inserted text is never scanned again.
+    let (before_path, after_path) = INSTRUCTIONS_BEFORE_WORKFLOW
+        .split_once("__CATALOG_PATH__")
+        .unwrap_or((INSTRUCTIONS_BEFORE_WORKFLOW, ""));
+    prompt.push_str(before_path);
+    prompt.push_str(&paths.catalog_path);
+    prompt.push_str(after_path);
+    prompt.push_str(&paths.render_workflow(server_id));
+    prompt.push_str(INSTRUCTIONS_AFTER_WORKFLOW);
 
     prompt
 }
 
-const GENERATION_INSTRUCTIONS: &str = r#"
+const INSTRUCTIONS_BEFORE_WORKFLOW: &str = r#"
 ## Instructions
 
 Generate a SKILL.md file with the following structure:
@@ -740,16 +764,15 @@ Generate a SKILL.md file with the following structure:
    - Key capabilities in bullet points
    - When to use this skill
 
-3. **Workflow** (numbered steps, exactly these three):
-   - Find tools in `__CATALOG_PATH__` first
-   - One lookup, one or two sequential calls, or a small catalog: call the tool directly with
-     `mcp-execution-cli call --from-config __SERVER_ID__ -- <tool> '<json params>'`
-   - Anything larger: write one script that imports from `mcp:__SERVER_ID__` and run it with
-     `__RUN_COMMAND__`, printing only what answers the question
+3. **Workflow** and **Privileges**: copy the two sections below verbatim. They tell the reader to
+   look for a saved script first, then: Find tools in `__CATALOG_PATH__` first.
 
-4. **Privileges**: state that scripts run with the user's privileges and without a sandbox.
+"#;
 
-5. **Tools** (a few example tools per category, not every tool; point at `catalog.ts`).
+const INSTRUCTIONS_AFTER_WORKFLOW: &str = r"
+4. **Tools** (a few example tools per category, not every tool; point at `catalog.ts`). Where a
+   tool has a TypeScript name of its own, give both: `call` takes the MCP name, a script imports
+   the TypeScript name.
 
 ## Guidelines
 
@@ -765,7 +788,7 @@ Generate a SKILL.md file with the following structure:
 
 Return ONLY the SKILL.md content, starting with the YAML frontmatter.
 Do not include any explanation or commentary outside the file content.
-"#;
+";
 
 #[cfg(test)]
 mod tests {
@@ -1389,7 +1412,7 @@ mod tests {
             &categories,
             &example_tools,
             &[],
-            &default_paths(),
+            default_paths(),
         );
 
         assert!(
@@ -1438,7 +1461,7 @@ mod tests {
             &categories,
             &example_tools,
             &hints,
-            &default_paths(),
+            default_paths(),
         );
 
         assert!(
@@ -1483,7 +1506,7 @@ mod tests {
             &categories,
             &example_tools,
             &hints,
-            &default_paths(),
+            default_paths(),
         );
 
         assert!(
@@ -1520,7 +1543,7 @@ mod tests {
             &categories,
             &example_tools,
             &hints,
-            &default_paths(),
+            default_paths(),
         );
 
         for i in 0..MAX_USE_CASE_HINTS {
@@ -1559,7 +1582,7 @@ mod tests {
             &categories,
             &example_tools,
             &[],
-            &default_paths(),
+            default_paths(),
         );
 
         // The untrusted section must contain exactly one blank-line-separated "##"

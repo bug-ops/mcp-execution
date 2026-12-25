@@ -43,8 +43,12 @@
 
 #![warn(missing_docs, missing_debug_implementations)]
 
+mod codec;
 mod session;
 
+// Shared with `mcp-execution-server`'s request stream; not part of this crate's API.
+#[doc(hidden)]
+pub use codec::{DecodedFrame, RecoveringCodec};
 pub use session::{CallTimeout, ServerText, Session, ToolCall, ToolCallOutcome};
 
 use futures_util::StreamExt;
@@ -53,6 +57,7 @@ use http::{HeaderName, HeaderValue};
 use mcp_execution_core::annotations::{AnnotationTitle, Hint, ToolAnnotations};
 use mcp_execution_core::helper_protocol::MAX_RESPONSE_LINE_BYTES;
 use mcp_execution_core::provenance::ToolDigestEntry;
+use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
 use mcp_execution_core::{
     Error, ResourceKind, Result, ServerConfig, ServerId, ToolName, Transport, counted,
     validate_server_config,
@@ -67,14 +72,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::AsyncRead;
 use tokio::process::Child;
-use tokio_util::bytes::BytesMut;
-use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
+use tokio_util::codec::{FramedRead, FramedWrite};
+use url::{Host, Url};
 
 /// Maximum number of tools accepted from a single MCP server's `list_all_tools` response
 /// (denial-of-service protection, CWE-400).
@@ -90,6 +94,11 @@ use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
 /// assert_eq!(MAX_TOOL_COUNT, 1000);
 /// ```
 pub use mcp_execution_core::metadata::MAX_TOOL_COUNT;
+
+/// Compiles the README examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 /// Maximum byte length for a single tool's `name`, as reported by the server.
 ///
@@ -179,28 +188,26 @@ pub const MAX_SCHEMA_SIZE_BYTES: usize = 64 * 1024;
 /// [`MAX_TOOL_DESCRIPTION_LEN`] (8 KiB), allows a single unpaginated response over 100 MB —
 /// setting the cap that high would defeat the point of bounding memory here. A conforming
 /// server is expected to paginate a tool list that large; one that instead sends it as a
-/// single line over this cap has that line dropped by [`bounded_response_stream`] (logged, not
-/// silently discarded), and the request it was answering then runs out its
-/// [`ServerConfig::discover_timeout`] with no reply, surfacing to the caller as
-/// [`Error::Timeout`] rather than a distinct size-limit error — there is no request id to
-/// correlate a dropped, unparsed line back to. `tokio_util`'s internal read buffer also grows
-/// by doubling and is only checked against this bound after a read fills whatever capacity it
-/// already reserved, so an attacker's oversized line can push peak buffer capacity to roughly
-/// 4x this value before it is rejected — still strictly bounded, just not 1:1 with the cap
-/// (mirrors `mcp-execution-server`'s own documented behavior for the same codec).
+/// single line over this cap fails at once with [`Error::ResourceLimitExceeded`].
+/// `tokio_util`'s internal read buffer also grows by doubling and is only checked against this
+/// bound after a read fills whatever capacity it already reserved, so an attacker's oversized
+/// line can push peak buffer capacity to roughly 4x this value before it is rejected — still
+/// strictly bounded, just not 1:1 with the cap (mirrors `mcp-execution-server`'s own documented
+/// behavior for the same codec).
 const MAX_RESPONSE_LINE_SIZE: usize = MAX_RESPONSE_LINE_BYTES;
 
-/// Cap on a single SSE event's size for the HTTP/SSE transport (see
-/// [`Introspector::discover_server`]'s `# Security` docs for the JSON-body gap this
-/// does not close). Set explicitly in [`discover_via_http`] rather than left to
-/// `rmcp`'s implicit default, so a future upstream default change cannot silently
-/// loosen this crate's bound; pinned at 16 MiB to match `rmcp` 3.1.2's own
-/// `DEFAULT_MAX_SSE_EVENT_SIZE`, which is not part of `rmcp`'s public API. Kept at 16
-/// MiB rather than tightened to match the stdio path's 4 MiB [`MAX_RESPONSE_LINE_SIZE`]:
-/// this issue's goal was zero behavior change for a currently-working server, and
-/// tightening the effective bound was considered and deferred as a separate,
-/// potentially-breaking decision out of scope here.
+/// Cap on a single SSE event of the HTTP/SSE transport.
+///
+/// The three HTTP limits are set in [`connect_http_client`] rather than left to `rmcp`'s
+/// defaults, so an upstream change cannot silently loosen them. Each equals the current
+/// default. This one stays above the stdio line cap so that no working server is refused.
 const HTTP_MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
+
+/// Cap on a complete `application/json` reply of the HTTP transport.
+const HTTP_MAX_JSON_RESPONSE_SIZE: usize = 16 * 1024 * 1024;
+
+/// Cap on the diagnostic prefix kept of a non-success HTTP response body.
+const HTTP_MAX_ERROR_RESPONSE_SIZE: usize = 64 * 1024;
 
 /// Information about an MCP server.
 ///
@@ -566,59 +573,39 @@ impl Introspector {
         Self
     }
 
-    /// Connects to an MCP server via stdio and discovers its capabilities.
+    /// Connects to an MCP server and discovers its tools.
     ///
-    /// This method:
-    /// 1. Re-validates the server configuration for security (defense in depth)
-    /// 2. Spawns the server process using stdio transport
-    /// 3. Connects via rmcp client
-    /// 4. Queries server information using `ServiceExt::list_all_tools`
-    /// 5. Extracts tools and capabilities
-    /// 6. Caches the information for later retrieval
+    /// The transport comes from `config`: a stdio server is spawned for this call and killed
+    /// before it returns, an HTTP or SSE server is reached over Streamable HTTP. The tool list
+    /// is read page by page and rejected once it exceeds [`MAX_TOOL_COUNT`]. Nothing is
+    /// cached: every call connects again.
     ///
-    /// `config` should normally come from
-    /// [`ServerConfigBuilder::build`](mcp_execution_core::ServerConfigBuilder::build), which
-    /// already runs full security validation — but `ServerConfig`'s fields are all `pub` and
-    /// the type derives `Deserialize`, so a caller can still hand this method an unvalidated
-    /// config obtained by other means (a struct literal, or deserializing untrusted JSON
-    /// directly). This method re-validates via [`validate_server_config`] as defense in
-    /// depth, so it never spawns a process or opens a connection for a config that fails
-    /// that check, even when the caller bypassed the builder.
+    /// `config` is validated when it is built or deserialized
+    /// ([`ServerConfigBuilder::build`](mcp_execution_core::ServerConfigBuilder::build)); this
+    /// method re-validates it with [`validate_server_config`] before spawning or connecting.
     ///
     /// # Errors
     ///
-    /// Returns error if:
+    /// Returns an error if:
     /// - `config` fails [`validate_server_config`]
-    /// - The server process cannot be spawned
-    /// - Connection to the server fails
-    /// - Server does not respond to capability queries
-    /// - Server response is malformed
+    /// - the server process cannot be spawned, or the connection or a request fails
+    /// - a stdio server's reply does not decode ([`Error::ConnectionFailed`]) or a line it
+    ///   writes to stdout exceeds the line cap ([`Error::ResourceLimitExceeded`])
+    /// - the connect or discover timeout elapses ([`Error::Timeout`])
+    /// - the tool count, or a tool's name, description or schema, exceeds its bound
     ///
     /// # Security
     ///
-    /// The stdio transport ([`Transport::Stdio`], handled by the private
-    /// `discover_via_stdio`) bounds every response line read from the server's stdout to a
-    /// fixed maximum size (issue #225). A line over that bound is dropped rather than
-    /// erroring loudly: since it was never fully parsed, there is no request id to
-    /// attribute a distinct error to, so the request it was answering instead runs out its
-    /// configured timeout below and surfaces as [`Error::Timeout`].
+    /// Everything read from the server is size-bounded before it is kept.
     ///
-    /// The HTTP/SSE transport ([`Transport::Http`], [`Transport::Sse`], handled by the private
-    /// `discover_via_http`) is bounded on only one of its two response paths (issue #226,
-    /// narrowed by #390). `rmcp` 3.1.2 caps each SSE event at
-    /// `StreamableHttpClientTransportConfig::max_sse_event_size`, which `discover_via_http`
-    /// now sets explicitly to 16 MiB (matching rmcp's own default), rejecting an oversized
-    /// event instead of buffering it. The plain `application/json`
-    /// response path has no equivalent cap: rmcp deserializes that body via
-    /// `reqwest::Response::json`, buffering it fully in memory before this crate's own
-    /// [`MAX_TOOL_COUNT`]/[`MAX_SCHEMA_SIZE_BYTES`] checks ever run, and it reads a non-2xx
-    /// error body unbounded for the same reason. Neither has a config knob as of rmcp 3.1.2,
-    /// and there is no injection point below the transport: bounding them from this crate
-    /// would mean supplying a custom `StreamableHttpClient`, whose supporting helpers rmcp
-    /// keeps private, so it would trade the JSON bound for the loss of the SSE bound and of
-    /// reserved-header validation. The mitigation in place for the JSON path remains
-    /// [`ServerConfig::discover_timeout`], which bounds how long an unbounded body can be
-    /// read for, not how large it can grow.
+    /// On stdio, a response line is capped at 4 MiB (issue #225). Free-form text on stdout is
+    /// skipped. An oversized line, or a response that does not decode (nested past
+    /// `serde_json`'s recursion limit, for example), fails discovery at once instead of
+    /// leaving the request to time out (issue #834).
+    ///
+    /// Over HTTP and SSE, an `application/json` reply is capped at 16 MiB, an SSE event at
+    /// 16 MiB, and the diagnostic prefix kept of an error body at 64 KiB. A reply over a cap
+    /// fails the request.
     ///
     /// # Examples
     ///
@@ -913,195 +900,101 @@ fn map_list_tools_bounded_error(server_id: &ServerId, error: ListToolsBoundedErr
     }
 }
 
-/// [`Decoder`] wrapper around [`JsonRpcMessageCodec`] that folds a recoverable per-line
-/// error (oversized, malformed, or a skipped non-standard notification) into a decoded
-/// `Item` instead of a `Decoder::Error` (issue #225).
-///
-/// This is required for correctness, not just style. `tokio_util`'s `FramedImpl` treats
-/// *any* `Decoder::decode` `Err` as terminal for the current read: on the very next poll
-/// it sets `is_readable = false` and returns `None` without ever calling `decode` again
-/// on the buffer that error came from, instead going straight to another underlying
-/// `poll_read`. The same happens on a bare `Ok(None)` — including the "skip non-standard
-/// message" case inside [`JsonRpcMessageCodec::decode`], which still consumes the
-/// skipped line from the buffer before returning it. If a well-formed message is already
-/// sitting in the buffer right behind the bad or skipped line — realistic any time a
-/// server flushes `"log line\n{...valid response...}\n"` in one write, exactly the case
-/// the recoverable-error policy exists for — and the peer sends nothing further because
-/// it is waiting on us, that next `poll_read` blocks forever: the buffered message is
-/// never redelivered, and discovery stalls until [`Error::Timeout`] instead of the
-/// bounded-but-tolerant behavior intended. The `AsyncRwTransport`/`BufReader::read_until`
-/// this replaces did not have this failure mode, since it serves the next already-read
-/// line from its own buffer without another I/O read.
-///
-/// Wrapping the codec avoids this: `decode`/`decode_eof` here only ever return
-/// [`std::io::Error`] for a genuine I/O fault (never a plain `Ok(None)` after consuming
-/// bytes, and never an `Err` for a recoverable case), so `FramedImpl` never leaves its
-/// normal readable/framing state on a recoverable error — it keeps calling `decode`
-/// against the residual buffer exactly as it does for any other successfully decoded
-/// frame. The inner loop mirrors that: whenever [`JsonRpcMessageCodec::decode`] consumes
-/// bytes without producing an `Item` (the skip case), this decoder calls it again
-/// immediately rather than reporting "needs more data", since a further frame may
-/// already be sitting in what is left of the buffer.
-struct BoundedResponseDecoder {
-    inner: JsonRpcMessageCodec<RxJsonRpcMessage<RoleClient>>,
-    /// Resumable cursor for [`Self::peek_blank_line`]: how many leading bytes of the
-    /// current buffer are already known to contain no newline. Mirrors the inner codec's
-    /// own scan-resume behavior (its private `next_index`) so a long, non-blank line
-    /// built up over many small reads is peeked once in total rather than re-scanned
-    /// from the front on every call — see [`Self::peek_blank_line`] for why this state
-    /// must be kept separately rather than driving `buf` from outside the codec.
-    blank_scan_from: usize,
-    /// Set once `decode_step` reports [`JsonRpcMessageCodecError::MaxLineLengthExceeded`]
-    /// and cleared once it reports a message or a `Serde` error. While set, [`Self::drive`]
-    /// ignores [`Self::peek_blank_line`]'s result: the inner codec may still be discarding
-    /// the tail of that oversized line, so the bytes at the front of `buf` are that tail
-    /// rather than a genuine next line, and treating them as blank would misattribute the
-    /// following line's own parse error to blank-line suppression instead of logging it.
-    assume_mid_discard: bool,
+/// Why a response line was dropped, leaving its request without an answer.
+#[derive(Debug)]
+pub(crate) enum LostReply {
+    /// The line was longer than [`MAX_RESPONSE_LINE_BYTES`].
+    Oversized,
+    /// A response that does not decode; holds the sanitized parser message.
+    Undecodable(String),
 }
 
-impl BoundedResponseDecoder {
-    /// Read-only check for whether the *next* line the inner codec is about to consume
-    /// is empty or whitespace-only. Returns `Some(true/false)` once a full line (a `\n`
-    /// within `max_length + 1` bytes of the front of `buf`) is buffered; `None` if no
-    /// newline is in reach yet, in which case `scan_from` is advanced to the bound
-    /// already checked so the next call resumes instead of re-scanning.
-    ///
-    /// Deliberately never mutates `buf`: an earlier version of this fix called
-    /// `buf.advance()` directly from outside [`JsonRpcMessageCodec`], which desynchronized
-    /// the codec's own private `next_index`/`is_discarding` bookkeeping from `buf`'s real
-    /// contents — causing an out-of-range slice panic when a whitespace-only line was
-    /// split across two reads, and silently dropping the next valid response when the
-    /// codec was mid-discard on an oversized line. Keeping all buffer consumption inside
-    /// the codec (this function only peeks) makes that class of desync impossible: the
-    /// codec's state can never disagree with `buf` because nothing else ever changes it.
-    fn peek_blank_line(scan_from: &mut usize, max_length: usize, buf: &BytesMut) -> Option<bool> {
-        let bound = std::cmp::min(max_length.saturating_add(1), buf.len());
-        if *scan_from >= bound {
-            return None;
+impl LostReply {
+    /// The error a request waiting for the dropped line fails with.
+    pub(crate) fn to_error(&self, server_id: &ServerId) -> Error {
+        match self {
+            Self::Oversized => Error::ResourceLimitExceeded {
+                resource: ResourceKind::ResponseLine {
+                    server_id: server_id.clone(),
+                },
+                actual: MAX_RESPONSE_LINE_BYTES + 1,
+                limit: MAX_RESPONSE_LINE_BYTES,
+            },
+            Self::Undecodable(reason) => Error::ConnectionFailed {
+                server: server_id.clone(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("the server's response could not be decoded: {reason}"),
+                )),
+            },
         }
-        if let Some(offset) = buf[*scan_from..bound]
-            .iter()
-            .position(|&byte| byte == b'\n')
-        {
-            let newline_at = *scan_from + offset;
-            Some(buf[..newline_at].iter().all(u8::is_ascii_whitespace))
+    }
+}
+
+/// Which dropped lines end a stdio response stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchScope {
+    /// Only oversized ones: a session outlives one bad reply among concurrent calls.
+    Oversized,
+    /// Also responses that do not decode: discovery has a single request in flight.
+    AnyLostReply,
+}
+
+/// Ends a stdio response stream when a dropped line leaves a request without an answer, and
+/// keeps the reason so the failed request can report it instead of timing out.
+#[derive(Debug, Clone)]
+pub(crate) struct ReplyWatch {
+    lost: Arc<OnceLock<LostReply>>,
+    scope: WatchScope,
+}
+
+impl ReplyWatch {
+    pub(crate) fn oversized_only() -> Self {
+        Self::new(WatchScope::Oversized)
+    }
+
+    pub(crate) fn any_lost_reply() -> Self {
+        Self::new(WatchScope::AnyLostReply)
+    }
+
+    fn new(scope: WatchScope) -> Self {
+        Self {
+            lost: Arc::default(),
+            scope,
+        }
+    }
+
+    pub(crate) fn lost(&self) -> Option<&LostReply> {
+        self.lost.get()
+    }
+
+    /// Records the dropped line and returns whether it ends the stream.
+    fn observe(&self, error: &JsonRpcMessageCodecError, lost_reply: bool) -> bool {
+        let lost = if matches!(error, JsonRpcMessageCodecError::MaxLineLengthExceeded) {
+            LostReply::Oversized
+        } else if lost_reply && self.scope == WatchScope::AnyLostReply {
+            LostReply::Undecodable(sanitize_untrusted_text(
+                &error.to_string(),
+                MAX_UNTRUSTED_FIELD_LEN,
+            ))
         } else {
-            *scan_from = bound;
-            None
-        }
-    }
-
-    /// Runs `decode_step` in a loop, following [`JsonRpcMessageCodec`]'s "skip and keep
-    /// scanning" behavior: an `Ok(None)` that consumed bytes may have a further frame
-    /// sitting right behind it, so `decode_step` is called again immediately; an `Ok(None)`
-    /// that made no progress genuinely means more input is needed, and a recoverable
-    /// [`JsonRpcMessageCodecError`] is reported as an `Item` rather than looped on, so the
-    /// caller can log it once per bad line instead of the underlying codec's own internal
-    /// discard loop being observed as a single opaque error.
-    ///
-    /// A [`JsonRpcMessageCodecError::Serde`] for a line [`Self::peek_blank_line`] already
-    /// identified as blank is looped on instead of reported, so blank lines never produce
-    /// a logged `Item` (issue #275); `scan_from` is reset whenever `decode_step` actually
-    /// consumes bytes, since a shorter buffer invalidates any previously-checked range.
-    /// `assume_mid_discard` gates whether the peek is trusted at all — see its field doc.
-    fn drive(
-        buf: &mut BytesMut,
-        max_length: usize,
-        scan_from: &mut usize,
-        assume_mid_discard: &mut bool,
-        mut decode_step: impl FnMut(
-            &mut BytesMut,
-        ) -> std::result::Result<
-            Option<RxJsonRpcMessage<RoleClient>>,
-            JsonRpcMessageCodecError,
-        >,
-    ) -> std::io::Result<
-        Option<std::result::Result<RxJsonRpcMessage<RoleClient>, JsonRpcMessageCodecError>>,
-    > {
-        loop {
-            let is_blank = !*assume_mid_discard
-                && Self::peek_blank_line(scan_from, max_length, buf).unwrap_or(false);
-            let before = buf.len();
-            let step_result = decode_step(buf);
-            if buf.len() < before {
-                *scan_from = 0;
-            }
-            match &step_result {
-                Ok(Some(_)) | Err(JsonRpcMessageCodecError::Serde(_)) => {
-                    *assume_mid_discard = false;
-                }
-                Err(JsonRpcMessageCodecError::MaxLineLengthExceeded) => {
-                    *assume_mid_discard = true;
-                }
-                Ok(None) | Err(_) => {}
-            }
-            return match step_result {
-                Ok(Some(message)) => Ok(Some(Ok(message))),
-                Ok(None) => {
-                    if buf.len() < before {
-                        continue;
-                    }
-                    Ok(None)
-                }
-                Err(JsonRpcMessageCodecError::Io(error)) => Err(error),
-                Err(JsonRpcMessageCodecError::Serde(_)) if is_blank => continue,
-                Err(error) => Ok(Some(Err(error))),
-            };
-        }
-    }
-}
-
-impl Decoder for BoundedResponseDecoder {
-    type Item = std::result::Result<RxJsonRpcMessage<RoleClient>, JsonRpcMessageCodecError>;
-    type Error = std::io::Error;
-
-    fn decode(&mut self, buf: &mut BytesMut) -> std::io::Result<Option<Self::Item>> {
-        let max_length = self.inner.max_length();
-        let inner = &mut self.inner;
-        Self::drive(
-            buf,
-            max_length,
-            &mut self.blank_scan_from,
-            &mut self.assume_mid_discard,
-            |buf| inner.decode(buf),
-        )
-    }
-
-    fn decode_eof(&mut self, buf: &mut BytesMut) -> std::io::Result<Option<Self::Item>> {
-        let max_length = self.inner.max_length();
-        let inner = &mut self.inner;
-        Self::drive(
-            buf,
-            max_length,
-            &mut self.blank_scan_from,
-            &mut self.assume_mid_discard,
-            |buf| inner.decode_eof(buf),
-        )
+            return false;
+        };
+        // Only the first dropped line is reported.
+        let _ = self.lost.set(lost);
+        true
     }
 }
 
 /// Wraps a size-bounded [`FramedRead`] over an MCP server's stdout so one oversized,
-/// malformed, or skipped response line is dropped without ending the introspection
-/// session (via [`BoundedResponseDecoder`]), while a genuine I/O error still ends it
-/// (issue #225).
+/// malformed, or skipped response line is dropped without ending the session (via
+/// [`RecoveringCodec`]), while a genuine I/O error still ends it (issue #225).
 ///
-/// Client-side counterpart to `mcp-execution-server`'s `bounded_request_stream`, but
-/// deliberately simpler — it must not be shared with that server-side helper:
-/// - No concurrency admission gate. `rmcp`'s `serve_inner` is role-generic and does spawn
-///   an unbounded `tokio::spawn` per inbound request for [`RoleClient`] too, the same
-///   mechanism the server-side gate defends against — so the omission here is not because
-///   the client "has no inbound requests to admit". It is safe for different reasons: the
-///   handler driving this stream is `()` (the unit `Service` impl), so each such spawned
-///   task is a trivial method-not-found reply rather than the server's own handlers (which
-///   can run for minutes and allocate hundreds of MB); the session as a whole is already
-///   bounded by `config`'s `connect_timeout`/`discover_timeout`; and the child process is
-///   killed unconditionally once discovery returns (see [`discover_via_stdio_process`]).
-/// - [`JsonRpcMessageCodecError::Serde`] is recoverable here, not just
-///   `MaxLineLengthExceeded`: the `AsyncRwTransport` this replaces already tolerated any
-///   unparsable stdout line, and real MCP servers commonly log free-form text to stdout
-///   alongside the protocol stream. Treating a parse failure as fatal here would regress
-///   introspection against servers that work fine today.
+/// Unlike the server's request stream there is no admission gate: the handler driving a
+/// client session is `()`, whose tasks are trivial method-not-found replies.
+///
+/// A line that does not parse is recoverable because real servers log free-form text to
+/// stdout alongside the protocol stream.
 #[cfg(test)]
 fn bounded_response_stream<R>(
     reader: R,
@@ -1113,41 +1006,48 @@ where
     bounded_response_stream_with(reader, max_length, None)
 }
 
-/// Like [`bounded_response_stream`], but when `end_on_oversize` is set an oversized line ends
-/// the stream (and raises the flag) instead of being dropped: a caller waiting for that line's
-/// response would otherwise wait out its whole timeout, so a [`Session`] closes the transport
-/// and the pending call fails at once.
+/// Like [`bounded_response_stream`], but ends the stream on a dropped line that `watch`
+/// accepts: the request it answered would otherwise wait out its whole timeout.
 fn bounded_response_stream_with<R>(
     reader: R,
     max_length: usize,
-    end_on_oversize: Option<Arc<AtomicBool>>,
+    watch: Option<ReplyWatch>,
 ) -> impl Stream<Item = RxJsonRpcMessage<RoleClient>> + Send + Unpin + 'static
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let mut framed = FramedRead::new(
-        reader,
-        BoundedResponseDecoder {
-            inner: JsonRpcMessageCodec::new_with_max_length(max_length),
-            blank_scan_from: 0,
-            assume_mid_discard: false,
-        },
-    );
+    let mut codec = RecoveringCodec::<RoleClient>::new(max_length);
+    if watch
+        .as_ref()
+        .is_some_and(|watch| watch.scope == WatchScope::AnyLostReply)
+    {
+        codec = codec.inspecting_replies();
+    }
+    let mut framed = FramedRead::new(reader, codec);
     stream::poll_fn(move |cx| {
         loop {
             return match framed.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(Ok(message)))) => Poll::Ready(Some(message)),
-                Poll::Ready(Some(Ok(Err(error)))) => {
-                    if let (JsonRpcMessageCodecError::MaxLineLengthExceeded, Some(flag)) =
-                        (&error, &end_on_oversize)
+                Poll::Ready(Some(Ok(DecodedFrame::Message(message)))) => {
+                    Poll::Ready(Some(*message))
+                }
+                Poll::Ready(Some(Ok(DecodedFrame::Malformed { error, lost_reply }))) => {
+                    if watch
+                        .as_ref()
+                        .is_some_and(|watch| watch.observe(&error, lost_reply))
                     {
-                        tracing::error!(%error, "oversized response line from MCP server; ending the session");
-                        flag.store(true, Ordering::Release);
+                        tracing::error!(
+                            error = %sanitize_untrusted_text(&error.to_string(), MAX_UNTRUSTED_FIELD_LEN),
+                            "dropped a response line from MCP server; ending the session"
+                        );
                         return Poll::Ready(None);
                     }
-                    tracing::warn!(%error, "dropping oversized or malformed response line from MCP server");
+                    tracing::warn!(
+                        error = %sanitize_untrusted_text(&error.to_string(), MAX_UNTRUSTED_FIELD_LEN),
+                        "dropping oversized or malformed response line from MCP server"
+                    );
                     continue;
                 }
+                Poll::Ready(Some(Ok(DecodedFrame::Skipped))) => continue,
                 Poll::Ready(Some(Err(error))) => {
                     tracing::error!(%error, "introspection stdout read failed; ending discovery session");
                     Poll::Ready(None)
@@ -1240,9 +1140,15 @@ async fn discover_via_stdio(
     config: &ServerConfig,
     transport: (tokio::process::ChildStdout, tokio::process::ChildStdin),
 ) -> Result<DiscoveryResult> {
-    let client =
-        connect_bounded(server_id, config, ().serve(stdio_halves(transport, None))).await?;
-    list_discovery(server_id, config, &client).await
+    let watch = ReplyWatch::any_lost_reply();
+    let discovery = async {
+        let halves = stdio_halves(transport, watch.clone());
+        let client = connect_bounded(server_id, config, ().serve(halves)).await?;
+        list_discovery(server_id, config, &client).await
+    }
+    .await;
+    // The transport failure a dropped line causes says nothing; the dropped line does.
+    discovery.map_err(|error| watch.lost().map_or(error, |lost| lost.to_error(server_id)))
 }
 
 /// Builds the bounded sink/stream pair over a child's stdio.
@@ -1252,7 +1158,7 @@ async fn discover_via_stdio(
 /// #225); routing stdout through [`bounded_response_stream`] closes that.
 pub(crate) fn stdio_halves(
     (stdout, stdin): (tokio::process::ChildStdout, tokio::process::ChildStdin),
-    end_on_oversize: Option<Arc<AtomicBool>>,
+    watch: ReplyWatch,
 ) -> (
     FramedWrite<tokio::process::ChildStdin, JsonRpcMessageCodec<TxJsonRpcMessage<RoleClient>>>,
     impl Stream<Item = RxJsonRpcMessage<RoleClient>> + Send + Unpin + 'static,
@@ -1262,25 +1168,18 @@ pub(crate) fn stdio_halves(
             stdin,
             JsonRpcMessageCodec::<TxJsonRpcMessage<RoleClient>>::new(),
         ),
-        bounded_response_stream_with(stdout, MAX_RESPONSE_LINE_SIZE, end_on_oversize),
+        bounded_response_stream_with(stdout, MAX_RESPONSE_LINE_SIZE, Some(watch)),
     )
 }
 
 /// Connects to an MCP server over Streamable HTTP and lists its tools, with
 /// each step bounded by `config`'s configured timeouts.
 ///
-/// Used for both [`Transport::Http`] and [`Transport::Sse`]: rmcp 3.1.2
-/// has a single client transport for network MCP servers ("Streamable
-/// HTTP"), which superseded the standalone SSE transport in the 2025-03-26
-/// MCP spec revision. There is no legacy SSE-only client to fall back to.
-///
-/// Unlike stdio discovery, this path's response-size bound is only partial (issue
-/// #226, narrowed by #390): SSE events are capped at [`HTTP_MAX_SSE_EVENT_SIZE`], set
-/// explicitly below via `max_sse_event_size` (matching `rmcp`'s own default), but the
-/// plain JSON response body — and a non-2xx error body — is still buffered fully in
-/// memory by `rmcp` with no config knob to cap it, and this crate has no injection
-/// point to add one without re-implementing a large part of that transport. See
-/// [`Introspector::discover_server`]'s `# Security` docs for the full rationale.
+/// Used for both [`Transport::Http`] and [`Transport::Sse`]: `rmcp` has a single client
+/// transport for network MCP servers ("Streamable HTTP"), which superseded the standalone
+/// SSE transport in the 2025-03-26 MCP spec revision. There is no legacy SSE-only client to
+/// fall back to. Response sizes are bounded as described in
+/// [`Introspector::discover_server`]'s `# Security` docs.
 ///
 /// # Errors
 ///
@@ -1332,6 +1231,15 @@ pub(crate) async fn connect_http_client(
         custom_headers.insert(header_name, header_value);
     }
 
+    if let Some(names) = cleartext_header_names(url, config.headers()) {
+        tracing::warn!(
+            server = %server_id,
+            headers = %names.join(", "),
+            "sending request headers unencrypted over http:// to a host that is not loopback; \
+             use https:// if they carry credentials"
+        );
+    }
+
     // Type parameter inferred as `reqwest::Client`: `StreamableHttpClientTransportConfig`'s
     // `from_config` is an inherent method defined only on that one specialization of
     // `StreamableHttpClientTransport<C>`, so this crate does not need to depend on `reqwest`
@@ -1339,7 +1247,9 @@ pub(crate) async fn connect_http_client(
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(url)
             .custom_headers(custom_headers)
-            .max_sse_event_size(HTTP_MAX_SSE_EVENT_SIZE),
+            .max_sse_event_size(HTTP_MAX_SSE_EVENT_SIZE)
+            .max_json_response_size(HTTP_MAX_JSON_RESPONSE_SIZE)
+            .max_error_response_size(HTTP_MAX_ERROR_RESPONSE_SIZE),
     );
 
     // The client built here is dropped by the discovery caller once listing finishes, which
@@ -1347,6 +1257,41 @@ pub(crate) async fn connect_http_client(
     // cannot itself issue a session-DELETE request, so no explicit disconnect happens on this path —
     // the server-side session simply expires on its own timeout instead.
     connect_bounded(server_id, config, ().serve(transport)).await
+}
+
+/// Returns the names of the request headers that would cross the network in clear text:
+/// `url` is `http://` and its host is not loopback (issue #810). Userinfo in `url` counts as an
+/// `Authorization` header, which is what the client sends it as.
+///
+/// Parsed with the same crate the HTTP client uses, so both agree on the host. Only the names
+/// are returned: a header value must never reach a log.
+fn cleartext_header_names<'a>(
+    url: &str,
+    headers: &'a HashMap<String, String>,
+) -> Option<Vec<&'a str>> {
+    let url = Url::parse(url).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let loopback = match url.host()? {
+        Host::Domain(name) => name == "localhost",
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.to_canonical().is_loopback(),
+    };
+    if loopback {
+        return None;
+    }
+    let mut names: Vec<&str> = headers.keys().map(String::as_str).collect();
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if has_userinfo
+        && !names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("authorization"))
+    {
+        names.push("Authorization");
+    }
+    names.sort_unstable();
+    (!names.is_empty()).then_some(names)
 }
 
 /// Assembles a [`ServerInfo`] from the raw tool list and handshake metadata
@@ -1618,6 +1563,112 @@ mod tests {
     }
 
     #[test]
+    fn cleartext_headers_are_reported_by_name_for_non_loopback_http_hosts_only() {
+        let headers = HashMap::from([
+            ("X-Api-Key".to_string(), "dummy-value".to_string()),
+            (
+                "Authorization".to_string(),
+                "Bearer dummy-value".to_string(),
+            ),
+        ]);
+
+        for url in [
+            "http://example.com/mcp",
+            "HTTP://10.0.0.5:8080/mcp",
+            "http://[2001:db8::1]/mcp",
+            "http://localhost@example.com/mcp",
+            "http://localhost.example.com/mcp",
+        ] {
+            assert_eq!(
+                cleartext_header_names(url, &headers),
+                Some(vec!["Authorization", "X-Api-Key"]),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://example.com/mcp",
+            "http://localhost:3000/mcp",
+            "http://127.0.0.1/mcp",
+            "http://127.8.9.1/mcp",
+            "http://[::1]:3000/mcp",
+            "http://[::ffff:127.0.0.1]/mcp",
+        ] {
+            assert_eq!(cleartext_header_names(url, &headers), None, "{url}");
+        }
+        assert_eq!(
+            cleartext_header_names("http://example.com/mcp", &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn url_userinfo_is_reported_as_a_cleartext_authorization_header() {
+        for url in [
+            "http://user:pass@example.com/mcp",
+            "http://user@example.com/mcp",
+            "http://:pass@example.com/mcp",
+        ] {
+            assert_eq!(
+                cleartext_header_names(url, &HashMap::new()),
+                Some(vec!["Authorization"]),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://user:pass@example.com/mcp",
+            "http://user:pass@127.0.0.1/mcp",
+        ] {
+            assert_eq!(cleartext_header_names(url, &HashMap::new()), None, "{url}");
+        }
+        let headers = HashMap::from([("authorization".to_string(), "dummy-value".to_string())]);
+        assert_eq!(
+            cleartext_header_names("http://user@example.com/mcp", &headers),
+            Some(vec!["authorization"])
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_warns_about_cleartext_credentials_without_printing_them() {
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&logs);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || CapturedLog(Arc::clone(&sink)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // Port 9 has no listener: the warning precedes the connection attempt.
+        let config = ServerConfig::builder()
+            .http_transport("http://dummy-user:dummy-pass@0.0.0.0:9/mcp".to_string())
+            .header("X-Api-Key".to_string(), "dummy-value".to_string())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let result = connect_http_client(&ServerId::new("cleartext").unwrap(), &config).await;
+
+        assert!(result.is_err());
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("headers=Authorization, X-Api-Key"), "{logs}");
+        for secret in ["dummy-user", "dummy-pass", "dummy-value"] {
+            assert!(!logs.contains(secret), "{logs}");
+        }
+    }
+
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
     fn capture_annotations_keeps_a_title_only_tool() {
         let captured = capture_annotations(Some("Only title"), None).expect("title is captured");
         assert_eq!(
@@ -1697,14 +1748,12 @@ mod tests {
 
     mod bounded_response_stream_tests {
         use super::*;
-        use std::assert_matches;
         use std::io;
         use std::pin::Pin;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Context;
         use tokio::io::ReadBuf;
-        use tokio_util::bytes::Buf;
 
         const TEST_MAX: usize = 64;
 
@@ -1883,82 +1932,6 @@ mod tests {
                 "the valid line must decode with no item emitted for the blank lines before it"
             );
             assert!(stream.next().await.is_none());
-        }
-
-        #[test]
-        fn peek_blank_line_leaves_buf_untouched_for_non_blank_lines() {
-            let buf = BytesMut::from(&b"{not valid json\nnext"[..]);
-            let mut scan_from = 0;
-            assert_eq!(
-                BoundedResponseDecoder::peek_blank_line(&mut scan_from, TEST_MAX, &buf),
-                Some(false)
-            );
-            assert_eq!(
-                &buf[..],
-                b"{not valid json\nnext",
-                "peek must never mutate buf"
-            );
-            assert_eq!(
-                scan_from, 0,
-                "a found newline must not perturb the cursor — only the 'no newline yet' \
-                 branch advances it"
-            );
-        }
-
-        #[test]
-        fn peek_blank_line_returns_none_without_a_complete_line() {
-            let buf = BytesMut::from(&b"   "[..]);
-            let mut scan_from = 0;
-            assert_eq!(
-                BoundedResponseDecoder::peek_blank_line(&mut scan_from, TEST_MAX, &buf),
-                None
-            );
-            assert_eq!(&buf[..], b"   ");
-            assert_eq!(
-                scan_from,
-                buf.len(),
-                "the cursor must advance to the bound already checked, so a later call \
-                 resumes instead of re-scanning these bytes"
-            );
-        }
-
-        #[test]
-        fn peek_blank_line_resumes_from_scan_from_instead_of_rescanning() {
-            // A prior call already established there's no newline in the first 5 bytes;
-            // a second call must not redo that work even though it's still true of the
-            // now-longer buffer, and must find the newline that arrived after it.
-            let buf = BytesMut::from(&b"     \n"[..]);
-            let mut scan_from = 5;
-            assert_eq!(
-                BoundedResponseDecoder::peek_blank_line(&mut scan_from, TEST_MAX, &buf),
-                Some(true)
-            );
-        }
-
-        #[test]
-        fn peek_blank_line_trusts_the_resumed_cursor_instead_of_rescanning_from_zero() {
-            // `scan_from = 1` asserts "buf[0..1] has no newline" even though buf[0] is
-            // one — a precondition a real caller never violates, but exploiting it here
-            // is what makes this test discriminating: a regression that silently starts
-            // every scan at 0 (ignoring the passed-in cursor) would "discover" that
-            // leading newline and answer `Some(true)`. Only a real caller of `drive`
-            // could trigger the regression this guards, since `drive` is what threads
-            // `scan_from` across calls and would be the one to stop honoring it; this
-            // unit test exercises `peek_blank_line` directly because it is the cheapest
-            // way to pin the cursor's exact meaning (see M2, critic handoff
-            // 2026-07-26T22-33-10).
-            let buf = BytesMut::from(&b"\n    "[..]);
-            let mut scan_from = 1;
-            assert_eq!(
-                BoundedResponseDecoder::peek_blank_line(&mut scan_from, TEST_MAX, &buf),
-                None,
-                "search must start at scan_from, not re-scan from the front of buf"
-            );
-            assert_eq!(
-                scan_from,
-                buf.len(),
-                "cursor must advance to the bound reached by the resumed search"
-            );
         }
 
         #[tokio::test]
@@ -2142,7 +2115,7 @@ mod tests {
         }
 
         // ── C1 regression: a message already buffered behind a bad line must not
-        // strand until another underlying read arrives (see `BoundedResponseDecoder`'s
+        // strand until another underlying read arrives (see `RecoveringCodec`'s
         // doc comment). `Script` above delivers each scripted chunk on its own
         // `poll_read`, which never exercises this: it always gives `FramedRead` a
         // fresh underlying read to recover on, masking the bug. `Idle` below instead
@@ -2225,82 +2198,6 @@ mod tests {
                 next_or_timeout(&mut stream).await.is_some(),
                 "a valid message buffered right behind an oversized line in the same \
                  read must still be delivered, not stall until the peer sends more"
-            );
-        }
-
-        // `JsonRpcMessageCodec`'s "skip non-standard message" path (`Ok(None)` after
-        // consuming a line) is the third trigger for `BoundedResponseDecoder::drive`'s
-        // internal retry loop, alongside the malformed/oversized cases above — but it
-        // turns out to be unreachable through real JSON in this rmcp version: `rmcp` 2.2.0
-        // added `CustomNotification`/`CustomRequest` catch-all variants to
-        // `ServerNotification`/`ServerRequest` that structurally match any
-        // notification/request-shaped JSON regardless of its `method` string, so any input
-        // that would have hit the "skip" fallback in an older rmcp now just decodes
-        // successfully as a `Custom*` message on the first attempt (verified directly
-        // against `serde_json::from_str::<RxJsonRpcMessage<RoleClient>>`). `drive`'s retry
-        // loop is exercised directly instead, independent of whether the underlying codec
-        // can currently produce that shape — it is still part of `Decoder::decode`'s
-        // documented contract and could reactivate for a future rmcp version or role.
-        #[test]
-        fn drive_retries_immediately_after_a_step_that_consumed_without_producing_an_item() {
-            let message: RxJsonRpcMessage<RoleClient> = serde_json::from_slice(
-                &valid_notification_line()[..valid_notification_line().len() - 1],
-            )
-            .expect("fixture notification must parse");
-            let mut calls = 0u32;
-            let mut buf = BytesMut::from(&b"stand-in bytes, contents are irrelevant"[..]);
-            let mut scan_from = 0;
-            let mut assume_mid_discard = false;
-
-            let result = BoundedResponseDecoder::drive(
-                &mut buf,
-                TEST_MAX,
-                &mut scan_from,
-                &mut assume_mid_discard,
-                |buf| {
-                    calls += 1;
-                    if calls == 1 {
-                        // Mirrors the codec's own "skip" behavior: consumes bytes but
-                        // produces no item.
-                        let half = buf.len() / 2;
-                        buf.advance(half);
-                        Ok(None)
-                    } else {
-                        Ok(Some(message.clone()))
-                    }
-                },
-            );
-
-            assert_matches!(
-                result,
-                Ok(Some(Ok(_))),
-                "a message must be delivered from the same `drive` call, not deferred to \
-                 the next poll, when the prior decode step consumed bytes without \
-                 producing an item"
-            );
-            assert_eq!(
-                calls, 2,
-                "decode_step must be retried immediately after it makes forward progress"
-            );
-        }
-
-        #[test]
-        fn drive_reports_needs_more_data_when_no_progress_is_made() {
-            let mut buf = BytesMut::from(&b"an incomplete line with no delimiter yet"[..]);
-            let mut scan_from = 0;
-            let mut assume_mid_discard = false;
-            let result = BoundedResponseDecoder::drive(
-                &mut buf,
-                TEST_MAX,
-                &mut scan_from,
-                &mut assume_mid_discard,
-                |_buf| Ok(None),
-            );
-
-            assert_matches!(
-                result,
-                Ok(None),
-                "drive must not loop forever when decode_step makes no progress at all"
             );
         }
     }
