@@ -376,7 +376,7 @@ that is not masked has no pieces. Encoding:
 4. `u64(number of headers)`, then `str(name)` for each. Names are ASCII-lower-cased first, then sorted by bytes. Header
    values do not enter, not even as a marker.
 
-Timeouts do not enter in either form.
+Timeouts and the key-exchange policy do not enter in either form.
 
 Reference values, computed with a separate script and not with the Rust code:
 

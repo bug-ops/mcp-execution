@@ -419,11 +419,19 @@ impl DefinitionFingerprint {
                     push_pieces(&mut pre, &mask_env_value(name, value));
                 }
             }
-            Transport::Http { url, headers } => {
+            Transport::Http {
+                url,
+                headers,
+                key_exchange: _,
+            } => {
                 pre.str("http");
                 push_masked_url_and_header_names(&mut pre, url, headers);
             }
-            Transport::Sse { url, headers } => {
+            Transport::Sse {
+                url,
+                headers,
+                key_exchange: _,
+            } => {
                 pre.str("sse");
                 push_masked_url_and_header_names(&mut pre, url, headers);
             }
