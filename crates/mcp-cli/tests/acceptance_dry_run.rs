@@ -333,7 +333,7 @@ fn dry_run_report_lists_at_most_fifty_skipped_writes_and_counts_the_rest() {
     assert_eq!(listed, 50, "{}", out.stdout);
     assert!(out.stdout.contains("and 10 more"), "{}", out.stdout);
     assert!(
-        out.stdout.contains("60 write call(s) skipped"),
+        out.stdout.contains("60 write calls skipped"),
         "{}",
         out.stdout
     );

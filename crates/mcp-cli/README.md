@@ -81,11 +81,11 @@ cat ~/.claude/servers/github/catalog.ts
 # Read one tool in full
 cat ~/.claude/servers/github/createIssue.ts
 
-# Call one tool: the single argument is a JSON object
-node ~/.claude/servers/github/createIssue.ts '{"owner":"myorg","repo":"myrepo","title":"Bug"}'
+# Call one tool: the arguments are one JSON object
+mcp-execution-cli call --from-config github -- create_issue '{"owner":"myorg","repo":"myrepo","title":"Bug"}'
 ```
 
-A tool file run with `node` starts a hidden `mcp-execution-cli helper` process: the binary is `$MCP_EXECUTION_CLI` when set, otherwise `mcp-execution-cli` on `PATH`. A set but unusable `MCP_EXECUTION_CLI` is an error and never falls back to `PATH`.
+Use `call` for one tool and [`run`](#run) for a script. A tool file can also be run directly with `node`, but that bypasses the call journal, dry run and output budget of `run`. It starts a hidden `mcp-execution-cli helper` process: the binary is `$MCP_EXECUTION_CLI` when set, otherwise `mcp-execution-cli` on `PATH`. A set but unusable `MCP_EXECUTION_CLI` is an error and never falls back to `PATH`.
 
 ### Shell Completions
 

@@ -252,7 +252,7 @@ fn has_usable_entry(name: &str) -> Result<bool> {
 /// # Errors
 ///
 /// Returns an error if the home directory cannot be determined, the resolved path escapes
-/// its base via a symlink, or the server directory does not exist.
+/// its base via a symlink, or the server directory does not exist or cannot be inspected.
 fn resolve_tool_dir(server: &str, servers_dir: Option<PathBuf>) -> Result<PathBuf> {
     // Step 2: Resolve servers directory
     let servers_base = ServersDir::resolve(servers_dir)?;
@@ -265,7 +265,10 @@ fn resolve_tool_dir(server: &str, servers_dir: Option<PathBuf>) -> Result<PathBu
     debug!("Server directory: {}", tool_dir.display());
 
     // Step 4: Check server directory exists
-    if !tool_dir.exists() {
+    let present = tool_dir
+        .try_exists()
+        .with_context(|| format!("failed to read the server directory {}", tool_dir.display()))?;
+    if !present {
         bail!(
             "Server directory not found: {}\n\
              Run 'mcp-execution-cli generate --from-config {}' first to generate TypeScript files.",
@@ -277,22 +280,14 @@ fn resolve_tool_dir(server: &str, servers_dir: Option<PathBuf>) -> Result<PathBu
     Ok(tool_dir)
 }
 
-/// A custom servers directory as the skill will name it: absolute, with symlinks left unresolved.
-///
-/// Not canonicalized, which on Windows would yield a `\\?\` form that no skill reader can use.
+/// A custom servers directory as the skill will name it (see [`ServersDirText::resolve`]).
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::InvalidArgument`] if the path cannot be written verbatim into a skill.
 fn name_servers_dir(servers_dir: PathBuf) -> Result<ServersDirText> {
     let base = ServersDir::resolve(Some(servers_dir))?;
-    let absolute = std::path::absolute(base.as_path()).with_context(|| {
-        format!(
-            "failed to resolve servers directory: {}",
-            base.as_path().display()
-        )
-    })?;
-    ServersDirText::new(&absolute)
+    ServersDirText::resolve(base.as_path())
         .map_err(|e| CoreError::InvalidArgument(format!("Invalid --servers-dir: {e}")).into())
 }
 
@@ -815,6 +810,31 @@ mod tests {
                 .to_string()
                 .contains("Server directory not found")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_tool_dir_names_the_path_it_cannot_inspect() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("locked");
+        std::fs::create_dir_all(base.join("x")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Permission bits do not restrict root.
+        if std::fs::read_dir(&base).is_ok() {
+            return;
+        }
+
+        let result = resolve_tool_dir("x", Some(base.clone()));
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains("failed to read the server directory"),
+            "{message}"
+        );
+        assert!(!message.contains("generate"), "{message}");
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ applyTo: "crates/mcp-cli/**/*.rs"
 
 # Copilot Instructions: mcp-cli
 
-This crate is the **command-line interface** for MCP Execution. It is the **only crate** in the workspace that uses `anyhow` for error handling.
+This crate is the **command-line interface** for MCP Execution. It uses `anyhow` for error handling, as the `mcp-execution` server binary (`crates/mcp-server/src/main.rs`) does; the libraries use `thiserror`.
 
 ## Layout
 

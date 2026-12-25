@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
-use mcp_execution_core::{ServerId, ToolName};
+use mcp_execution_core::{ServerId, ToolName, counted, lower_hex};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -147,12 +147,7 @@ impl ArgsDigest {
     }
 
     fn hex(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        self.0
-            .iter()
-            .flat_map(|byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]])
-            .map(char::from)
-            .collect()
+        lower_hex(&self.0)
     }
 }
 
@@ -512,9 +507,10 @@ impl Journal {
         );
         chosen.sort_unstable();
 
+        let calls = usize::try_from(state.calls).unwrap_or(usize::MAX);
         let mut lines = vec![format!(
-            "call summary: {} call(s); completed calls may have changed state",
-            state.calls
+            "call summary: {}; completed calls may have changed state",
+            counted(calls, "call", "calls")
         )];
         for index in &chosen {
             let record = &state.records[*index];
@@ -554,7 +550,7 @@ fn load_or_create_key(path: &Path) -> Result<[u8; KEY_BYTES]> {
     key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
 
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let temp = path.with_added_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -665,6 +661,7 @@ mod tests {
         journal.start(&server, &tool, digest, size);
         let summary = journal.finish().await.unwrap();
 
+        assert!(summary.starts_with("call summary: 2 calls;"), "{summary}");
         assert!(summary.contains("unknown"), "{summary}");
         assert!(summary.contains("ok 5ms"), "{summary}");
         let file = std::fs::read_dir(temp.path().join("journals"))
@@ -704,6 +701,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_single_call_reads_as_one_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = Journal::create(&dirs(&temp), &RunId::new()).await.unwrap();
+        let (server, tool) = ids();
+        let (digest, size) = journal.digest(&Map::new());
+        journal.start(&server, &tool, digest, size);
+
+        let summary = journal.finish().await.unwrap();
+
+        assert!(summary.starts_with("call summary: 1 call;"), "{summary}");
+    }
+
+    #[tokio::test]
     async fn no_calls_means_no_summary() {
         let temp = tempfile::tempdir().unwrap();
         let journal = Journal::create(&dirs(&temp), &RunId::new()).await.unwrap();
@@ -728,6 +738,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::needless_collect,
+        reason = "every worker must be spawned before the first join"
+    )]
     fn concurrent_first_runs_agree_on_one_key() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("journal.key");

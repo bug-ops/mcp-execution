@@ -3,13 +3,6 @@
 //! The library surface is [`Cli`] (the parsed command line) and [`run`]; everything else is
 //! private, so the binary and tests share one compiled module tree without freezing it as API.
 #![warn(missing_docs, missing_debug_implementations)]
-// `commands::completions::run` and `commands::server::list_servers` are `async fn` to match
-// the signature every other command handler needs (they're all dispatched uniformly from
-// `runner::execute_command`), even though these two happen to do no `.await`ing themselves.
-#![allow(clippy::unused_async)]
-// `commands::generate` tests collect into a `Vec` before an `is_empty()`/`len()` check for
-// readability at the assertion site; the iterator itself isn't reused afterward.
-#![allow(clippy::needless_collect)]
 
 mod actions;
 mod cli;

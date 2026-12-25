@@ -250,7 +250,7 @@ fn convert_schema_is_byte_identical_and_keeps_declared_order() {
         .iter()
         .map(|k| first.find(k).unwrap_or(usize::MAX))
         .collect();
-    assert!(order.windows(2).all(|w| w[0] < w[1]), "{first}");
+    assert!(order.array_windows().all(|[a, b]| a < b), "{first}");
     assert!(
         first.find("'b'").unwrap() < first.find("'a'").unwrap(),
         "enum order: {first}"

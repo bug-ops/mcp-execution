@@ -16,7 +16,9 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::Result;
 use mcp_execution_core::annotations::Hint;
 use mcp_execution_core::metadata::ServerMetadata;
-use mcp_execution_core::{BoundedBytes, Error as CoreError, ServerId, ToolName, read_bounded};
+use mcp_execution_core::{
+    BoundedBytes, Error as CoreError, ServerId, ToolName, counted, read_bounded,
+};
 use serde::Deserialize;
 
 use super::dirs::RuntimeDirs;
@@ -53,10 +55,14 @@ pub(crate) async fn read_followed_file(
     }
 }
 
-fn read_followed_file_blocking(
+/// Opens a file the user named, following links on purpose. `Ok(None)` means that it is not a
+/// regular file.
+///
+/// The type is judged on the opened handle. On Unix the open is non-blocking, so a FIFO without a
+/// writer is refused instead of waiting for one.
+pub(crate) fn open_followed_file(
     path: &Path,
-    limit: u64,
-) -> std::result::Result<Vec<u8>, FollowedReadError> {
+) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -64,13 +70,18 @@ fn read_followed_file_blocking(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options
-        .open(path)
-        .map_err(|_| FollowedReadError::Unreadable)?;
-    let meta = file.metadata().map_err(|_| FollowedReadError::Unreadable)?;
-    if !meta.is_file() {
-        return Err(FollowedReadError::NotFile);
-    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    Ok(metadata.is_file().then_some((file, metadata)))
+}
+
+fn read_followed_file_blocking(
+    path: &Path,
+    limit: u64,
+) -> std::result::Result<Vec<u8>, FollowedReadError> {
+    let (file, _) = open_followed_file(path)
+        .map_err(|_| FollowedReadError::Unreadable)?
+        .ok_or(FollowedReadError::NotFile)?;
     match read_bounded(file, limit).map_err(|_| FollowedReadError::Unreadable)? {
         BoundedBytes::Complete(bytes) => Ok(bytes),
         BoundedBytes::Truncated(_) => Err(FollowedReadError::TooLarge),
@@ -335,8 +346,8 @@ impl DryRun {
             return None;
         }
         let mut lines = vec![format!(
-            "dry run: {} write call(s) skipped; the result is incomplete where later steps depend on them",
-            skipped.total
+            "dry run: {} skipped; the result is incomplete where later steps depend on them",
+            counted(skipped.total, "write call", "write calls")
         )];
         let mut recorded: HashMap<ServerId, Option<ServerMetadata>> = HashMap::new();
         for (index, write) in skipped.listed.iter().enumerate() {
@@ -556,6 +567,7 @@ mod tests {
 
         let report = dry_run.report().unwrap();
         assert!(report.contains("incomplete") && report.contains("#1 demo/create"));
+        assert!(report.contains("1 write call skipped"), "{report}");
     }
 
     #[test]

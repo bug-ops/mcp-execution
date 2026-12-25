@@ -302,7 +302,10 @@ writer-configured layer once — `fmt::layer().with_writer(|| RedactingWriter(io
 each arm to a common `Box<dyn Layer<_> + Send + Sync>`:
 
 ```rust
-let fmt_layer = tracing_subscriber::fmt::layer().with_writer(|| RedactingWriter(io::stderr()));
+let mut fmt_layer = tracing_subscriber::fmt::layer().with_writer(|| RedactingWriter(io::stderr()));
+if !io::stderr().is_terminal() {
+    fmt_layer = fmt_layer.with_ansi(false); // never turned on: the default honours NO_COLOR
+}
 let layer = match format {
     LogFormat::Json => fmt_layer.json().boxed(),
     _ => fmt_layer.boxed(), // LogFormat is #[non_exhaustive]
@@ -372,6 +375,27 @@ also routes pre-dispatch failures (e.g. clap already rejects an invalid
 `--format` before any command runs, but a hypothetical future pre-dispatch
 failure) through the same `report_and_classify`.
 
+**Log colour (#843).** Log lines carry ANSI codes only when stderr is a terminal and `NO_COLOR` is unset or empty.
+
+**Termination signals (#802).** `introspect`, `generate`, `server`, `call` and `drift` can start a server and have no
+handling of their own (`runner_handles_signals`, an exhaustive match, so a new subcommand must choose).
+`execute_command` runs each as a separate task raced against `runtime::signal::Termination` (the subscription of
+`run`, same inherited-ignore rules). The subscription is watched from a thread with a runtime of its own
+(`Termination::watch`, which also times the grace periods), so a command blocked in a write to a pipe nobody reads
+cannot hold back the signal, even with a single worker. On a signal the task is aborted, which drops the command and
+kills its stdio servers, and the exit code is `128 + signal number`; nothing is logged, because the blocked write may
+hold the lock of standard error. A task blocked outside an await is abandoned after `CANCEL_GRACE` (500 ms). `main.rs` then shuts the runtime down with a 500 ms
+bound, which drops whatever tasks are left and their servers.
+
+`run`, `setup` and `helper` subscribe themselves. The generated bridge ends its `helper` with SIGTERM on every normal
+exit, so `helper` treats a signal like end of input: it stops serving, cancels calls in flight and closes all its
+sessions at once (`SessionPool::close_with_exit_grace`: stdin closed, killed after `EXIT_GRACE` 1 s, waited once for
+all servers, see [[../introspector/spec]]), then exits `128 + signal number`. After `SHUTDOWN_BOUND` (5 s) the
+sessions still open are dropped, which kills their servers. A server whose connect is still in flight is killed at
+once. `run` and `call` do not wait: `Session::close` kills the server as soon as its input is closed. The other
+subcommands start no server and keep the default signal effect. Residual: only the direct child is killed, and SIGKILL
+of the CLI stops nothing.
+
 `classify_exit_code`/`classify_core_error` walk the `anyhow::Error`'s cause
 chain (not just the top) looking first for a `mcp_execution_core::Error`,
 then (fallback) a `mcp_execution_files::FilesError` — the latter exists
@@ -416,7 +440,7 @@ command.
    opened** (#703). It resolves the base directory with `ServersDir::resolve(output_dir)` (section 3, replaces
    `resolve_base_dir`, #618; default `~/.claude/servers`, a leading `~` component is expanded, a bare `~` included),
    and `resolve_server_dir_name` turns the id into the directory
-   name, re-validating it with `ServerSlug::new` regardless of which arm
+   name (its `ServerIdOrigin`, derived once by `ServerIdOrigin::of`, selects the error text, #831), re-validating it with `ServerSlug::new` regardless of which arm
    produced the id: `derive_server_id_from_path_or_name` (stdio command),
    `derive_server_id_from_url` (http/sse — see [[#3. common.rs]]), or the
    already-validated `--name` override. This check is a redundant backstop
@@ -436,7 +460,9 @@ command.
 3. `discover_server_info` (connect, introspect, apply the validated override). If the server has zero tools: logs a
    warning and continues. The package is generated without tools, so it replaces an earlier one and `drift` is clean
    afterwards; the result document is printed for every `--format`, also with `--dry-run` (#792). The MCP server's
-   `save_categorized_tools` does the same with an empty list.
+   `save_categorized_tools` does the same with an empty list. After the export of an empty package, when
+   `~/.claude/skills/<id>/SKILL.md` exists, a warning names that file as stale: it may still name the removed tools,
+   and `skill` cannot rewrite it from an empty package (#840).
 4. `PackageGenerator::generate` (uncategorized — no LLM step in this
    path, unlike `mcp-server`'s `save_categorized_tools`). When `--observed-shapes <FILE>` is given
    (#587), the file is read **before** the connection attempt by `read_observed_tail` and its text
@@ -445,7 +471,10 @@ command.
    4 MiB** (`OBSERVED_TAIL_BYTES`) of the file: when the read starts past offset 0 it drops the first,
    possibly partial, line; bytes that are not valid UTF-8 are replaced (the line parser then rejects
    such a line like any malformed one). A file of any size therefore never fails the command; only an
-   unreadable or missing file does (`anyhow` error "failed to read observed shapes from <path>"). The
+   unreadable or missing file, or a path that is not a regular file, does (`anyhow` error "failed to read
+   observed shapes from <path>"). The path is opened by `runtime::policy::open_followed_file`, which follows
+   symlinks, opens non-blocking on Unix and judges the type on the handle, so a FIFO is refused instead of
+   waiting for a writer (#753). The
    flag changes nothing but the result-type hint of tools without an output schema.
 5. **`--dry-run`**: renders a `DryRunResult` (`FilePreview` per file: path +
    size, human-readable `format_size`) **without writing anything to
@@ -493,7 +522,9 @@ first refuses `--catalog at-load` together with `--servers-dir` (the inserted co
 directory only; exit 2, nothing written), then validates `server` with `ServerSlug::new`
 (mapped to `CoreError::InvalidArgument` for correct exit-code
 classification), resolves the tool directory (default
-`~/.claude/servers/{server}`), scans via `scan_tools_directory`, then calls
+`~/.claude/servers/{server}`; only a missing directory reports "Server directory not found" with the `generate`
+advice, while one that cannot be inspected is "failed to read the server directory <path>" with its cause, #841),
+scans via `scan_tools_directory`, then calls
 the private `prepare_skill_context(server, tools, hints, skill_name,
 output_path, servers_dir) -> Result<(GenerateSkillResult, Option<PathBuf>)>`, and **renders
 `SKILL.md` directly** (`render_skill_md`) — no LLM/prompt round-trip, unlike
@@ -641,7 +672,8 @@ found" wrapping):
   `ServerInfo.status` is a `ServerAvailability` enum (`Available`, or `Unavailable { reason }`), so a reason
   cannot exist without the unavailable status and vice versa (#480). It is flattened into the output as
   `"status": "available"`, or `"status": "unavailable"` plus `"reason": {"kind":"invalid_configuration"|"introspection_failed","message":"..."}`,
-  whose message went through `escape_error_text`; `ServerEntry` is unchanged.
+  whose message went through `escape_error_text`; `ServerEntry` is unchanged. An `introspection_failed` message
+  names the whole cause chain (`error_chain`), so a missing command reads as such (#804).
 - `server validate` on a present-but-invalid entry reports the actual
   `build_core_config`/precheck failure message in `ValidationResult` (e.g.
   `"Server '{name}' has an invalid configuration: {e}"`), not the generic
@@ -715,9 +747,10 @@ spawn failure gives the "Node.js not found in PATH" message; a read or wait fail
 - Success: exit 0. `SetupResult` carries `runtime: {name: "node"|"bun"|"deno", version}` and
   `caveat: string|null` (replacing `node_version`, breaking). For Bun or Deno the caveat is
   "run, --typecheck and --restrict need Node.js 24.7.0"; for Node.js it is `null`.
-- Output: `--format json` and `--format text` (compact JSON) carry `runtime` and `caveat` only. Only the pretty
-  summary prints the invocation (`node`, `bun` or `deno run -A`, followed by the tool file and the JSON argument);
-  a consumer of the JSON derives it from `runtime.name`.
+- Output: `--format json` and `--format text` (compact JSON) carry `runtime` and `caveat` only. The pretty summary
+  ends with the two ways to execute tools, `mcp-execution-cli call --from-config <server> -- <tool> '<json>'` and
+  `mcp-execution-cli run <script>.mts`, not with a direct run of a tool file, which bypasses the journal, dry run and
+  output budget (#805). The `run` line is printed only for Node.js, the one runtime that has `run`.
 - Exhausted: exit 1 with "no usable runtime: Bun and Deno were not found or failed the probe" and the Node.js error
   as its cause.
 
@@ -1114,7 +1147,8 @@ it.
   `resolve_server_config(ServerSource::Config)`, so the helper reads `mcp.json` (`HelperConfig::servers_dir` also
   feeds the dry-run suggestions, see section 18). Every outcome maps to a `ResponseBody`; runner text goes in `message` and server text only in
   `server_message`; failure texts are sanitized and capped at 500 characters.
-- `helper` command (hidden): serves over stdin and stdout until EOF, then closes the pool. Under `run`, the journal and
+- `helper` command (hidden): serves over stdin and stdout until EOF or a termination signal (section 5), then closes
+  the pool. Under `run`, the journal and
   the dry-run report come from the typed `journal` and `dry_run` fields of `HelperConfig` (section 18, D24).
 - `setup`: `SetupResult.helper_binary` is a `CliBinary` (`Found(path)`, `OverrideInvalid`, `NotFound`; a new JSON
   output field tagged `state` and `path`) and a warning line for the last two. `discover_cli_binary`:
@@ -1297,7 +1331,7 @@ tests. A missing config base is an error, never a silent temp-dir fallback.
   digest, argument size, status, duration and result size only, never a value or server text. One writer task flushes
   each line. Caps: 2000 lines and 1 MiB per file, with a reserved `MARKER_RESERVE` 256 bytes for the truncation marker.
 - Summary (`finish`): printed only when the script status is not `exit 0` (timeout, signal, non-zero exit): `call
-  summary: N call(s); completed calls may have changed state`, then `  #<seq> <server>/<tool> args=<12 hex> <status>
+  summary: N calls; completed calls may have changed state` (`1 call` for one, core `counted`, #751), then `  #<seq> <server>/<tool> args=<12 hex> <status>
   <ms>ms`, failed and unknown calls first, at most 20 entries plus "and N more"; an in-flight call reads `unknown (in
   flight when the run ended)`. Applies to `run` only.
 

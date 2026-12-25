@@ -512,7 +512,7 @@ All pull requests must pass the `CI Success` job, which covers:
 - Formatting (nightly rustfmt), `Cargo.toml` dependency order, Clippy and the documentation build
 - Build, tests and doctests on Linux, macOS and Windows (stable Rust), and on Linux with beta Rust
 - Tests on the oldest supported Node.js (24.7.0), and CLI tests with Node.js 26, Bun and Deno
-- Linux release binaries against glibc 2.28, when the publish dry run also runs
+- Linux release binaries against glibc 2.28 and Windows release binaries with a static Visual C++ runtime, when the publish dry run also runs
 - Code coverage, uploaded to codecov
 - MSRV check (Rust 1.100)
 - Security audit (cargo-deny)

@@ -32,6 +32,7 @@
 //! Rotating a credential must never register as configuration drift.
 
 use crate::annotations::{Hint, ToolAnnotations};
+use crate::hex::lower_hex;
 use crate::redact::{UrlTailKind, split_url};
 use crate::server_config::{ServerConfig, Transport};
 use crate::untrusted::sanitize_untrusted_inline;
@@ -127,21 +128,6 @@ impl Preimage {
     }
 }
 
-/// Hex-encodes `bytes` as lowercase hex, one `{:02x}` pair per byte.
-///
-/// `sha2`'s digest output type does not implement [`std::fmt::LowerHex`], so `format!("{:x}",
-/// ...)` is not available — this explicit loop is the documented replacement (see spec §10)
-/// rather than pulling in a dedicated hex-encoding crate for eight lines.
-fn hex_encode(bytes: [u8; 32]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        // Infallible: `String`'s `fmt::Write` impl never returns `Err`.
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 /// Error returned when a candidate string is not a well-formed digest: exactly 64 lowercase
 /// ASCII hex characters (a hex-encoded SHA-256 digest).
 ///
@@ -173,7 +159,7 @@ pub struct DigestFormatError {
 }
 
 /// Validates that `candidate` is exactly 64 lowercase ASCII hex characters, the shape every
-/// [`ConfigFingerprint`]/[`ToolDigest`] produced by [`hex_encode`] always has.
+/// [`ConfigFingerprint`]/[`ToolDigest`] produced by [`lower_hex`] always has.
 fn validate_digest_string(candidate: String) -> Result<String, DigestFormatError> {
     let is_valid = candidate.len() == 64
         && candidate
@@ -310,7 +296,7 @@ impl ConfigFingerprint {
             }
         }
 
-        Self(hex_encode(pre.finish()))
+        Self(lower_hex(&pre.finish()))
     }
 
     /// Returns the fingerprint as a 64-character lowercase-hex string slice.
@@ -566,7 +552,7 @@ impl ToolDigest {
             pre.raw_32(digest);
         }
 
-        Self(hex_encode(pre.finish()))
+        Self(lower_hex(&pre.finish()))
     }
 
     /// Returns the digest as a 64-character lowercase-hex string slice.
@@ -633,7 +619,7 @@ impl ToolEntryDigest {
     /// ```
     #[must_use]
     pub fn compute(entry: &ToolDigestEntry<'_>) -> Self {
-        Self(hex_encode(hash_tool_entry(entry)))
+        Self(lower_hex(&hash_tool_entry(entry)))
     }
 
     /// Returns the digest as a 64-character lowercase-hex string slice.

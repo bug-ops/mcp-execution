@@ -64,9 +64,11 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use crate::types::{FileEntry, FilePath, FilesError, FilesResourceKind, Result};
+use crate::types::{
+    FileEntry, FilePath, FilesError, FilesResourceKind, Result, is_refused_by_host,
+};
 use mcp_execution_core::metadata::{MetadataReadError, read_server_metadata};
-use mcp_execution_core::open_confined_write;
+use mcp_execution_core::{contains_parent_dir, open_confined_write};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -629,14 +631,12 @@ impl FileSystem {
                 source,
             })?;
 
-        if canonical_parent.starts_with(&canonical_base) {
-            Ok(())
-        } else {
-            Err(FilesError::PathEscapesBase {
+        canonical_parent
+            .starts_with(&canonical_base)
+            .ok_or_else(|| FilesError::PathEscapesBase {
                 path: canonical_parent.display().to_string(),
                 base: canonical_base.display().to_string(),
             })
-        }
     }
 
     /// Exports VFS contents using parallel writes (requires 'parallel' feature).
@@ -1055,15 +1055,16 @@ impl FileSystem {
     ///
     /// # Errors
     ///
-    /// Returns `FilesError::InvalidPathComponent` if `vfs_path` contains `..` (path traversal
-    /// attempt). This is defense-in-depth since `FilePath::new()` also validates.
+    /// Returns `FilesError::InvalidPathComponent` if `vfs_path` has a `..` component (path
+    /// traversal attempt) or, on Windows, a name it does not allow (see `FilePath::new`). This
+    /// is defense-in-depth since `FilePath::new()` also validates.
     pub(crate) fn vfs_to_disk_path(vfs_path: &str, base: &Path) -> Result<PathBuf> {
         // Strip leading '/' from VFS path
         let relative = vfs_path.trim_prefix('/');
 
         // Defense-in-depth: reject path traversal attempts
         // Primary validation is in FilePath::new(), this is a safety net
-        if relative.contains("..") {
+        if contains_parent_dir(Path::new(relative)) || relative.split('/').any(is_refused_by_host) {
             return Err(FilesError::InvalidPathComponent {
                 path: vfs_path.to_string(),
             });
@@ -1396,6 +1397,33 @@ mod tests {
         let vfs = FileSystem::new();
         let result = vfs.read_file("/missing.ts");
         assert_matches!(result, Err(FilesError::FileNotFound { .. }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_vfs_to_disk_path_rejects_a_name_windows_does_not_allow() {
+        for path in ["/group:one/tool.ts", "/group./tool.ts", "/group/tool "] {
+            assert_matches!(
+                FileSystem::vfs_to_disk_path(path, Path::new("base")),
+                Err(FilesError::InvalidPathComponent { .. }),
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_vfs_to_disk_path_leaves_names_to_the_file_system_outside_windows() {
+        for name in ["group/tool:name.ts", "group./tool.ts", "group/tool "] {
+            let path = FileSystem::vfs_to_disk_path(&format!("/{name}"), Path::new("/base"));
+            assert_eq!(path.unwrap(), Path::new("/base").join(name));
+        }
+    }
+
+    #[test]
+    fn test_vfs_to_disk_path_accepts_two_dots_inside_a_name() {
+        let path = FileSystem::vfs_to_disk_path("/notes..draft.ts", Path::new("/base")).unwrap();
+        assert_eq!(path, Path::new("/base").join("notes..draft.ts"));
     }
 
     #[test]

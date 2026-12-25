@@ -132,6 +132,36 @@ impl ServersDirText {
             .ok_or(ServersDirTextError::NotPlainText)
     }
 
+    /// Makes `dir` absolute against the current directory, then validates it as
+    /// [`ServersDirText::new`] does.
+    ///
+    /// Symlinks stay unresolved: canonicalizing would give a `\\?\` form on Windows that no
+    /// skill reader can use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServersDirTextError::Unresolvable`] for a path that cannot be made absolute,
+    /// such as an empty one, and [`ServersDirTextError::NotPlainText`] as
+    /// [`ServersDirText::new`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::{ServersDirText, ServersDirTextError};
+    /// use std::path::Path;
+    ///
+    /// let text = ServersDirText::resolve(Path::new("servers")).unwrap();
+    /// assert!(Path::new(text.as_str()).is_absolute());
+    /// assert_eq!(
+    ///     ServersDirText::resolve(Path::new("")),
+    ///     Err(ServersDirTextError::Unresolvable)
+    /// );
+    /// ```
+    pub fn resolve(dir: &Path) -> Result<Self, ServersDirTextError> {
+        let absolute = std::path::absolute(dir).map_err(|_| ServersDirTextError::Unresolvable)?;
+        Self::new(&absolute)
+    }
+
     /// The directory, exactly as given.
     ///
     /// # Examples
@@ -165,6 +195,13 @@ pub enum ServersDirTextError {
     /// The path is relative, so a skill could not say which directory it means.
     #[error("the servers directory must be an absolute path")]
     NotAbsolute,
+
+    /// The path cannot be made absolute.
+    #[error(
+        "the servers directory cannot be made absolute: it is empty, or the current directory is \
+         unavailable"
+    )]
+    Unresolvable,
 
     /// The path cannot be written into a skill without changing it.
     #[error(
@@ -385,7 +422,7 @@ pub struct SkillTool {
 /// let example: ToolExample = serde_json::from_value(serde_json::json!({
 ///     "tool_name": "create_issue",
 ///     "description": "Create a new issue",
-///     "cli_command": "node ~/.claude/servers/github/createIssue.ts '{}'",
+///     "cli_command": "mcp-execution-cli call --from-config github -- create_issue '{}'",
 ///     "params_json": "{}",
 /// }))
 /// .unwrap();

@@ -233,7 +233,7 @@ const ENV_NAME_CHARSET_DESC: &str = "[A-Za-z_][A-Za-z0-9_]*";
 ///   `PERL5OPT`, `JAVA_TOOL_OPTIONS`), matched case-insensitively — see the
 ///   `FORBIDDEN_ENV_NAMES` constant's doc comment in this module's source for
 ///   the full threat-model note
-/// - **Absolute paths**: Must exist and be executable
+/// - **Absolute paths**: When the path exists, it must be an executable file
 /// - **Binary names**: Allowed (resolved via PATH at runtime)
 /// - **URL scheme**: Must be `http://` or `https://`
 /// - **Header names/values**: Must not contain control characters
@@ -251,7 +251,7 @@ const ENV_NAME_CHARSET_DESC: &str = "[A-Za-z_][A-Za-z0-9_]*";
 /// Returns `Error::SecurityViolation` if:
 /// - Command is empty or whitespace
 /// - Command/args contain shell metacharacters
-/// - Absolute path does not exist or is not executable
+/// - Absolute path exists but is not a file or is not executable
 /// - Environment variable name is forbidden, or outside the `[A-Za-z_][A-Za-z0-9_]*` charset
 /// - URL scheme is not `http://`/`https://`, or a header name/value contains control characters
 ///
@@ -292,7 +292,8 @@ const ENV_NAME_CHARSET_DESC: &str = "[A-Za-z_][A-Za-z0-9_]*";
 /// # Security Considerations
 ///
 /// - Binary names are allowed and resolved via PATH at runtime
-/// - Absolute paths undergo strict validation (existence, permissions)
+/// - An existing absolute path must be an executable file; a missing one is left to the spawn,
+///   which fails with a connection error as a missing binary name does
 /// - All arguments are validated separately to prevent injection
 /// - Environment variables are checked against forbidden names
 /// - Header values are never echoed into error messages, since they routinely
@@ -559,13 +560,9 @@ pub fn validate_url_scheme(url: &str) -> Result<()> {
     let is_valid = url.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     });
-    if is_valid {
-        Ok(())
-    } else {
-        Err(Error::SecurityViolation {
-            reason: "url must use the http:// or https:// scheme".to_string(),
-        })
-    }
+    is_valid.ok_or_else(|| Error::SecurityViolation {
+        reason: "url must use the http:// or https:// scheme".to_string(),
+    })
 }
 
 /// Returns `true` if `value` contains an ASCII or Unicode control character
@@ -712,22 +709,17 @@ fn validate_command_string(value: &str, context: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates an absolute path command for existence and executability.
+/// Validates that an existing absolute path command is an executable file.
 ///
-/// This is an internal helper that performs file system checks on
-/// absolute path commands.
+/// A path that cannot be inspected, such as a missing one, is not rejected input: spawning it
+/// reports the connection failure that a missing bare name reports (#804).
 fn validate_absolute_path(command: &str) -> Result<()> {
-    let path = Path::new(command);
-
-    // Verify file exists
-    if !path.exists() {
-        return Err(Error::SecurityViolation {
-            reason: format!("Command file does not exist: {command}"),
-        });
-    }
+    let Ok(metadata) = std::fs::metadata(command) else {
+        return Ok(());
+    };
 
     // Verify it's a file (not a directory)
-    if !path.is_file() {
+    if !metadata.is_file() {
         return Err(Error::SecurityViolation {
             reason: format!("Command path is not a file: {command}"),
         });
@@ -737,9 +729,6 @@ fn validate_absolute_path(command: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path).map_err(|e| Error::SecurityViolation {
-            reason: format!("Cannot read command metadata: {e}"),
-        })?;
         let permissions = metadata.permissions();
         let mode = permissions.mode();
 
@@ -1146,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_server_config_absolute_path_nonexistent() {
+    fn test_validate_server_config_leaves_a_missing_absolute_path_to_the_spawn() {
         #[cfg(unix)]
         let nonexistent = "/absolutely/nonexistent/path/to/server";
         #[cfg(windows)]
@@ -1156,10 +1145,7 @@ mod tests {
             .command(nonexistent.to_string())
             .build();
 
-        assert!(result.is_err());
-        if let Err(Error::SecurityViolation { reason }) = result {
-            assert!(reason.contains("does not exist"));
-        }
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

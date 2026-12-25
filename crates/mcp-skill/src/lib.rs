@@ -25,6 +25,7 @@
 //! # }
 //! ```
 #![warn(missing_docs, missing_debug_implementations)]
+#![forbid(unsafe_code)]
 
 mod context;
 mod inert;

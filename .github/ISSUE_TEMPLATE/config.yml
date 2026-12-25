@@ -10,5 +10,5 @@ contact_links:
     url: https://microsoft.github.io/rust-guidelines/agents/all.txt
     about: Review the Rust coding guidelines we follow
   - name: MCP Specification
-    url: https://spec.modelcontextprotocol.io/
+    url: https://modelcontextprotocol.io/specification
     about: Learn about the Model Context Protocol specification

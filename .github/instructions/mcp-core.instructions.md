@@ -11,8 +11,7 @@ This crate is the **foundation** of the workspace: validated types, the shared e
 - `src/types.rs` - `ServerId`, `ToolName` and their error types
 - `src/error.rs` - the workspace `Error` and `Result`
 - `src/server_config.rs` - `ServerConfig`, `ServerConfigBuilder` and spawn-time validation
-- `src/metadata.rs` - `_meta.json` types and the only filesystem reads here, `read_server_metadata` and `read_server_metadata_async`
-- `src/log_filter.rs` - shared `tracing` filter helpers, behind the `tracing-filter` feature
+- `src/metadata.rs` - `_meta.json` types, `read_server_metadata` and `read_server_metadata_async`
 - `src/untrusted.rs` - sanitizers for server-controlled text
 - `src/cli.rs` - shared CLI value types (`OutputFormat`, `ExitCode`, `LogFormat`, `ServerConnectionString`)
 - `src/confinement.rs`, `src/path.rs`, `src/redact.rs`, `src/provenance.rs`, `src/annotations.rs`, `src/command.rs`, `src/helper_protocol.rs` - other shared contracts
@@ -37,7 +36,7 @@ All public types implement `Send + Sync + Debug`.
 
 ## No Business Logic
 
-This crate holds types, validation, pure helpers, the `_meta.json` reader and the feature-gated log filter. Anything that connects to a server, generates code or does other filesystem work beyond the confinement helpers and the metadata reader belongs in a higher-level crate.
+This crate holds types, validation, pure helpers and the `_meta.json` reader. Anything that connects to a server, generates code or does filesystem work beyond command validation, the confinement helpers and the metadata reader belongs in a higher-level crate.
 
 ## Documentation
 

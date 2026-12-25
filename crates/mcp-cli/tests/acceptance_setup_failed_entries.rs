@@ -1,6 +1,6 @@
 //! Acceptance tests of `setup`'s `failed_entries` (#610): an entry the walk could not make
 //! executable is counted in the result instead of living only in the log, and the exit code
-//! stays 0.
+//! stays 0. The pretty summary's wording for failed and skipped symlinked entries is checked too.
 //!
 //! The failure is staged with a servers subdirectory that has no search bit, so listing works
 //! but `chmod` of its `.ts` file fails. Unix only; skipped when the process is allowed to
@@ -58,6 +58,53 @@ fn setup_counts_an_entry_it_could_not_make_executable_in_failed_entries() {
     assert_eq!(result["failed_entries"], 1, "{result}");
     assert_eq!(result["files_made_executable"], 0, "{result}");
     assert_eq!(result["skipped_entries"], 0, "symlinks only: {result}");
+}
+
+#[test]
+fn setup_summary_names_the_entries_it_could_not_make_executable() {
+    if !require_node("setup_summary_names_the_entries_it_could_not_make_executable") {
+        return;
+    }
+    let sb = Sandbox::new();
+    let locked = sb.servers.join("x");
+    std::fs::create_dir_all(&locked).unwrap();
+    let _unlock = Unlock(locked.clone());
+
+    for (name, line) in [
+        ("one.ts", "Could not make 1 entry executable"),
+        ("two.ts", "Could not make 2 entries executable"),
+    ] {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(locked.join(name), "export {};\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if std::fs::metadata(locked.join(name)).is_ok() {
+            eprintln!("skipped: permissions are not enforced for this user");
+            return;
+        }
+
+        let out = sb.cli(&["--format", "pretty", "setup"]);
+
+        assert!(out.stdout.contains(line), "{}", out.stdout);
+    }
+}
+
+#[test]
+fn setup_summary_names_the_symlinked_entries_it_skipped() {
+    if !require_node("setup_summary_names_the_symlinked_entries_it_skipped") {
+        return;
+    }
+    let sb = Sandbox::new();
+
+    for (name, line) in [
+        ("one", "Skipped 1 symlinked entry under"),
+        ("two", "Skipped 2 symlinked entries under"),
+    ] {
+        std::os::unix::fs::symlink(&sb.root, sb.servers.join(name)).unwrap();
+
+        let out = sb.cli(&["--format", "pretty", "setup"]);
+
+        assert!(out.stdout.contains(line), "{}", out.stdout);
+    }
 }
 
 #[test]

@@ -386,8 +386,10 @@ regardless of transport, before transport-specific checks):
    bypass to guard against, because e.g. a `Stdio` config has no `headers` field to populate.
 2. Transport dispatch:
    - `Stdio` → `validate_command_string` (forbidden shell metachars:
-     `; | & > < \` $ ( ) \n \r`) on `command` and each `arg`; absolute-path
-     commands additionally require existence + executable bit (Unix); env
+     `; | & > < \` $ ( ) \n \r`) on `command` and each `arg`; an existing
+     absolute-path command must additionally be a file with an executable bit
+     (Unix). A missing one passes validation, so that spawning it fails with a
+     connection error like a missing binary name, not a security violation (#804); env
      names are first required to match the POSIX/Windows identifier charset
      `^[A-Za-z_][A-Za-z0-9_]*$` (rejects empty names, names starting with a
      digit, and any non-ASCII character), then checked against
@@ -1238,6 +1240,13 @@ pub fn counted(count: usize, singular: &str, plural: &str) -> String;
 users are `read_server_metadata`, the `catalog` load-time excerpt, the `scripts` script read ([[../skill/spec]] §13),
 and the `run --save` script and dry-run policy reads ([[../cli/spec]]).
 
+### Category order and hex text (workspace-internal, #828)
+
+`UNCATEGORIZED` (`"uncategorized"`) is the group of a tool without a category and `compare_categories(a, b)` orders
+category names alphabetically with it last, so `index.ts` ([[../codegen/spec]]) and `SKILL.md`
+([[../skill/spec]]) group the same tools alike. `lower_hex(bytes)` is the lowercase hex text of a digest, used by the
+`provenance` digests and the CLI journal. All three are `#[doc(hidden)]` and outside the semver promise.
+
 ### Untrusted-text vectors (#624)
 
 `sanitize_untrusted_text` is pinned to hand-written vectors in `crates/mcp-core/tests/fixtures/untrusted_text_vectors.json`,
@@ -1287,6 +1296,7 @@ and byte-preserving of each variant's existing `Display` message.
 | Timeout of exactly `0` | Always rejected — no "infinite timeout" sentinel exists |
 | Timeout of `601s` (`MAX_TIMEOUT` = 600s) | Rejected; `600s` itself is accepted |
 | Absolute-path command that exists but lacks the execute bit | Rejected (Unix only) |
+| Absolute-path command that does not exist | Accepted; the spawn fails with `ConnectionFailed` (#804) |
 | `sanitize_path_for_error` on a mounted/bind-mounted home directory | Falls back to scrubbing the bare username substring when the leading-prefix match fails |
 | `sanitize_path_for_error` on a home directory whose username differs from the path's only by NFC-vs-NFD composition form (Windows/macOS) | Still matched and redacted on both the primary `components_match` path and the `scrub_username`/`replace_case_aware` fallback — `haystack`/`needle` are NFC-normalized as whole strings, not per-window, before comparison |
 | `sanitize_untrusted_text` on a value containing U+202E (RIGHT-TO-LEFT OVERRIDE) or an isolate control (U+2066-U+2069) | Flattened to a space, same as a control character |

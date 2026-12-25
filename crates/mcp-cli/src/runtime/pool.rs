@@ -7,6 +7,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::join_all;
 
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
 use mcp_execution_core::{Error as CoreError, ResourceKind, ServerId, ToolName};
@@ -124,12 +127,39 @@ impl SessionPool {
     /// # }
     /// ```
     pub async fn close(&self) {
-        let cells: Vec<Cell> = self.lock().drain().map(|(_, cell)| cell).collect();
-        for cell in cells {
-            if let Some(session) = Arc::into_inner(cell).and_then(OnceCell::into_inner) {
-                session.close().await;
-            }
+        for session in self.take_sessions() {
+            session.close().await;
         }
+    }
+
+    /// Closes every open session like [`close`](Self::close), but all at once and with
+    /// [`Session::close_with_exit_grace`], so `grace` is waited once, not once per server.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use mcp_execution_cli::runtime::pool::SessionPool;
+    /// # use std::time::Duration;
+    /// # async fn example(pool: &SessionPool) {
+    /// pool.close_with_exit_grace(Duration::from_secs(1)).await;
+    /// # }
+    /// ```
+    pub async fn close_with_exit_grace(&self, grace: Duration) {
+        // Bounded: the pool holds at most `MAX_POOLED_SERVERS`.
+        join_all(
+            self.take_sessions()
+                .into_iter()
+                .map(|session| session.close_with_exit_grace(grace)),
+        )
+        .await;
+    }
+
+    /// Empties the pool. A session a call still holds is left to be dropped with it.
+    fn take_sessions(&self) -> Vec<Session> {
+        self.lock()
+            .drain()
+            .filter_map(|(_, cell)| Arc::into_inner(cell).and_then(OnceCell::into_inner))
+            .collect()
     }
 
     /// Opens the session of `cell` once; on failure drops the map entry only if it is still

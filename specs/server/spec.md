@@ -176,6 +176,9 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
   `SecurityViolation` previously fell through to `internal_error`, misreporting
   hostile caller input as a server-side fault; it is now handled identically to
   `ValidationError`.
+- An internal error names the whole cause chain, since `ConnectionFailed` says why only there (#804). The target
+  server can choose that text (for example the message of its `initialize` error), so URLs are redacted, it passes
+  through `sanitize_untrusted_text`, and everything after the fixed prefix is wrapped with `wrap_untrusted_block`.
 
 ### `save_categorized_tools`
 
@@ -253,8 +256,9 @@ the whole package was written; a failure is an MCP error (#823).
    that resolves to a raw tool a previous entry in the same call already
    claimed; any field (`name`/`category`/`keywords`/`short_description`) over
    its own byte cap (`MAX_CATEGORIZED_TOOL_NAME_LEN`=128, `MAX_CATEGORY_LEN`=100,
-   `MAX_KEYWORDS_LEN`=500, `MAX_SHORT_DESCRIPTION_LEN`=320 — each checked via a
-   single private `check_categorized_field_length` helper called once per
+   `MAX_KEYWORDS_LEN`=500, `MAX_SHORT_DESCRIPTION_LEN`=320), or blank once sanitized
+   (`sanitize_untrusted_text`, then `trim`; `<field> for tool '<name>' is blank`, #800) — each checked via a
+   single private `check_categorized_field` helper called once per
    field, given the already-sanitized display name rather than the raw one).
 3. `generate_and_export` runs the rest of the pipeline against the now-owned
    `pending`, **borrowed** (not consumed) so the caller can hand it back on failure:
@@ -375,7 +379,9 @@ Thin MCP-tool wrapper around `mcp_execution_skill::scan_tools_directory` +
 `tokio::select! { biased; ... }` pattern as `introspect_server` (the scan
 walks every tool file, so a large directory can take a while). `params.servers_dir` is resolved through the core
 `ServersDir::resolve`, so a leading `~` is expanded (approved deviation from the issue, user decision 2026-11-25; the tool
-only reads, and an absolute path was already accepted unconfined). A missing
+only reads, and an absolute path was already accepted unconfined). A server directory that cannot be inspected (for
+example behind an unreadable parent) is an `internal_error` naming the redacted path and the cause, not "not found"
+(#841). A missing
 server directory or scan failure (`MissingMetadata`/`UnsupportedSchema`/
 `StaleMetadata`) is reported as `invalid_params` (caller's fault: "run
 `generate` first"), not `internal_error`.
@@ -676,7 +682,8 @@ pattern: the writer-configured `fmt::layer().with_writer(std::io::stderr).with_t
 is built once, then branched only on `.json()` vs. no-op, `.boxed()`-ing
 both arms to a common `Box<dyn Layer<_> + Send + Sync>` so no copy-paste
 divergence between two full `registry()...init()` calls can drop the
-writer configuration from one arm. Unlike `mcp-cli`, this binary's fmt
+writer configuration from one arm. ANSI codes are written only when stderr
+is a terminal and `NO_COLOR` is unset or empty (#843). Unlike `mcp-cli`, this binary's fmt
 layer is **not** wrapped in a `RedactingWriter` — see `main.rs`'s own
 comment on why (no path here ever constructs an http/sse client config, so
 there is no `reqwest`/`rmcp` transport error whose `Display` could embed a
@@ -736,6 +743,14 @@ subscriber rather than by setting `RUST_LOG` in-process (parallel test threads s
 holds it for the life of the process, replacing an inherited `SIG_IGN`, so that terminating an introspected server
 works. A failed registration is logged at `warn` and the server continues. The regression test is meaningful on
 Linux, where the async runtime does not install its own SIGCHLD handler.
+
+**Termination signals (#802).** On Unix the server subscribes to SIGINT and SIGTERM before it serves and waits for them
+on a thread with a runtime of its own, so a log write to a standard error nobody reads cannot hold back the signal, even
+with a single worker. On either one it stops serving and shuts the runtime down with a 500 ms bound (the blocked read of stdin never returns), which drops
+every request in flight and so kills the server it is introspecting, then exits 130 or 143. No response is sent for
+the dropped requests. A failed registration fails the start. Unlike `run`, a SIGINT ignored at startup is not left
+ignored. Nothing is logged on this path. Only the direct child is killed, and a request whose task is itself blocked in
+such a write is not dropped. Windows keeps the default console-event behaviour.
 
 `StateError`: `AtCapacity { limit }`, `MemoryBudgetExceeded { limit }`.
 

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 struct Client {
     #[cfg_attr(
         not(unix),
-        allow(dead_code, reason = "read only by the Unix-only exit-status test")
+        expect(dead_code, reason = "read only by the Unix-only exit-status test")
     )]
     child: KillOnDrop,
     stdin: Option<ChildStdin>,

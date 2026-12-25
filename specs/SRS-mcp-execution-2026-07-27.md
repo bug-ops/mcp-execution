@@ -43,10 +43,11 @@ related:
 ### 1.1 Purpose
 
 This SRS specifies, in verifiable `SHALL`/`SHOULD`/`MAY` form, the functional
-behavior of the `mcp-execution` workspace: its CLI binary
-(`mcp-execution-cli`), its MCP server binary (`mcp-execution-server`), and the
-five library crates behind both (`mcp-execution-core`, `-introspector`,
-`-codegen`, `-files`, `-skill`). Its intended audience is any developer or
+behavior of the `mcp-execution` workspace: its seven library crates
+(`mcp-execution-core`, `-introspector`, `-codegen`, `-files`, `-skill`,
+`-server`, `-cli`), of which `-cli` also provides the CLI binary
+(`mcp-execution-cli`) and `-server` the MCP server binary (`mcp-execution`).
+Its intended audience is any developer or
 coding agent extending, auditing, or re-implementing part of this system, and
 any reviewer verifying that documented business requirements are actually
 implemented.

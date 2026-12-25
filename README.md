@@ -183,7 +183,7 @@ mcp-execution-cli call --from-config github -- create_issue '{"owner":"myorg","r
 
 `call` accepts the same server flags as `generate` (`--from-config`, `--http`, `--sse` or a command) and prints the result as one compact JSON line within the output budget. An empty success prints nothing. A tool error exits 3, a non-object or malformed JSON argument exits 2 without echoing it.
 
-A generated tool file also runs directly with Node.js, one JSON object as the argument:
+A generated tool file also runs directly with Node.js, one JSON object as the argument. This bypasses the call journal, dry run and output budget, so prefer `call` and `run`:
 
 ```bash
 node ~/.claude/servers/github/createIssue.ts '{"owner":"myorg","repo":"myrepo","title":"Bug"}'

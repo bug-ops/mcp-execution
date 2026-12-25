@@ -623,7 +623,7 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > |---|---|---|
 > | `preflight` | none | the tagged commit (`${GITHUB_REF}^{commit}`) is reachable from `origin/master` (full-history checkout); the tag equals every workspace crate version and every non-dev intra-workspace dependency requirement; `.github/scripts/changelog-section.sh` finds a non-empty `[X.Y.Z]` section, and `[Unreleased]` is empty |
 > | `wait-ci` | `preflight` | `.github/scripts/wait-ci-success.sh <sha>`; job timeout 65 minutes |
-> | `build` | `preflight` | six targets, release profile; does not wait for CI. Linux targets are built natively per architecture by `.github/scripts/build-linux-release.sh` (cargo-zigbuild, glibc 2.28) and each binary is run on a glibc 2.28 system (#783); Windows binaries must not import the Visual C++ runtime |
+> | `build` | `preflight` | six targets, release profile; does not wait for CI. Linux targets are built natively per architecture by `.github/scripts/build-linux-release.sh` (cargo-zigbuild, glibc 2.28) and each binary is run on a glibc 2.28 system (#783); Windows targets are built by `.github/scripts/build-windows-release.sh`, which links the Visual C++ runtime statically and fails if a binary imports it |
 > | `attest` | `wait-ci`, `build` | build provenance attestation of every archive (`actions/attest`, #809); the only job with `attestations: write`, and it runs no project code. The Sigstore signature is classical ECDSA, not post-quantum |
 > | `publish-crates` | `preflight`, `wait-ci`, `build` | `release` environment, trusted publishing, `.github/scripts/publish-crates.sh`; job timeout 30 minutes |
 > | `release` | `wait-ci`, `build`, `attest`, `publish-crates` | GitHub Release with the changelog section as the body, no generated notes, and only the `mcp-execution*` build artifacts |
@@ -675,7 +675,7 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > **CI.** Jobs: `check` (fmt, `cargo sort`, clippy, docs), `security`, `lockfile-age` (section 4.5), `build`, `test` (Node.js 24.7.0; clippy also
 > on the macOS and Windows stable legs), `coverage`, `msrv`, `benchmark`, `publish-dry-run` ("Publish Dry Run": the
 > step "Test the release scripts" runs `wait-ci-success.test.sh` and `publish-crates.test.sh`, then the changelog
-> section, two license files per package and `cargo publish --workspace --dry-run --locked`), `linux-release` (the release's Linux build and smoke test on both architectures, under the same condition as `publish-dry-run`), `semver`
+> section, two license files per package and `cargo publish --workspace --dry-run --locked`), `linux-release` (the release's Linux build and smoke test on both architectures, under the same condition as `publish-dry-run`), `windows-release` (the release's Windows build and runtime-import check on both architectures, same condition, #842), `semver`
 > (`cargo-semver-checks` on a full-history checkout against a release tag, `NFR-MNT-046`; the step blocks once the
 > baseline tag is 1.0.0 or later, #686, and a failed checkout, tag lookup or version check fails the job with any
 > baseline; `cargo-semver-checks` 0.52.0 and Rust 1.101.0 are pinned and bumped together, #748) and `node-latest` (latest Node.js, Bun,
@@ -691,7 +691,7 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 >   too, because the `!LICENSE*` exclusion matches the repository root only. The `code`
 >   filter of the `changes` job uses `predicate-quantifier: some-with-excludes`, so an exclusion takes effect.
 > - Elsewhere `CI Success` accepts `skipped`. On pull requests and other branches `publish-dry-run` runs only for
->   changes to manifests, the lockfile, license files, `ci.yml`, `release.yml` or `.github/scripts/` (`linux-release` likewise). Scheduled runs
+>   changes to manifests, the lockfile, license files, `ci.yml`, `release.yml` or `.github/scripts/` (`linux-release` and `windows-release` likewise). Scheduled runs
 >   skip it.
 > - Concurrency groups `master` pushes per commit SHA, so a newer push or a scheduled run does not cancel the run of
 >   an earlier `master` commit; other runs are grouped per ref and superseded ones are cancelled.

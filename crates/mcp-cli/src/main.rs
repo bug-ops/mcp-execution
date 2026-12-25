@@ -21,16 +21,27 @@
 //! mcp-execution-cli generate github-mcp-server --env GITHUB_TOKEN=ghp_xxx
 //! ```
 
-use anyhow::Result;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
 use clap::Parser as _;
 use mcp_execution_cli::{Cli, run};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long tasks the command left behind get to be dropped, which kills their stdio servers.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+fn main() -> Result<()> {
     // `--format` is typed as `OutputFormat` directly (a `PossibleValuesParser`-based value
     // parser, see `cli.rs`), so an invalid value (e.g. `--format xml`) is already rejected by
     // clap itself before this point.
-    let exit_code = run(Cli::parse()).await?;
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?;
+    let exit_code = runtime.block_on(run(cli))?;
+    // Not a plain drop, which waits without bound for a blocked read of standard input.
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
 
     std::process::exit(exit_code.as_i32());
 }

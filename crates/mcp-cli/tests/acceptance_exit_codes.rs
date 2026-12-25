@@ -34,6 +34,43 @@ fn call_to_a_server_that_cannot_start_exits_3() {
 }
 
 #[test]
+fn a_missing_command_exits_3_however_it_is_written() {
+    let sb = Sandbox::new();
+    let absolute = sb.servers.join("no-such-server");
+
+    for command in [
+        "definitely-not-a-real-mcp-server-binary",
+        absolute.to_str().unwrap(),
+    ] {
+        let out = sb.cli(&["introspect", command]);
+
+        assert_eq!(out.code, Some(3), "{command}: {}", out.stderr);
+        assert!(
+            !out.stderr.contains("Security policy violation"),
+            "{}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn server_info_says_why_a_missing_absolute_command_is_unavailable() {
+    let sb = Sandbox::new();
+    let absolute = sb.servers.join("no-such-server");
+    sb.write_mcp_json(&json!({ "gone": { "command": absolute } }));
+
+    let out = sb.cli(&["--format", "json", "server", "info", "gone"]);
+
+    assert_eq!(out.code, Some(1), "stderr: {}", out.stderr);
+    let info: Value = serde_json::from_str(&out.stdout).unwrap();
+    let message = info["reason"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("MCP server connection failed: gone: "),
+        "{message}"
+    );
+}
+
+#[test]
 fn call_to_a_server_that_never_answers_exits_4_at_the_connect_timeout() {
     let sb = Sandbox::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

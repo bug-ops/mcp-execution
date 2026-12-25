@@ -67,7 +67,7 @@ mcp-execution/
 **Key Requirements**:
 
 - **Strong Types Over Primitives**: Use `ServerId`, `ToolName`, etc., not `String` or `u64`
-- **Error Handling**: `thiserror` for library crates, `anyhow` only for CLI (`mcp-cli`)
+- **Error Handling**: `thiserror` for library crates, `anyhow` only in the CLI (`mcp-cli`) and the MCP server binary
 - **Public Types**: Must implement `Send + Sync + Debug`
 - **Documentation**: Every public item needs doc comments with examples
 - **Safety**: `unsafe` only for FFI or novel abstractions; must include `SAFETY` comments
@@ -106,7 +106,7 @@ mcp-execution/
 **What to commit**:
 - ✅ Source code (`src/`, `tests/`, `benches/`)
 - ✅ Configuration files (`Cargo.toml`, `.github/`, `deny.toml`)
-- ✅ Documentation (`README.md`, `docs/`, ADRs)
+- ✅ Documentation (`README.md`, `specs/`, ADRs in `specs/decisions/`)
 - ✅ Project metadata (`LICENSE`, `CHANGELOG.md`)
 
 **What NOT to commit**:
@@ -272,7 +272,7 @@ Each crate's public surface is declared in its `src/lib.rs`; read it for the cur
 
 ### Library Code - Use thiserror
 
-**For all crates EXCEPT `mcp-cli`**:
+**For all library code (every crate except `mcp-cli` and the `mcp-server` binary)**:
 
 ```rust
 use thiserror::Error;
@@ -307,7 +307,7 @@ pub fn call_tool(name: &str, args: Value) -> Result<Value> {
 
 ### Application Code - Use anyhow
 
-**ONLY for `mcp-cli` crate**:
+**ONLY for the `mcp-cli` crate and the `mcp-server` binary (`src/main.rs`)**:
 
 ```rust
 use anyhow::{Context, Result, bail};
@@ -473,10 +473,10 @@ use mcp_execution_codegen::package::PackageGenerator;
 #[test]
 fn test_generator_constructs() {
     // Setup and execute
-    let generator = PackageGenerator::new();
+    let result = PackageGenerator::new();
 
     // Verify
-    assert!(generator.is_ok());
+    assert!(result.is_ok());
 }
 ```
 
@@ -517,7 +517,7 @@ pub fn test_config() -> Config {
 ```bash
 # Generate flamegraph
 cargo install flamegraph
-cargo flamegraph --bin mcp-cli
+cargo flamegraph --bin mcp-execution-cli
 
 # Run benchmarks
 cargo bench
@@ -772,7 +772,7 @@ The project uses comprehensive GitHub Actions CI:
 - **Cross-platform tests**: Linux, macOS, Windows with cargo-nextest
 - **Code coverage**: cargo-llvm-cov + codecov
 - **MSRV check**: Rust 1.100 (the `rust-version` in the workspace `Cargo.toml`)
-- **Benchmarks**: criterion (on main branch only)
+- **Benchmarks**: criterion (CI builds them, on pull requests too, and does not run them)
 
 ### Dependency Management
 
@@ -898,7 +898,7 @@ cargo bench                         # Run benchmarks
 cargo deny check                    # Check advisories, licenses, bans
 
 # Profiling
-cargo flamegraph --bin mcp-cli     # CPU profiling
+cargo flamegraph --bin mcp-execution-cli  # CPU profiling
 cargo build --timings              # Build time analysis
 
 # Dependencies
@@ -914,7 +914,7 @@ cargo outdated                     # Check for updates
 - **rmcp Documentation**: https://docs.rs/rmcp
 - **MCP Specification**: https://github.com/modelcontextprotocol/specification
 - **Project Documentation**: `.local/` directory (not in git)
-- **Architecture Decisions**: `docs/adr/`
+- **Architecture Decisions**: `specs/decisions/`
 
 ---
 
@@ -924,7 +924,7 @@ When generating code for this project:
 
 1. **Follow Microsoft Rust Guidelines strictly**
 2. **Use rmcp for all MCP communication**
-3. **Use thiserror for libraries, anyhow only for CLI**
+3. **Use thiserror for libraries, anyhow only for the CLI and the server binary**
 4. **Write tests for all public functions (unit tests in same file)**
 5. **Document all public items with examples**
 6. **Validate all external input**

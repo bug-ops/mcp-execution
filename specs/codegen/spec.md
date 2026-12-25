@@ -184,6 +184,9 @@ into a consumer's own build).
     form (`Delete`, `New`, `Import` are all legal identifiers). A tool
     literally named `delete` becomes `delete_2`; a tool named `Delete` is
     left as-is.
+  - The export name `then` is checked **case-sensitively** as well (#801): a module namespace
+    with a `then` export is a thenable, so `await import("mcp:<server>")` would call the tool
+    instead of returning the module. A tool named `then` becomes `then_2`; `Then` is left as-is.
   - Windows device names (`mcp_execution_core::is_reserved_device_name`, the 24 names of
     [[../core/spec]]) are checked **case-insensitively**, because `<name>.ts` cannot be a file on
     Windows: a tool named `nul` becomes `nul_2`, `CON` becomes `CON_2` (#701). File name, export name,

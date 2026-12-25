@@ -179,7 +179,7 @@ pub enum ScanError {
     },
 
     /// The `_meta.json` sidecar could not be parsed as valid `ServerMetadata` JSON.
-    #[error("failed to parse metadata sidecar {path}: {source}")]
+    #[error("failed to parse metadata sidecar {path}")]
     MetadataParse {
         /// Sanitized path of the sidecar file that failed to parse.
         path: String,
@@ -1336,9 +1336,11 @@ mod tests {
             .await
             .unwrap();
 
-        let result = scan_tools_directory(temp_dir.path()).await;
+        let error = scan_tools_directory(temp_dir.path()).await.unwrap_err();
 
-        assert_matches!(result, Err(ScanError::MetadataParse { .. }));
+        assert_matches!(error, ScanError::MetadataParse { .. });
+        let cause = std::error::Error::source(&error).unwrap().to_string();
+        assert!(!error.to_string().contains(&cause), "{error}");
     }
 
     /// Regression test for issue #317: `ServerMetadata.server_id`/`ToolMetadata.name` now go
