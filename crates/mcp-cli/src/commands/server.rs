@@ -977,9 +977,9 @@ mod tests {
             let message = command_precheck_message(command);
             assert!(
                 message.ends_with("does not exist or is not an executable file"),
-                "{message}"
+                "wrong message for {command}"
             );
-            assert!(!message.contains("PATH"), "{message}");
+            assert!(!message.contains("PATH"), "PATH blamed for {command}");
         }
     }
 

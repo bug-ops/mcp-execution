@@ -428,12 +428,12 @@ impl StreamableHttpClient for CheckedHttpClient {
 mod tests {
     use std::sync::Mutex;
 
-    use axum::Router;
     use axum::extract::Path;
     use axum::http::{StatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use axum::serve::Listener;
+    use axum::{Json, Router};
     use mcp_execution_core::{ServerConfig, ServerId};
     use rmcp::ServiceExt as _;
     use rmcp::transport::StreamableHttpClientTransport;
@@ -571,8 +571,7 @@ mod tests {
         }
     }
 
-    async fn answer(body: String) -> Response {
-        let request: Value = serde_json::from_str(&body).unwrap();
+    async fn answer(Json(request): Json<Value>) -> Response {
         let result = match request["method"].as_str() {
             Some("initialize") => json!({
                 "protocolVersion": "2025-06-18",
@@ -590,10 +589,9 @@ mod tests {
     }
 
     /// Answers `tools/list` in an SSE stream that first carries a cut reply to another request.
-    async fn answer_after_a_foreign_reply(body: String) -> Response {
-        let request: Value = serde_json::from_str(&body).unwrap();
+    async fn answer_after_a_foreign_reply(Json(request): Json<Value>) -> Response {
         if request["method"] != "tools/list" {
-            return answer(body).await;
+            return answer(Json(request)).await;
         }
         let tools = json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]});
         let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": tools});
