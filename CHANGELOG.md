@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Tests**: resolve CodeQL alerts raised in test code (#878)
 - **`mcp-execution-cli`**: `setup` suggests `generate --from-config`; issue #857 (#877)
 - **`mcp-execution-cli`**: SIGTERM and SIGINT end `run` and `setup` while output is blocked; issue #854 (#877)
 - **`mcp-execution-cli`**: `server validate` no longer reports a missing command path as not found in `PATH`; issue #856 (#877)
