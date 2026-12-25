@@ -7,10 +7,12 @@ use crate::package::observed::{
     OBSERVED_SHAPE_MAX_DEPTH, OBSERVED_SHAPE_MAX_KEY_LEN, OBSERVED_SHAPE_MAX_KEYS,
     OBSERVED_SHAPE_MAX_LINE_BYTES,
 };
+use mcp_execution_core::ServerId;
 use mcp_execution_core::helper_protocol::{
     CLI_PATH_ENV, HELPER_CHANNEL_KEY, HELPER_ENV, HELPER_PROTOCOL_VERSION, HELPER_TOKEN_ENV,
     MAX_HELPER_LINE_BYTES, RUN_MARKER_ENV, ResultSource,
 };
+use mcp_execution_core::provenance::DefinitionFingerprint;
 use mcp_execution_core::untrusted::BARE_IDENTIFIER_PATTERN;
 use serde::{Deserialize, Serialize};
 
@@ -215,6 +217,12 @@ pub struct BridgeContext {
 }
 
 impl BridgeContext {
+    /// Context for the bridge of the package of `server_id`, generated from `definition`.
+    #[must_use]
+    pub fn new(_server_id: &ServerId, _definition: &DefinitionFingerprint) -> Self {
+        todo!()
+    }
+
     /// Anchored `RegExp` pattern source for the identifier keys a recorded observed shape may
     /// keep. Never empty.
     ///

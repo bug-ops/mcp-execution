@@ -313,7 +313,10 @@ fn run_tool_empty_success_resolves_to_nothing_and_exits_zero() {
 }
 
 fn bridge_ts_with(configure: impl FnOnce(&mut BridgeContext)) -> String {
-    let mut context = BridgeContext::default();
+    let mut context = BridgeContext::new(
+        &mcp_execution_core::ServerId::new("fake").unwrap(),
+        &mcp_execution_core::provenance::DefinitionFingerprint::compute(&support::test_config()),
+    );
     configure(&mut context);
     TemplateEngine::new()
         .expect("template engine")

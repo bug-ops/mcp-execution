@@ -319,6 +319,34 @@ impl ConfigFingerprint {
     }
 }
 
+/// A digest of a server definition as written, recorded in a generated package so a call can be
+/// refused when the definition changed; unlike [`ConfigFingerprint`] it covers unmasked values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct DefinitionFingerprint(String);
+
+impl TryFrom<String> for DefinitionFingerprint {
+    type Error = DigestFormatError;
+
+    fn try_from(_value: String) -> Result<Self, Self::Error> {
+        todo!()
+    }
+}
+
+impl DefinitionFingerprint {
+    /// Computes the digest of `config` as ADR-786 section 5.5 defines it.
+    #[must_use]
+    pub fn compute(_config: &ServerConfig) -> Self {
+        todo!()
+    }
+
+    /// Returns the digest as a 64-character lowercase-hex string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        todo!()
+    }
+}
+
 /// Query-parameter name classification fed into [`push_query_param_names`]'s preimage
 /// contribution. `Bare` sorts before every `Named` variant (see the derived [`Ord`]), giving a
 /// deterministic total order regardless of how many bare parameters a query string carries —
@@ -762,6 +790,10 @@ pub struct GenerationProvenance {
     pub config_fingerprint: ConfigFingerprint,
     /// Digest of the discovered tool list at generation time.
     pub tool_digest: ToolDigest,
+    /// Digest of the server definition the package was generated from; `None` for a sidecar that
+    /// recorded none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<DefinitionFingerprint>,
 }
 
 impl GenerationProvenance {
@@ -793,6 +825,7 @@ impl GenerationProvenance {
             generated_at,
             config_fingerprint,
             tool_digest,
+            definition: None,
         }
     }
 
@@ -816,6 +849,7 @@ impl GenerationProvenance {
             generated_at: Timestamp::now(),
             config_fingerprint: ConfigFingerprint::compute(config),
             tool_digest: ToolDigest::compute(tools),
+            definition: None,
         }
     }
 }
