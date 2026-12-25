@@ -9,10 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- **`mcp-execution-codegen`**: a tool named `then` is exported as `then_2`; issue #801 (#PR)
-- **`mcp-execution-server`**: `save_categorized_tools` rejects blank categorization fields; issue #800 (#PR)
-- **`mcp-execution-core`**: a missing absolute command path is a connection error, not a security policy violation; issue #804 (#PR)
-- **`mcp-execution-server`**: `generate_skill` reports an uninspectable server directory as an internal error; issue #841 (#PR)
+- **`mcp-execution-codegen`**: a tool named `then` is exported as `then_2`; issue #801 (#859)
+- **`mcp-execution-server`**: `save_categorized_tools` rejects blank categorization fields; issue #800 (#859)
+- **`mcp-execution-core`**: a missing absolute command path is a connection error, not a security policy violation; issue #804 (#859)
+- **`mcp-execution-server`**: `generate_skill` reports an uninspectable server directory as an internal error; issue #841 (#859)
 - **Workspace**: the Node.js minimum is 24.7.0 and Node.js 25 is rejected; `NodeVersion::runs_typescript_natively` is renamed to `is_supported`; issue #785 (#844)
 - **`mcp-execution-cli`, `-server`**: `generate` and `save_categorized_tools` refuse to replace a non-empty directory that is not a generated package; issue #789 (#844)
 - **`mcp-execution-files`**: export I/O failures are `FilesError::IoError` instead of `InvalidPath`; issue #816 (#844)
@@ -25,15 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`mcp-execution-skill`**: `ServersDirText::resolve` and `ServersDirTextError::Unresolvable`; issue #828 (#PR)
+- **`mcp-execution-skill`**: `ServersDirText::resolve` and `ServersDirTextError::Unresolvable`; issue #828 (#859)
 - **`mcp-execution-files`**: `ReplacePolicy` limits which directories an export may replace; issue #789 (#844)
 - **`mcp-execution-skill`**: the generated skill shows the required `mcp.json` entry, MCP tool names and saved scripts; issues #790, #791, #794 (#844)
 - **Release**: release archives carry build provenance attestations; issue #809 (#844)
 
 ### Changed
 
-- **Workspace**: five library crates forbid unsafe code and lint suppressions require a reason; issues #811, #829, #830 (#PR)
-- **CI**: Windows release binaries are built and checked on pull requests; issue #842 (#PR)
+- **Workspace**: five library crates forbid unsafe code and lint suppressions require a reason; issues #811, #829, #830 (#859)
+- **CI**: Windows release binaries are built and checked on pull requests; issue #842 (#859)
 - **Dependencies**: `rmcp` 3.16.0, `serde-saphyr` 3.1.0, `tokio` 1.54.2 and `jiff` 1.1.1 (#778)
 - **`mcp-execution-files`**: an export does one full disk sync instead of one per file; issue #833 (#844)
 - **`mcp-execution-cli`**: `generate` on a server without tools writes an empty package and prints a result; issue #792 (#844)
@@ -42,19 +42,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`mcp-execution-cli`, `-server`**: SIGTERM and SIGINT (in the CLI also SIGHUP and SIGQUIT) stop the connected stdio server before exit; issue #802 (#PR)
-- **`mcp-execution-cli`, `-introspector`**: `helper` gives its stdio servers 1 s to exit after closing their input before killing them; new `Session::close_with_exit_grace`; issue #802 (#PR)
-- **`mcp-execution-cli`, `-server`**: redirected logs carry no ANSI color codes; issue #843 (#PR)
-- **`mcp-execution-cli`**: `generate` refuses a FIFO observed-shapes path instead of blocking; issue #753 (#PR)
-- **`mcp-execution-cli`**: `generate` warns about a stale `SKILL.md` when the server lists no tools; issue #840 (#PR)
-- **`mcp-execution-cli`**: a server directory that cannot be inspected is named instead of reported as not found; issue #841 (#PR)
-- **`mcp-execution-files`**: file names containing `..` are accepted; issue #818 (#PR)
-- **`mcp-execution-files`**: on Windows, virtual file system paths with a name Windows does not allow are refused (#PR)
-- **`mcp-execution-cli`, `-skill`**: corrected singular and plural wording; issues #751, #750 (#PR)
-- **`mcp-execution-cli`**: `setup` suggests `call` and `run`; issue #805 (#PR)
-- **`mcp-execution-cli`, `-server`**: `introspect_server` and `server info` say why a server cannot be started; issue #804 (#PR)
-- **`mcp-execution-core`, `-skill`**: a malformed or unreadable `_meta.json` error no longer prints its cause twice in the error chain; issue #803 (#PR)
-- **Docs**: `tool_count` documentation, crate counts, contributor instructions and the MCP specification link; issues #839, #761, #759 (#PR)
+- **`mcp-execution-cli`, `-server`**: SIGTERM and SIGINT (in the CLI also SIGHUP and SIGQUIT) stop the connected stdio server before exit; issue #802 (#859)
+- **`mcp-execution-cli`, `-introspector`**: `helper` gives its stdio servers 1 s to exit after closing their input before killing them; new `Session::close_with_exit_grace`; issue #802 (#859)
+- **`mcp-execution-cli`, `-server`**: redirected logs carry no ANSI color codes; issue #843 (#859)
+- **`mcp-execution-cli`**: `generate` refuses a FIFO observed-shapes path instead of blocking; issue #753 (#859)
+- **`mcp-execution-cli`**: `generate` warns about a stale `SKILL.md` when the server lists no tools; issue #840 (#859)
+- **`mcp-execution-cli`**: a server directory that cannot be inspected is named instead of reported as not found; issue #841 (#859)
+- **`mcp-execution-files`**: file names containing `..` are accepted; issue #818 (#859)
+- **`mcp-execution-files`**: on Windows, virtual file system paths with a name Windows does not allow are refused (#859)
+- **`mcp-execution-cli`, `-skill`**: corrected singular and plural wording; issues #751, #750 (#859)
+- **`mcp-execution-cli`**: `setup` suggests `call` and `run`; issue #805 (#859)
+- **`mcp-execution-cli`, `-server`**: `introspect_server` and `server info` say why a server cannot be started; issue #804 (#859)
+- **`mcp-execution-core`, `-skill`**: a malformed or unreadable `_meta.json` error no longer prints its cause twice in the error chain; issue #803 (#859)
+- **Docs**: `tool_count` documentation, crate counts, contributor instructions and the MCP specification link; issues #839, #761, #759 (#859)
 - **Release**: Linux binaries are built against glibc 2.28; issue #783 (#844)
 - **`mcp-execution-files`**: a failed export rollback reports where the previous package is; issue #817 (#844)
 - **`mcp-execution-introspector`, `-server`**: a lost or over-long reply fails at once and names the cause; issues #814, #834 (#844)
@@ -68,7 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **Dependencies**: the lockfile holds `quinn-proto` 0.11.19; issue #812 (#PR)
+- **Dependencies**: the lockfile holds `quinn-proto` 0.11.19; issue #812 (#859)
 - **`mcp-execution-introspector`**: remote transports send a post-quantum key share first; issue #781 (#844)
 - **`mcp-execution-introspector`**: a warning when credentials go to a remote host over plain `http`; issue #810 (#844)
 - **Dependencies**: `deny.toml` rejects `ring`, old `rustls`, `openssl-sys` and `native-tls`; issue #806 (#844)
