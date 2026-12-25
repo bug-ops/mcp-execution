@@ -53,7 +53,7 @@ fn render_catalog_entries_are_sorted_by_name_one_per_input_and_deterministic() {
     let content = rendered(make());
 
     let positions = signature_names(&content, &["alpha", "mid", "zeta"]);
-    assert!(positions.windows(2).all(|w| w[0] < w[1]), "{content}");
+    assert!(positions.array_windows().all(|[a, b]| a < b), "{content}");
     assert_eq!(content.matches("Promise<").count(), 3);
     assert_eq!(content, rendered(make()), "byte-identical across runs");
 }

@@ -13,7 +13,7 @@ use crate::types::{
 use mcp_execution_core::untrusted::{
     MAX_UNTRUSTED_FIELD_LEN, is_bare_identifier, sanitize_untrusted_text, wrap_untrusted_block,
 };
-use mcp_execution_core::{ServerSlug, counted};
+use mcp_execution_core::{ServerSlug, UNCATEGORIZED, compare_categories, counted};
 use std::collections::{BTreeSet, HashMap};
 
 /// The one route by which a server- or caller-supplied field enters a skill or its prompt: one
@@ -161,10 +161,11 @@ fn sanitize_use_case_hints(hints: Option<&[String]>) -> (Vec<String>, Vec<String
     let mut warnings = Vec::new();
 
     if raw.len() > MAX_USE_CASE_HINTS {
+        let dropped = raw.len() - MAX_USE_CASE_HINTS;
+        let verb = if dropped == 1 { "was" } else { "were" };
         warnings.push(format!(
-            "{} of {} use-case hints exceeded the {MAX_USE_CASE_HINTS}-hint limit and were \
-             dropped",
-            raw.len() - MAX_USE_CASE_HINTS,
+            "{dropped} of {} use-case hints exceeded the {MAX_USE_CASE_HINTS}-hint limit and \
+             {verb} dropped",
             raw.len()
         ));
     }
@@ -246,7 +247,7 @@ pub fn distinct_mcp_name(tool: &SkillTool) -> Option<String> {
 
 /// Group tools by category.
 ///
-/// Tools without a category are placed in "uncategorized".
+/// Tools without a category are placed in [`UNCATEGORIZED`].
 fn group_by_category(tools: &[ParsedToolFile]) -> Vec<SkillCategory> {
     let mut category_map: HashMap<String, Vec<SkillTool>> = HashMap::new();
 
@@ -263,7 +264,7 @@ fn group_by_category(tools: &[ParsedToolFile]) -> Vec<SkillCategory> {
         let category = tool
             .category
             .as_deref()
-            .map_or_else(|| "uncategorized".to_string(), skill_field);
+            .map_or_else(|| UNCATEGORIZED.to_string(), skill_field);
         let name = skill_field(&tool.name);
         let skill_tool = SkillTool {
             name: name.clone(),
@@ -304,16 +305,7 @@ fn group_by_category(tools: &[ParsedToolFile]) -> Vec<SkillCategory> {
         })
         .collect();
 
-    // Sort categories alphabetically, but put "uncategorized" last
-    categories.sort_by(|a, b| {
-        if a.name == "uncategorized" {
-            std::cmp::Ordering::Greater
-        } else if b.name == "uncategorized" {
-            std::cmp::Ordering::Less
-        } else {
-            a.name.cmp(&b.name)
-        }
-    });
+    categories.sort_by(|a, b| compare_categories(&a.name, &b.name));
 
     categories
 }
@@ -356,7 +348,7 @@ fn select_example_tools(
                 break;
             }
 
-            let category = tool.category.as_deref().unwrap_or("uncategorized");
+            let category = tool.category.as_deref().unwrap_or(UNCATEGORIZED);
 
             if tool.name.starts_with(prefix) && !seen_categories.contains(category) {
                 examples.push(build_tool_example(server_id, tool));
@@ -371,7 +363,7 @@ fn select_example_tools(
             break;
         }
 
-        let category = tool.category.as_deref().unwrap_or("uncategorized");
+        let category = tool.category.as_deref().unwrap_or(UNCATEGORIZED);
 
         if !seen_categories.contains(category) {
             examples.push(build_tool_example(server_id, tool));
@@ -1669,5 +1661,16 @@ mod tests {
         assert_eq!(crate::inert::first_command_form(text), None, "{text:?}");
         assert_eq!(crate::inert::first_placeholder(text), None, "{text:?}");
         assert_eq!(crate::inert::first_mention_form(text), None, "{text:?}");
+    }
+
+    #[test]
+    fn a_single_dropped_use_case_hint_takes_a_singular_verb() {
+        for (extra, verb) in [(1, "was dropped"), (2, "were dropped")] {
+            let hints = vec!["hint".to_string(); MAX_USE_CASE_HINTS + extra];
+
+            let (_, warnings) = sanitize_use_case_hints(Some(&hints));
+
+            assert!(warnings[0].ends_with(verb), "{warnings:?}");
+        }
     }
 }

@@ -94,7 +94,8 @@ pub struct SetupResult {
 /// # ✓ Node.js v24.7.0 detected
 /// # ✓ Runtime setup complete
 /// # Claude Code can now execute MCP tools via:
-/// #   node ~/.claude/servers/<server>/<tool>.ts '{"param":"value"}'
+/// #   mcp-execution-cli call --from-config <server> -- <tool> '{"param":"value"}'
+/// #   mcp-execution-cli run <script>.mts
 ///
 /// # Structured output for scripting
 /// mcp-execution-cli --format json setup
@@ -223,25 +224,19 @@ fn print_pretty_summary(result: &SetupResult) {
             }
             if result.skipped_entries > 0 {
                 println!(
-                    "⚠ Skipped {} symlinked entr{} under the servers directory (see warnings above)",
-                    result.skipped_entries,
-                    if result.skipped_entries == 1 {
-                        "y"
-                    } else {
-                        "ies"
-                    }
+                    "⚠ Skipped {} under the servers directory (see warnings above)",
+                    counted(
+                        result.skipped_entries,
+                        "symlinked entry",
+                        "symlinked entries"
+                    )
                 );
             }
             if result.failed_entries > 0 {
                 println!(
-                    "⚠ Could not make {} entr{} executable (see warnings above); \
+                    "⚠ Could not make {} executable (see warnings above); \
                      generated tools there may not run directly",
-                    result.failed_entries,
-                    if result.failed_entries == 1 {
-                        "y"
-                    } else {
-                        "ies"
-                    }
+                    counted(result.failed_entries, "entry", "entries")
                 );
             }
         } else {
@@ -270,11 +265,10 @@ fn print_pretty_summary(result: &SetupResult) {
         println!("\n✓ Runtime setup complete");
     }
     println!("  Claude Code can now execute MCP tools via:");
-    // JSON and text serialize the result as is, so only this summary prints an invocation.
-    println!(
-        "  {} ~/.claude/servers/<server>/<tool>.ts '{{\"param\":\"value\"}}'",
-        name.invocation()
-    );
+    println!("  mcp-execution-cli call --from-config <server> -- <tool> '{{\"param\":\"value\"}}'");
+    if *name == RuntimeName::Node {
+        println!("  mcp-execution-cli run <script>.mts");
+    }
     println!("\nNext steps:");
     println!("  1. Generate tools: mcp-execution-cli generate <server>");
     println!("  2. Configure servers in ~/.claude/mcp.json");
@@ -318,6 +312,10 @@ async fn check_files_executable() -> Result<Option<WalkReport>> {
 ///
 /// No-op on non-Unix platforms, since file permissions are not checked there.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unused_async,
+    reason = "the Unix version of this function awaits the directory walk"
+)]
 async fn check_files_executable() -> Result<Option<WalkReport>> {
     Ok(None)
 }

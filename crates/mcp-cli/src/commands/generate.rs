@@ -7,9 +7,10 @@
 //! 3. Saves files to `~/.claude/servers/{server-id}/` directory
 
 use super::common::{
-    ServerSource, ServersDir, derive_server_id_from_path_or_name, resolve_server_config,
+    ServerSource, ServersDir, SkillsDir, derive_server_id_from_path_or_name, resolve_server_config,
 };
 use crate::formatters::escape_display;
+use crate::runtime::policy::open_followed_file;
 use anyhow::{Context, Result};
 use mcp_execution_codegen::GeneratedCode;
 use mcp_execution_codegen::package::PackageGenerator;
@@ -102,7 +103,8 @@ fn format_size(bytes: usize) -> String {
 ///
 /// A server without tools yields a package without tools, so no stale tool file survives. After an
 /// export, a warning is logged when `~/.claude/mcp.json` has no usable entry for the server id,
-/// because `call` and `run` start the server only from that entry.
+/// because `call` and `run` start the server only from that entry. When the server lists no
+/// tools and `~/.claude/skills/{server-id}/SKILL.md` exists, a warning names that stale file.
 ///
 /// # Arguments
 ///
@@ -143,19 +145,12 @@ pub async fn run(
         .as_deref()
         .map(read_observed_tail)
         .transpose()?;
-    // Captured before `source` is consumed below: an id resolved from
-    // `--from-config` without a `--name` override is the one case
-    // `resolve_server_dir_name` isn't a redundant backstop for (see its doc
-    // comment) — `--name` always overrides `server_info.id`, so if it was
-    // given the id came from its own, already-validated value instead.
-    let id_from_unvalidated_config_key =
-        matches!(source, ServerSource::Config { .. }) && name.is_none();
+    let origin = ServerIdOrigin::of(&source, name.as_deref());
     let (server_id, server_config) = resolve_server_config(source)?;
 
     let override_id = name_override(name.as_deref())?;
     let target_id = override_id.clone().unwrap_or_else(|| server_id.clone());
-    let (base_dir, output_path) =
-        generated_location(&target_id, id_from_unvalidated_config_key, output_dir)?;
+    let (base_dir, output_path) = generated_location(&target_id, origin, output_dir)?;
     REPLACE_POLICY
         .check(&output_path)
         .map_err(|error| export_failure(error, "failed to inspect the output directory"))?;
@@ -224,12 +219,15 @@ const OBSERVED_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be opened, measured, or read.
+/// Returns an error if the file cannot be opened or read, or is not a regular file (a FIFO is
+/// refused instead of being waited on).
 fn read_observed_tail(path: &Path) -> Result<String> {
     let read_failed = || format!("failed to read observed shapes from {}", path.display());
-    let mut file = std::fs::File::open(path).with_context(read_failed)?;
-    let length = file.metadata().with_context(read_failed)?.len();
-    let start = length.saturating_sub(OBSERVED_TAIL_BYTES);
+    let (mut file, metadata) = open_followed_file(path)
+        .with_context(read_failed)?
+        .ok_or_else(|| anyhow::anyhow!("not a regular file"))
+        .with_context(read_failed)?;
+    let start = metadata.len().saturating_sub(OBSERVED_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))
         .with_context(read_failed)?;
     let mut bytes = Vec::new();
@@ -289,8 +287,8 @@ fn generate_code(
 /// own check, not in the user's input. It is **not** redundant for
 /// `--from-config` without a `--name` override — `get_mcp_server` is
 /// deliberately unvalidated (shared by commands that don't need a
-/// filesystem-safe id), so `is_from_unvalidated_config_key` being `true`
-/// means this is the *sole* enforcement point for that arm. Do not delete
+/// filesystem-safe id), so for [`ServerIdOrigin::ConfigKey`] this is the
+/// *sole* enforcement point. Do not delete
 /// this check on the theory that every arm upstream already covers it — that
 /// theory is false for `--from-config`, and removing it would silently
 /// reopen #311 for that specific case.
@@ -298,31 +296,27 @@ fn generate_code(
 /// # Errors
 ///
 /// Returns an error if `server_id` fails
-/// [`ServerSlug::new`](mcp_execution_core::ServerSlug::new). When
-/// `is_from_unvalidated_config_key` is `true`, the error names
+/// [`ServerSlug::new`](mcp_execution_core::ServerSlug::new). For
+/// [`ServerIdOrigin::ConfigKey`], the error names
 /// `~/.claude/mcp.json` and suggests the `--name` override (with a
 /// filesystem-safe slug derived from the offending id) as a fix, since the
 /// fault is the user's config, not this tool. Otherwise it is framed as an
 /// internal error, since reaching it would mean one of the other arms' own
 /// checks has a bug.
-fn resolve_server_dir_name(
-    server_id: &ServerId,
-    is_from_unvalidated_config_key: bool,
-) -> Result<String> {
+fn resolve_server_dir_name(server_id: &ServerId, origin: ServerIdOrigin) -> Result<String> {
     let server_dir_name = server_id.to_string();
-    ServerSlug::new(&server_dir_name).map_err(|source| {
-        if is_from_unvalidated_config_key {
+    ServerSlug::new(&server_dir_name).map_err(|source| match origin {
+        ServerIdOrigin::ConfigKey => {
             let suggested_name = derive_server_id_from_path_or_name(&server_dir_name);
             anyhow::anyhow!(
                 "server '{server_dir_name}' in ~/.claude/mcp.json is not a valid directory name \
                  ({source}); use --name {suggested_name} to override it"
             )
-        } else {
-            anyhow::Error::from(source).context(format!(
-                "internal error: resolved server id '{server_dir_name}' is not a valid \
-                 directory name"
-            ))
         }
+        ServerIdOrigin::DerivedOrNamed => anyhow::Error::from(source).context(format!(
+            "internal error: resolved server id '{server_dir_name}' is not a valid \
+             directory name"
+        )),
     })?;
     Ok(server_dir_name)
 }
@@ -352,6 +346,27 @@ pub fn name_override(name: Option<&str>) -> Result<Option<ServerId>> {
     .transpose()
 }
 
+/// Where a server id came from, which decides how an id that cannot name a directory is
+/// reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerIdOrigin {
+    /// A `~/.claude/mcp.json` key used as it is: nothing has validated it yet.
+    ConfigKey,
+    /// An id derived from the transport flags, or given with `--name`: already validated.
+    DerivedOrNamed,
+}
+
+impl ServerIdOrigin {
+    /// The origin of the id of `source`, when `--name` is `name`.
+    #[must_use]
+    pub const fn of(source: &ServerSource, name: Option<&str>) -> Self {
+        match (source, name) {
+            (ServerSource::Config { .. }, None) => Self::ConfigKey,
+            _ => Self::DerivedOrNamed,
+        }
+    }
+}
+
 /// Where `generate` writes the server `server_id`: the base directory and the server directory
 /// inside it. The single derivation shared with `drift`.
 ///
@@ -361,10 +376,10 @@ pub fn name_override(name: Option<&str>) -> Result<Option<ServerId>> {
 /// base directory cannot be resolved.
 pub fn generated_location(
     server_id: &ServerId,
-    is_from_unvalidated_config_key: bool,
+    origin: ServerIdOrigin,
     output_dir: Option<PathBuf>,
 ) -> Result<(ServersDir, PathBuf)> {
-    let dir_name = resolve_server_dir_name(server_id, is_from_unvalidated_config_key)?;
+    let dir_name = resolve_server_dir_name(server_id, origin)?;
     let base_dir = ServersDir::resolve(output_dir)?;
     let server_dir = base_dir.as_path().join(dir_name);
     Ok((base_dir, server_dir))
@@ -513,8 +528,30 @@ fn render_success(
     {
         warn!("{warning}");
     }
+    if let Some(warning) = stale_skill_warning(server_info) {
+        warn!("{warning}");
+    }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// The warning for a skill written earlier for a server that now lists no tools: it still names
+/// them, and `skill` cannot rewrite it from an empty package.
+fn stale_skill_warning(server_info: &ServerInfo) -> Option<String> {
+    if !server_info.tools.is_empty() {
+        return None;
+    }
+    let skill_file = SkillsDir::resolve(None)
+        .ok()?
+        .skill(&server_info.id)
+        .join("SKILL.md");
+    skill_file.exists().then(|| {
+        format!(
+            "the skill file {} is stale: it may still name tools that the server no longer \
+             lists; delete it",
+            skill_file.display()
+        )
+    })
 }
 
 /// Renders a [`GenerationResult`] for the given `output_format`.
@@ -774,6 +811,30 @@ mod tests {
         assert!(tail.lines().all(|l| l == "newest" || l == "x".repeat(99)));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_read_observed_tail_refuses_a_fifo_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("shapes");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(read_observed_tail(&fifo)));
+        let error = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening a FIFO blocked")
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+    }
+
     #[test]
     fn test_read_observed_tail_reports_a_missing_file() {
         let error = read_observed_tail(Path::new("/nonexistent/observed.jsonl")).unwrap_err();
@@ -879,17 +940,13 @@ mod tests {
         let fake_output_path = Path::new("/tmp/dry-run-test-should-not-exist-abc123");
         let output_path = fake_output_path.join(&server_dir_name);
 
-        let files: Vec<FilePreview> = generated_code
-            .files
-            .iter()
-            .map(|f| FilePreview {
-                path: format!("{}/{}", server_dir_name, f.path),
-                size: f.content.len(),
-            })
-            .collect();
+        let mut files = generated_code.files.iter().map(|f| FilePreview {
+            path: format!("{}/{}", server_dir_name, f.path),
+            size: f.content.len(),
+        });
 
         // Verify metadata collected correctly
-        assert!(!files.is_empty());
+        assert!(files.next().is_some());
 
         // Verify nothing was written to disk
         assert!(
@@ -1005,9 +1062,34 @@ mod tests {
     fn test_resolve_server_dir_name_accepts_valid_id() {
         let server_info = create_mock_server_info();
         assert_eq!(
-            resolve_server_dir_name(&server_info.id, false).unwrap(),
+            resolve_server_dir_name(&server_info.id, ServerIdOrigin::DerivedOrNamed).unwrap(),
             "test-server"
         );
+    }
+
+    #[test]
+    fn test_only_an_unnamed_config_source_has_an_unvalidated_id() {
+        let config = ServerSource::Config {
+            name: "github".to_string(),
+        };
+        let flags = ServerSource::Flags {
+            transport: crate::commands::common::TransportArgs::Stdio {
+                command: "server".to_string(),
+                args: Vec::new(),
+                env: Vec::new(),
+                cwd: None,
+            },
+            connect_timeout_secs: None,
+            discover_timeout_secs: None,
+        };
+
+        assert_eq!(ServerIdOrigin::of(&config, None), ServerIdOrigin::ConfigKey);
+        for (source, name) in [(&config, Some("x")), (&flags, None), (&flags, Some("x"))] {
+            assert_eq!(
+                ServerIdOrigin::of(source, name),
+                ServerIdOrigin::DerivedOrNamed
+            );
+        }
     }
 
     #[test]
@@ -1036,7 +1118,7 @@ mod tests {
             let mut server_info = create_mock_server_info();
             server_info.id = ServerId::new(bad_id).unwrap();
 
-            let result = resolve_server_dir_name(&server_info.id, false);
+            let result = resolve_server_dir_name(&server_info.id, ServerIdOrigin::DerivedOrNamed);
             assert!(result.is_err(), "expected id {bad_id:?} to be rejected");
         }
     }
@@ -1051,7 +1133,8 @@ mod tests {
         let mut server_info = create_mock_server_info();
         server_info.id = ServerId::new("UPPER_CASE").unwrap();
 
-        let err = resolve_server_dir_name(&server_info.id, false).unwrap_err();
+        let err =
+            resolve_server_dir_name(&server_info.id, ServerIdOrigin::DerivedOrNamed).unwrap_err();
         let err_msg = err.to_string();
         assert!(err_msg.contains("internal error"), "got: {err_msg}");
         assert!(!err_msg.contains("mcp.json"), "got: {err_msg}");
@@ -1067,7 +1150,7 @@ mod tests {
         let mut server_info = create_mock_server_info();
         server_info.id = ServerId::new("claude_ai_Gmail").unwrap();
 
-        let err = resolve_server_dir_name(&server_info.id, true).unwrap_err();
+        let err = resolve_server_dir_name(&server_info.id, ServerIdOrigin::ConfigKey).unwrap_err();
         let err_msg = err.to_string();
         assert!(err_msg.contains("mcp.json"), "got: {err_msg}");
         assert!(err_msg.contains("--name claude-ai-gmail"), "got: {err_msg}");

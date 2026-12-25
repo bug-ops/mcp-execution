@@ -334,7 +334,7 @@ async fn show_server_info(server: String, output_format: OutputFormat) -> Result
             crate::formatters::emit(&server_info, output_format, ExitCode::SUCCESS)
         }
         Err(e) => {
-            let message = escape_error_text(&e.to_string());
+            let message = error_chain(&e.into());
             warn!("Failed to introspect server '{}': {}", server, message);
 
             crate::formatters::emit(

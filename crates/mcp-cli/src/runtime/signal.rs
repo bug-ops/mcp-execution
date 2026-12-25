@@ -6,8 +6,11 @@
 
 use std::fmt;
 use std::future::pending;
+use std::io;
+use std::time::Duration;
 
 use mcp_execution_core::cli::ExitCode;
+use tokio::sync::oneshot;
 
 /// A signal that asked the runner to stop.
 ///
@@ -315,6 +318,56 @@ impl Termination {
     pub(crate) async fn recv(&mut self) -> RunnerSignal {
         self.0.recv().await
     }
+
+    /// Hands the subscription to a thread with a runtime of its own, so that the signal arrives,
+    /// and `grace` elapses, even while a blocking write holds every worker of the caller's runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or the thread cannot be started.
+    pub(crate) fn watch(mut self, grace: Duration) -> io::Result<Watch> {
+        let (mut send_signal, signalled) = oneshot::channel();
+        let (send_overdue, overdue) = oneshot::channel::<()>();
+        spawn_signal_thread(async move {
+            let signal = tokio::select! {
+                signal = self.recv() => signal,
+                () = send_signal.closed() => return,
+            };
+            if send_signal.send(signal).is_ok() {
+                tokio::time::sleep(grace).await;
+            }
+            drop(send_overdue);
+        })?;
+        Ok(Watch { signalled, overdue })
+    }
+}
+
+/// Runs `wait` on a new thread with a runtime of its own.
+fn spawn_signal_thread(wait: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
+    let (hand_over, handed_over) = std::sync::mpsc::channel::<tokio::runtime::Runtime>();
+    // The thread comes first: a runtime dropped here, in an async context, would panic.
+    std::thread::Builder::new()
+        .name("signals".to_string())
+        .spawn(move || {
+            if let Ok(runtime) = handed_over.recv() {
+                runtime.block_on(wait);
+            }
+        })?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    hand_over
+        .send(runtime)
+        .map_err(|_| io::Error::other("the signal thread has ended"))
+}
+
+/// A [`Termination`] watched from its own thread.
+#[derive(Debug)]
+pub(crate) struct Watch {
+    /// The first signal.
+    pub(crate) signalled: oneshot::Receiver<RunnerSignal>,
+    /// Resolves once the grace period after that signal is over.
+    pub(crate) overdue: oneshot::Receiver<()>,
 }
 
 /// Sends `signal` (for example `TERM`) to this process, which an installed [`Termination`] turns

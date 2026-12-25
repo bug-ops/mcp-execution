@@ -42,6 +42,7 @@
 //! ```
 
 #![warn(missing_docs, missing_debug_implementations)]
+#![forbid(unsafe_code)]
 
 mod codec;
 mod session;

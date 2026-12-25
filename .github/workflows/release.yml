@@ -96,10 +96,6 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-    env:
-      # A clean Windows system has no Visual C++ redistributable.
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
-      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     strategy:
       fail-fast: false
       matrix:
@@ -165,24 +161,19 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/build-linux-release.sh ${{ matrix.target }}
 
+      # The script sets the static Visual C++ runtime and checks it.
+      - name: Build release (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: .github/scripts/build-windows-release.sh ${{ matrix.target }}
+
       - name: Build release (CLI)
-        if: runner.os != 'Linux'
+        if: runner.os == 'macOS'
         run: cargo build --locked --release --target ${{ matrix.target }} --package mcp-execution-cli
 
       - name: Build release (MCP Server)
-        if: runner.os != 'Linux'
+        if: runner.os == 'macOS'
         run: cargo build --locked --release --target ${{ matrix.target }} --package mcp-execution-server
-
-      - name: Check the Visual C++ runtime is linked statically
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          for binary in ${{ matrix.cli_artifact }} ${{ matrix.server_artifact }}; do
-            if grep -aqi 'vcruntime140' "target/${{ matrix.target }}/release/$binary"; then
-              echo "::error::$binary imports the Visual C++ runtime"
-              exit 1
-            fi
-          done
 
       - name: Strip binaries (macOS)
         if: runner.os == 'macOS'

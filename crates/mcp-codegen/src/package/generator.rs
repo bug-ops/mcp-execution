@@ -48,7 +48,10 @@ use mcp_execution_core::metadata::{
     METADATA_SCHEMA_VERSION, ServerMetadata, ToolMetadata,
 };
 use mcp_execution_core::provenance::{GenerationProvenance, ToolDigestEntry, ToolEntryDigest};
-use mcp_execution_core::{Error, Result, ServerConfig, counted, is_reserved_device_name};
+use mcp_execution_core::{
+    Error, Result, ServerConfig, UNCATEGORIZED, compare_categories, counted,
+    is_reserved_device_name,
+};
 use mcp_execution_introspector::{
     MAX_SERVER_NAME_LEN, MAX_SERVER_VERSION_LEN, ServerInfo, ToolInfo,
 };
@@ -886,7 +889,7 @@ impl PackageGenerator<'_> {
                 let cat_name = tool
                     .category
                     .clone()
-                    .unwrap_or_else(|| "uncategorized".to_string());
+                    .unwrap_or_else(|| UNCATEGORIZED.to_string());
                 groups.entry(cat_name).or_default().push(tool.clone());
             }
 
@@ -895,16 +898,7 @@ impl PackageGenerator<'_> {
                 .map(|(name, tools)| CategoryInfo { name, tools })
                 .collect();
 
-            // Sort categories alphabetically, but keep "uncategorized" last
-            result.sort_by(|a, b| {
-                if a.name == "uncategorized" {
-                    std::cmp::Ordering::Greater
-                } else if b.name == "uncategorized" {
-                    std::cmp::Ordering::Less
-                } else {
-                    a.name.cmp(&b.name)
-                }
-            });
+            result.sort_by(|a, b| compare_categories(&a.name, &b.name));
 
             result
         });
@@ -1255,6 +1249,11 @@ const RESERVED_WORDS: &[&str] = &[
     "yield",
 ];
 
+/// Identifiers that are legal JavaScript but must not be exported by `index.ts`: a module
+/// namespace with a `then` export is a thenable, so `await import(...)` would call the tool
+/// instead of resolving to the module. Checked case-sensitively, like [`RESERVED_WORDS`].
+const RESERVED_EXPORT_NAMES: &[&str] = &["then"];
+
 /// Output filenames (without extension) that [`PackageGenerator`] itself always emits
 /// alongside per-tool files, regardless of the introspected tool list. Seeded into
 /// [`resolve_typescript_names`]'s case-insensitive `used_lower` collision set (unlike
@@ -1309,10 +1308,12 @@ fn resolve_typescript_names(tools: &[ToolInfo]) -> Vec<String> {
     resolved
 }
 
-/// Disambiguates `base` against reserved JS/TS words, Windows device names and `used_lower`,
+/// Disambiguates `base` against reserved JS/TS words, reserved export names, Windows device
+/// names and `used_lower`,
 /// appending a numeric suffix (`_2`, `_3`, ...) — mirroring [`disambiguate_identifier`]'s suffix
 /// scheme — until a candidate is found that is neither an exact (case-sensitive) match for a
-/// [`RESERVED_WORDS`] entry, nor a device name, nor a case-insensitive match in `used_lower`. The
+/// [`RESERVED_WORDS`] or [`RESERVED_EXPORT_NAMES`] entry, nor a device name, nor a
+/// case-insensitive match in `used_lower`. The
 /// winning candidate's lowercased form is then reserved in `used_lower`. The returned identifier
 /// preserves `base`'s original casing; only the collision *checks* fold or preserve case (see
 /// [`resolve_typescript_names`] for why the two checks differ).
@@ -1326,8 +1327,9 @@ fn disambiguate_output_filename(base: &str, used_lower: &mut HashSet<String>) ->
     let mut candidate = base.to_string();
     let mut suffix = 2;
     loop {
-        let is_reserved =
-            RESERVED_WORDS.contains(&candidate.as_str()) || is_reserved_device_name(&candidate);
+        let is_reserved = RESERVED_WORDS.contains(&candidate.as_str())
+            || RESERVED_EXPORT_NAMES.contains(&candidate.as_str())
+            || is_reserved_device_name(&candidate);
         if !is_reserved && used_lower.insert(candidate.to_ascii_lowercase()) {
             return candidate;
         }
@@ -2820,6 +2822,32 @@ mod tests {
                 .content
                 .contains("export async function delete_2(")
         );
+    }
+
+    #[test]
+    fn test_tool_named_then_is_not_exported_as_a_thenable() {
+        let generator = PackageGenerator::new().unwrap();
+        let mut server_info = create_test_server_info();
+        server_info.tools = ["then", "then_", "Then"]
+            .into_iter()
+            .map(|name| {
+                ToolInfo::new(
+                    ToolName::new(name).unwrap(),
+                    "Chain something".to_string(),
+                    json!({}),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            resolve_typescript_names(&server_info.tools),
+            vec!["then_2", "then_3", "Then"]
+        );
+
+        let code = generator.generate(&server_info, &test_config()).unwrap();
+        let index = code.files.iter().find(|f| f.path == "index.ts").unwrap();
+        assert!(!index.content.contains("export { then,"));
+        assert!(index.content.contains("export { then_2,"));
     }
 
     #[test]

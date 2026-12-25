@@ -338,7 +338,7 @@ pub struct GeneratedServerInfo {
     /// Server identifier, which is also the server's directory name
     pub id: ServerSlug,
 
-    /// Number of tool files (excluding `index.ts` and files starting with `_`)
+    /// Number of tool files (excluding `index.ts` and `catalog.ts`)
     pub tool_count: usize,
 
     /// When the package was generated, as recorded in its `_meta.json`; `None` when that file is

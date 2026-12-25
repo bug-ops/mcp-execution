@@ -40,6 +40,7 @@
 //! ```
 
 #![warn(missing_docs, missing_debug_implementations)]
+#![forbid(unsafe_code)]
 
 // Core modules (always available)
 pub mod common;

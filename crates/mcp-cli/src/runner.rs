@@ -2,9 +2,11 @@
 //!
 //! Contains the main command execution loop and logging initialization.
 
-use std::io::{self, Write};
+use std::future::Future;
+use std::io::{self, IsTerminal as _, Write};
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use mcp_execution_core::Error as CoreError;
 use mcp_execution_core::HomeDirError;
 use mcp_execution_core::cli::{
@@ -18,6 +20,10 @@ use crate::cli::{Commands, LogProfile};
 use crate::commands;
 use crate::commands::common::ServerSource;
 use crate::formatters::escape_error_text;
+use crate::runtime::signal::{Termination, Watch};
+
+/// How long an interrupted command gets to be dropped before the process exits anyway.
+const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 /// [`Write`] wrapper that redacts embedded secrets out of each buffer before forwarding it to the
 /// inner sink.
@@ -83,6 +89,8 @@ fn log_filter(
 /// or invalid environment value falls back to text with a `WARN`-level log line (never echoing
 /// the rejected raw value — see the project's log-injection hardening for this switch).
 ///
+/// Color codes are written only when stderr is a terminal, and never when `NO_COLOR` is set.
+///
 /// The [`RmcpLogCap`] filter is applied on top of the base filter, which caps `rmcp`'s own
 /// `tracing` targets without raising them -- see that type's doc comment for why.
 ///
@@ -111,7 +119,12 @@ pub fn init_logging(
         ..
     } = LogFormat::from_flag_and_env(log_format);
 
-    let fmt_layer = tracing_subscriber::fmt::layer().with_writer(|| RedactingWriter(io::stderr()));
+    let mut fmt_layer =
+        tracing_subscriber::fmt::layer().with_writer(|| RedactingWriter(io::stderr()));
+    // Only ever turned off: the default already honours `NO_COLOR`, which `true` would override.
+    if !io::stderr().is_terminal() {
+        fmt_layer = fmt_layer.with_ansi(false);
+    }
     let layer = match format {
         LogFormat::Json => fmt_layer.json().boxed(),
         _ => fmt_layer.boxed(),
@@ -139,6 +152,9 @@ pub fn init_logging(
 /// turn the result into a process exit code without falling back to anyhow's
 /// default behavior of collapsing every `Err` to exit code 1.
 ///
+/// SIGINT and SIGTERM (on Unix also SIGHUP and SIGQUIT) stop a command that can start a server:
+/// it is dropped, which kills its stdio servers, and the exit code is `128 + signal number`.
+///
 /// # Arguments
 ///
 /// * `command` - The parsed CLI command to execute
@@ -151,11 +167,67 @@ pub fn init_logging(
 /// of using `Result` consistently across command handlers.
 pub async fn execute_command(command: Commands, output_format: OutputFormat) -> Result<ExitCode> {
     crate::runtime::signal::reset_inherited_child_disposition();
+    let stop_here = runner_handles_signals(&command);
     // Boxed so the large per-command futures are not inlined into every caller (`large_futures`).
-    Ok(match Box::pin(dispatch(command, output_format)).await {
+    let dispatched = Box::pin(dispatch(command, output_format));
+    let outcome = if stop_here {
+        stop_on_signal(dispatched).await
+    } else {
+        dispatched.await
+    };
+    Ok(match outcome {
         Ok(code) => code,
         Err(err) => report_and_classify(&err),
     })
+}
+
+/// Whether `command` can start a server and has no signal handling of its own.
+const fn runner_handles_signals(command: &Commands) -> bool {
+    match command {
+        Commands::Introspect { .. }
+        | Commands::Generate { .. }
+        | Commands::Server { .. }
+        | Commands::Call(_)
+        | Commands::Drift(_) => true,
+        // `run`, `setup` and `helper` subscribe themselves. The rest start no server, so the
+        // signals keep their default effect.
+        Commands::Run(_)
+        | Commands::Helper
+        | Commands::Setup
+        | Commands::Skill { .. }
+        | Commands::Completions { .. }
+        | Commands::Scripts { .. }
+        | Commands::Stats(_)
+        | Commands::Catalog(_) => false,
+    }
+}
+
+/// Runs `command` until it ends or a termination signal arrives, which drops it.
+async fn stop_on_signal(
+    command: impl Future<Output = Result<ExitCode>> + Send + 'static,
+) -> Result<ExitCode> {
+    let Watch { signalled, overdue } = Termination::install()
+        .watch(CANCEL_GRACE)
+        .context("cannot watch for termination signals")?;
+    // A task of its own: a command blocked in a write then holds a worker, not this thread.
+    let mut running = tokio::spawn(command);
+    tokio::select! {
+        biased;
+        // Nothing is logged here: the blocked write may hold the lock of standard error.
+        Ok(signal) = signalled => {
+            running.abort();
+            // A blocked command never finishes; it is abandoned when the grace is over.
+            tokio::select! {
+                _ = running => {}
+                _ = overdue => {}
+            }
+            Ok(signal.exit_code())
+        }
+        joined = &mut running => match joined {
+            Ok(result) => result,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        },
+    }
 }
 
 /// Routes `command` to its handler and returns the handler's result unclassified.

@@ -29,11 +29,14 @@
 //! ```
 
 #![warn(missing_docs, missing_debug_implementations)]
+#![forbid(unsafe_code)]
 
 mod bounded_read;
+mod category;
 mod command;
 mod confinement;
 mod error;
+mod hex;
 mod home;
 mod path;
 mod redact;
@@ -53,6 +56,12 @@ pub use bounded_read::{BoundedBytes, read_bounded};
 
 #[doc(hidden)]
 pub use wording::counted;
+
+#[doc(hidden)]
+pub use category::{UNCATEGORIZED, compare_categories};
+
+#[doc(hidden)]
+pub use hex::lower_hex;
 
 // Re-export error types
 pub use error::{Error, ResourceKind, Result};

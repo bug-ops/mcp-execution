@@ -41,7 +41,7 @@ pub use builder::FilesBuilder;
 pub use filesystem::{ExportOptions, FileSystem, ReplacePolicy};
 pub use types::{FileEntry, FilePath, FilesError, FilesResourceKind, Result};
 
-pub struct FilePath(String); // validated: absolute ('/'-prefixed), no "..", no empty/"." components, Unix-style on all platforms
+pub struct FilePath(String); // validated: absolute ('/'-prefixed), no ".." component, no empty/"." components, Unix-style on all platforms
 impl FilePath {
     pub fn new(path: impl AsRef<Path>) -> Result<Self>;
     pub fn as_path(&self) -> &Path;
@@ -115,8 +115,9 @@ disk target supplied later to `export_to_filesystem`).
 ## 4. `FilePath` Validation Rules
 
 Rejects (as `FilesError::PathNotAbsolute` or `InvalidPathComponent`):
-not starting with `/`; containing `..`; an empty component (doubled `//` or
-trailing `/`); a bare `.` component. The **root path `/` itself** is valid
+not starting with `/`; a `..` component (a name such as `notes..draft.ts` is accepted, #818); an empty component (doubled `//` or
+trailing `/`); a bare `.` component; on Windows, a name it does not allow: a component with a `:`, or one ending in a
+dot or a space. The **root path `/` itself** is valid
 (no components to check). This validation exists specifically to close a
 real bug (issue referenced in tests): an empty top-level component from
 `"//x.ts"` used to make `base.join("")` resolve to `base` itself, letting a

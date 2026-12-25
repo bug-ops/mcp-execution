@@ -62,6 +62,7 @@ unused_lifetimes = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+allow_attributes_without_reason = "deny"
 cargo = { level = "deny", priority = -1 }
 cargo_common_metadata = { level = "allow", priority = 10 }             # All crates already carry complete metadata; kept as a guard for newly added crates
 expect_used = "deny"

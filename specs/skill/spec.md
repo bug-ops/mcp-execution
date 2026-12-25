@@ -111,9 +111,10 @@ pub enum SkillDescriptionError { Empty, TooLong { len: usize, limit: usize } } /
 pub struct ServersDirText(String); // a custom servers directory a skill can name verbatim (#715), section 6
 impl ServersDirText {
     pub fn new(dir: &Path) -> Result<Self, ServersDirTextError>; // no filesystem access
+    pub fn resolve(dir: &Path) -> Result<Self, ServersDirTextError>; // std::path::absolute, then new (#828)
     pub fn as_str(&self) -> &str; // exactly the given path
 }
-pub enum ServersDirTextError { NotAbsolute, NotPlainText } // #[non_exhaustive]
+pub enum ServersDirTextError { NotAbsolute, Unresolvable, NotPlainText } // #[non_exhaustive]
 
 pub fn render_skill_md(context: &GenerateSkillResult, catalog: CatalogInsertion) -> Result<String, TemplateError>;
 pub enum CatalogInsertion { Static, AtLoad } // #[non_exhaustive], section 6
@@ -714,7 +715,9 @@ defends error text that can be LLM-facing (issue #461).
 `ScanError`: `Io`, `DirectoryNotFound`, `MissingMetadata`, `MetadataEscapesDirectory` (#483, #618: a sidecar that is not a regular file),
 `MetadataParse`, `UnsupportedSchema { found, expected }`, `TooManyFiles`, `FileTooLarge`,
 `StaleMetadata`. `UnsupportedSchema`'s message carries "re-run 'generate' to regenerate this
-server" guidance, matching its sibling `StaleMetadata` (issue #468).
+server" guidance, matching its sibling `StaleMetadata` (issue #468). `MetadataParse`'s message names only the
+sidecar; the parse error is its `source` and is not repeated in `Display`, so a caller that shows one line walks the
+chain, as the server's `generate_skill` does.
 
 `SkillMetadataError`: `MissingFrontmatter`, `FrontmatterTooLarge`,
 `InvalidYaml`, `MissingField`, `NameTooLong { len, limit }` (issue #419 — `name` exceeded
@@ -730,7 +733,7 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 `InvalidPath`, `ServerIdIsSymlink`, `Escape`, `NotADirectory`, `NotAFile`,
 `CreateDir`, `Io`.
 
-`ServersDirTextError`: `NotAbsolute`, `NotPlainText` (§6); neither message carries the path.
+`ServersDirTextError`: `NotAbsolute`, `Unresolvable`, `NotPlainText` (§6); no message carries the path.
 
 `SkillDescriptionError`: `Empty`, `TooLong { len, limit }` (§2); neither carries the text.
 

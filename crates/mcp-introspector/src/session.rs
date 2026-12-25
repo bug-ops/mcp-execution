@@ -219,7 +219,8 @@ pub enum ToolCallOutcome {
 /// A live connection to one MCP server.
 ///
 /// Opened by [`Introspector::connect`]. A stdio session owns its child process; [`close`](Self::close)
-/// kills it and `Drop` is the backstop.
+/// kills it and `Drop` is the backstop. [`close_with_exit_grace`](Self::close_with_exit_grace) lets
+/// the server exit on its own first.
 ///
 /// # Examples
 ///
@@ -349,11 +350,30 @@ impl Session {
     /// session.close().await;
     /// # }
     /// ```
-    pub async fn close(mut self) {
+    pub async fn close(self) {
+        self.close_with_exit_grace(Duration::ZERO).await;
+    }
+
+    /// Closes the session like [`close`](Self::close), but gives a child process up to `grace` to
+    /// exit on its own, so it can clean up after its input is closed. A child still running then
+    /// is killed.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use mcp_execution_introspector::Session;
+    /// # use std::time::Duration;
+    /// # async fn example(session: Session) {
+    /// session.close_with_exit_grace(Duration::from_secs(1)).await;
+    /// # }
+    /// ```
+    pub async fn close_with_exit_grace(mut self, grace: Duration) {
         if let Err(error) = self.client.close_with_timeout(CLOSE_GRACE).await {
             tracing::warn!(server = %self.server_id, %error, "MCP client task ended abnormally");
         }
         if let Some(mut child) = self.child.take()
+            && (grace.is_zero()
+                || !matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))))
             && let Err(error) = child.kill().await
         {
             tracing::warn!(server = %self.server_id, %error, "failed to terminate MCP server process");

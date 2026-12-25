@@ -472,11 +472,11 @@ pub enum MetadataReadError {
     },
 
     /// The sidecar could not be read.
-    #[error("metadata sidecar is unreadable: {0}")]
+    #[error("metadata sidecar is unreadable")]
     Unreadable(#[source] io::Error),
 
     /// The sidecar is not valid JSON of the expected shape.
-    #[error("metadata sidecar is malformed: {0}")]
+    #[error("metadata sidecar is malformed")]
     Malformed(#[source] serde_json::Error),
 
     /// The sidecar was written with a different schema version.
@@ -587,7 +587,8 @@ fn read_error(error: io::Error) -> MetadataReadError {
 #[cfg(test)]
 mod tests {
     use super::{
-        METADATA_SCHEMA_VERSION, ParameterMetadata, ResultTypeOrigin, ServerMetadata, ToolMetadata,
+        METADATA_SCHEMA_VERSION, MetadataReadError, ParameterMetadata, ResultTypeOrigin,
+        ServerMetadata, ToolMetadata,
     };
     use crate::provenance::GenerationProvenance;
     use crate::{ServerConfig, ServerId, ToolName};
@@ -759,5 +760,30 @@ mod tests {
 
         let result: Result<ServerMetadata, _> = serde_json::from_str(json);
         assert!(result.is_err());
+    }
+
+    fn assert_cause_reported_once(error: &MetadataReadError, detail: &str) {
+        use std::error::Error as _;
+
+        assert!(!error.to_string().contains(detail), "{error}");
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some(detail)
+        );
+    }
+
+    #[test]
+    fn a_malformed_sidecar_reports_its_cause_once() {
+        let cause = serde_json::from_str::<ServerMetadata>("{").unwrap_err();
+        let detail = cause.to_string();
+
+        assert_cause_reported_once(&MetadataReadError::Malformed(cause), &detail);
+    }
+
+    #[test]
+    fn an_unreadable_sidecar_reports_its_cause_once() {
+        let cause = std::io::Error::other("disk failure");
+
+        assert_cause_reported_once(&MetadataReadError::Unreadable(cause), "disk failure");
     }
 }

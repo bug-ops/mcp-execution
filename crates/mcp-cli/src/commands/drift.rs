@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::common::{
     ServerSource, SkillsDir, read_generated_metadata_async, resolve_server_config,
 };
-use super::generate::{generated_location, name_override};
+use super::generate::{ServerIdOrigin, generated_location, name_override};
 use crate::cli::ServerFlags;
 
 /// Largest number of tool names printed per list; the rest is reported as "and N more".
@@ -298,11 +298,10 @@ pub async fn run(args: DriftArgs, format: OutputFormat) -> Result<ExitCode> {
     } = args;
     let override_id = name_override(name.as_deref())?;
     let source = ServerSource::try_from(flags)?;
-    let from_unvalidated_config_key =
-        matches!(source, ServerSource::Config { .. }) && override_id.is_none();
+    let origin = ServerIdOrigin::of(&source, name.as_deref());
     let (server_id, config) = resolve_server_config(source)?;
     let skill_id = override_id.unwrap_or_else(|| server_id.clone());
-    let (_, server_dir) = generated_location(&skill_id, from_unvalidated_config_key, servers_dir)?;
+    let (_, server_dir) = generated_location(&skill_id, origin, servers_dir)?;
     let recorded = read_generated_metadata_async(server_dir, &skill_id).await?;
 
     let Discovery { info, hints, .. } = Introspector::new()

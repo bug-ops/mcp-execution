@@ -73,6 +73,7 @@
 //! ```
 
 #![warn(missing_docs, missing_debug_implementations)]
+#![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod builder;

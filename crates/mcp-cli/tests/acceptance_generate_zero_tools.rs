@@ -56,3 +56,25 @@ fn generate_warns_when_mcp_json_has_no_entry_for_the_server() {
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert!(!out.stderr.contains("mcpServers"), "{}", out.stderr);
 }
+
+#[test]
+fn a_server_without_tools_names_the_skill_file_that_is_now_stale() {
+    let sb = Sandbox::new();
+    for args in [
+        ["generate", "--from-config", SERVER],
+        ["skill", "--server", SERVER],
+    ] {
+        let out = sb.cli(&args);
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert!(!out.stderr.contains("stale"), "{}", out.stderr);
+    }
+
+    let mut entry = sb.fixture_entry();
+    entry["env"]["MCP_FIXTURE_NO_TOOLS"] = json!("1");
+    sb.write_mcp_json(&json!({ SERVER: entry }));
+
+    let out = sb.cli(&["generate", "--from-config", SERVER]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stderr.contains("stale"), "{}", out.stderr);
+    assert!(out.stderr.contains("SKILL.md"), "{}", out.stderr);
+}

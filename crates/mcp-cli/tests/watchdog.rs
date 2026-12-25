@@ -26,3 +26,11 @@ fn the_watchdog_kills_the_hung_child_before_failing() {
     let pid = wait_for_pid(&pid_file, Duration::ZERO, "the child never started");
     assert_gone(pid, Duration::from_secs(5), "the hung child");
 }
+
+#[test]
+#[should_panic(expected = "output still open")]
+fn the_watchdog_fails_when_a_grandchild_holds_the_output_pipes() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 20 &"]);
+    run_with_watchdog(&mut cmd, None, Duration::from_secs(2));
+}

@@ -4,6 +4,9 @@
 //! SDK for other MCP servers. Claude provides categorization
 //! intelligence through natural language understanding.
 //!
+//! SIGINT and SIGTERM (Unix) drop the requests in flight, which kills the servers they are
+//! introspecting, and exit 130 or 143.
+//!
 //! # Usage
 //!
 //! Run the server via stdio transport:
@@ -24,13 +27,13 @@
 //! }
 //! ```
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::Parser;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
 use mcp_execution_core::cli::{
-    LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap,
+    ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap,
 };
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
 use mcp_execution_introspector::{DecodedFrame, RecoveringCodec};
@@ -43,10 +46,15 @@ use rmcp::transport::async_rw::{JsonRpcMessageCodec, JsonRpcMessageCodecError};
 use rmcp::transport::stdio;
 use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
+use std::io::IsTerminal as _;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 use tokio::io::AsyncRead;
+#[cfg(unix)]
+use tokio::sync::oneshot;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::PollSemaphore;
@@ -366,9 +374,106 @@ fn keep_children_waitable() -> Option<tokio::signal::unix::Signal> {
         .ok()
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long requests in flight get to be dropped after a termination signal.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
+/// Why the server stopped serving.
+#[derive(Debug)]
+enum Stopped {
+    /// The client closed the connection.
+    Disconnected,
+    /// A termination signal arrived; the value is the exit code it stands for.
+    Signalled(ExitCode),
+}
+
+/// Subscribes to SIGINT and SIGTERM and returns a future resolving to the exit code of the first.
+///
+/// # Errors
+///
+/// Returns an error when a handler cannot be registered or their thread cannot be started.
+// Unlike `run`, a SIGINT ignored at startup is not left ignored: querying the inherited
+// disposition needs `unsafe`, and #802 asks that SIGINT stop the server and its children.
+#[cfg(unix)]
+fn termination_signal() -> Result<impl Future<Output = ExitCode>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt()).context("cannot listen for SIGINT")?;
+    let mut terminate = signal(SignalKind::terminate()).context("cannot listen for SIGTERM")?;
+    let (send, received) = oneshot::channel();
+    // A thread of their own: a log write to a standard error nobody reads can hold every worker,
+    // and the signal must arrive all the same.
+    spawn_signal_thread(async move {
+        let code = tokio::select! {
+            Some(()) = interrupt.recv() => ExitCode::INTERRUPTED,
+            Some(()) = terminate.recv() => ExitCode::TERMINATED,
+            else => std::future::pending().await,
+        };
+        if send.send(code).is_err() {
+            tracing::debug!("the server had already stopped");
+        }
+    })
+    .context("cannot start the signal thread")?;
+    Ok(async move {
+        match received.await {
+            Ok(code) => code,
+            Err(_) => std::future::pending().await,
+        }
+    })
+}
+
+/// Runs `wait` on a new thread with a runtime of its own.
+///
+/// # Errors
+///
+/// Returns an error when the thread or the runtime cannot be started.
+#[cfg(unix)]
+fn spawn_signal_thread(wait: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
+    let (hand_over, handed_over) = std::sync::mpsc::channel::<tokio::runtime::Runtime>();
+    // The thread comes first: a runtime dropped here, in an async context, would panic.
+    std::thread::Builder::new()
+        .name("signals".to_string())
+        .spawn(move || {
+            if let Ok(runtime) = handed_over.recv() {
+                runtime.block_on(wait);
+            }
+        })?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    hand_over
+        .send(runtime)
+        .map_err(|_| std::io::Error::other("the signal thread has ended"))
+}
+
+/// Never resolves: a Windows console event reaches the introspected servers itself.
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the Unix version"
+)]
+fn termination_signal() -> Result<impl Future<Output = ExitCode>> {
+    Ok(std::future::pending())
+}
+
+fn main() -> Result<()> {
     let args = ServerArgs::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?;
+    match runtime.block_on(run(args))? {
+        Stopped::Disconnected => Ok(()),
+        Stopped::Signalled(code) => {
+            // Drops every request in flight and with it the servers it spawned. The bound is
+            // needed because the blocked read of standard input never returns.
+            runtime.shutdown_timeout(SHUTDOWN_GRACE);
+            std::process::exit(code.as_i32());
+        }
+    }
+}
+
+/// Serves MCP over stdio until the client disconnects or a termination signal arrives.
+async fn run(args: ServerArgs) -> Result<Stopped> {
     let LogFormatChoice {
         format: log_format,
         rejected_env_value,
@@ -376,9 +481,13 @@ async fn main() -> Result<()> {
     } = LogFormat::from_flag_and_env(args.log_format);
 
     // Initialize logging to stderr (stdout is for MCP protocol)
-    let fmt_layer = tracing_subscriber::fmt::layer()
+    let mut fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_target(true);
+    // Only ever turned off: the default already honours `NO_COLOR`, which `true` would override.
+    if !std::io::stderr().is_terminal() {
+        fmt_layer = fmt_layer.with_ansi(false);
+    }
     let layer = match log_format {
         LogFormat::Json => fmt_layer.json().boxed(),
         _ => fmt_layer.boxed(),
@@ -409,6 +518,8 @@ async fn main() -> Result<()> {
 
     #[cfg(unix)]
     let _sigchld = keep_children_waitable();
+    // Registered before the first request, so no server is spawned unwatched.
+    let termination = termination_signal()?;
 
     tracing::info!("Starting mcp-execution v{}", env!("CARGO_PKG_VERSION"));
 
@@ -425,11 +536,21 @@ async fn main() -> Result<()> {
         Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
     );
 
-    let service = GeneratorService::new().serve((sink, stream)).await?;
-    service.waiting().await?;
-
-    tracing::info!("Server shutdown complete");
-    Ok(())
+    let served = async {
+        let service = GeneratorService::new().serve((sink, stream)).await?;
+        service.waiting().await?;
+        anyhow::Ok(())
+    };
+    let stopped = tokio::select! {
+        result = served => {
+            result?;
+            tracing::info!("Server shutdown complete");
+            Stopped::Disconnected
+        }
+        // Nothing is logged here: a blocked log write may hold the lock of standard error.
+        code = termination => Stopped::Signalled(code),
+    };
+    Ok(stopped)
 }
 
 #[cfg(test)]

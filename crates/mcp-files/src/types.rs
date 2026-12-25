@@ -248,11 +248,18 @@ impl FilesError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilePath(String);
 
+/// Whether the host file system does not allow `component` as a file name: Windows rejects
+/// ':' and a trailing dot or space.
+pub(crate) fn is_refused_by_host(component: &str) -> bool {
+    cfg!(windows) && (component.contains(':') || component.ends_with(['.', ' ']))
+}
+
 impl FilePath {
     /// Creates a new `FilePath` from a path-like type.
     ///
     /// The path must be absolute (start with '/'), must not contain parent
-    /// directory references ('..'), and must not contain empty or '.'
+    /// directory components ('..'; a name such as `notes..draft.ts` is accepted), and must
+    /// not contain empty or '.'
     /// components (e.g. a doubled or trailing '/', or a literal `/./`
     /// segment) — the root path `/` itself has no components and remains
     /// valid.
@@ -265,8 +272,9 @@ impl FilePath {
     /// # Errors
     ///
     /// Returns `FilesError::PathNotAbsolute` if the path does not start with '/'.
-    /// Returns `FilesError::InvalidPathComponent` if the path contains '..', or an
-    /// empty or '.' component (e.g. `//`, a trailing `/`, or `/./`).
+    /// Returns `FilesError::InvalidPathComponent` if the path contains a '..' component, or an
+    /// empty or '.' component (e.g. `//`, a trailing `/`, or `/./`), or, on Windows, a
+    /// component with a ':' or one that ends in a dot or a space.
     /// Returns `FilesError::InvalidPath` if the path is empty or not UTF-8 valid.
     ///
     /// # Examples
@@ -313,14 +321,7 @@ impl FilePath {
             });
         }
 
-        // Check for '..' components in the path string
-        if normalized_str.contains("..") {
-            return Err(FilesError::InvalidPathComponent {
-                path: normalized_str,
-            });
-        }
-
-        // Reject empty or '.' path components (e.g. "//x.ts", "/./x.ts", "/github/"):
+        // Reject empty, '.' or '..' path components (e.g. "//x.ts", "/./x.ts", "/github/"):
         // an empty component from a doubled or trailing separator would make
         // `Path::join`/`PathBuf::join` treat a later absolute-looking remainder
         // as escaping its base, and both would let a single-file group name
@@ -333,9 +334,9 @@ impl FilePath {
         // components to check and remains valid.
         let remainder = &normalized_str[1..];
         if !remainder.is_empty()
-            && remainder
-                .split('/')
-                .any(|component| component.is_empty() || component == ".")
+            && remainder.split('/').any(|component| {
+                matches!(component, "" | "." | "..") || is_refused_by_host(component)
+            })
         {
             return Err(FilesError::InvalidPathComponent {
                 path: normalized_str,
@@ -542,6 +543,50 @@ mod tests {
     fn test_vfs_path_new_relative_fails() {
         let result = FilePath::new("relative/path");
         assert_matches!(result, Err(FilesError::PathNotAbsolute { .. }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_vfs_path_new_rejects_a_name_windows_does_not_allow() {
+        for path in [
+            "/group:one/tool.ts",
+            "/group/tool:name.ts",
+            "/group./tool.ts",
+            "/group/tool ",
+        ] {
+            assert_matches!(
+                FilePath::new(path),
+                Err(FilesError::InvalidPathComponent { .. }),
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_vfs_path_new_leaves_names_to_the_file_system_outside_windows() {
+        for path in [
+            "/group:one/tool.ts",
+            "/group/tool:name.ts",
+            "/group./tool.ts",
+            "/group/tool ",
+        ] {
+            assert_eq!(FilePath::new(path).unwrap().as_str(), path);
+        }
+    }
+
+    #[test]
+    fn test_vfs_path_new_accepts_two_dots_inside_a_name() {
+        for name in ["/notes..draft.ts", "/a..b/c.ts", "/..hidden"] {
+            assert_eq!(FilePath::new(name).unwrap().as_str(), name);
+        }
+        // Windows does not allow a name ending in a dot.
+        for name in ["/trailing..", "/..."] {
+            assert_eq!(FilePath::new(name).is_ok(), !cfg!(windows), "{name}");
+        }
+        for name in ["/..", "/a/..", "/../a"] {
+            assert!(FilePath::new(name).is_err(), "{name}");
+        }
     }
 
     #[test]

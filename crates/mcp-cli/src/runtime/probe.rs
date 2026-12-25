@@ -49,15 +49,6 @@ impl RuntimeName {
             Self::Deno => "Deno",
         }
     }
-
-    /// The command that runs a generated tool file with this runtime.
-    pub const fn invocation(self) -> &'static str {
-        match self {
-            Self::Node => "node",
-            Self::Bun => "bun",
-            Self::Deno => "deno run -A",
-        }
-    }
 }
 
 /// The runtime `setup` found and the version it reported.

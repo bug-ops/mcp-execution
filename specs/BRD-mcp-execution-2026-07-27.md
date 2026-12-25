@@ -43,9 +43,9 @@ related:
 
 ## Executive Summary
 
-**mcp-execution** is a Rust workspace (CLI binary, MCP server binary, and five
-library crates) that converts any [MCP (Model Context
-Protocol)](https://spec.modelcontextprotocol.io/) server's tool definitions
+**mcp-execution** is a Rust workspace of seven library crates (two of which also
+provide the CLI binary and the MCP server binary) that converts any [MCP (Model Context
+Protocol)](https://modelcontextprotocol.io/specification) server's tool definitions
 into a self-contained package of TypeScript files using a "progressive
 loading" code-generation pattern — one file per tool, discoverable via plain
 `ls`/`cat` — so that an AI coding agent (concretely, Claude Code) loads only
@@ -717,7 +717,7 @@ evidenced. See [[NFR-mcp-execution-2026-07-27#5. Usability]].
 - In-memory VFS with atomic, crash-safe filesystem export.
 - Security hardening: command-injection defense, resource-exhaustion (CWE-400)
   bounds, prompt-injection defense, debug-redaction, path confinement.
-- Independent publishing of five library crates to crates.io.
+- Publishing of seven library crates to crates.io at one workspace version.
 - **Implemented in the script-first work:** the script-first capabilities FR-030 to
   FR-046: typed results and lossless types, a typed catalog, slimmer tool
   files, tool annotations in `_meta.json` version 3, quiet single-call output,

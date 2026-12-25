@@ -295,7 +295,9 @@ Ask first: making any consumer read a hint for a decision (that belongs to the d
   across pages, absent when absent, never used to skip a request); `discover_server` is `discover().map(|d| d.info)`.
 - **`Session`** (`session.rs`) holds the rmcp `RunningService` and the optional child (`kill_on_drop` is the
   backstop). `call_tool` runs `call_tool_once` under `tokio::time::timeout` and `classify` (the FR-030 extraction,
-  structured first, content fallback). `close` waits `CLOSE_GRACE` 2 s, then kills the child.
+  structured first, content fallback). `close` waits `CLOSE_GRACE` 2 s for the protocol layer, which closes the
+  child's stdin, then kills the child. `close_with_exit_grace(grace)` waits up to `grace` for the child to exit
+  before killing it (#802; used by the CLI `helper` only). Dropping a `Session` kills the child at once.
 - **Outcomes.** Timeout is `Error::Timeout{operation: "call <id>.<tool>"}` and leaves the session usable; a transport
   failure or an unsupported reply is `ConnectionFailed`; a JSON-RPC error is `ToolCallOutcome::RpcError{code}`, not
   `Err`. Server text is bounded with `sanitize_untrusted_text` at `MAX_UNTRUSTED_FIELD_LEN` (500) and a `truncated`

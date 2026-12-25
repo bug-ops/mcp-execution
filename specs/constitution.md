@@ -81,21 +81,16 @@ related:
 
 ## IV. Code Style
 
-- Clippy `all`, `cargo`, `nursery`, `pedantic` are `deny` at workspace level.
-  The only surviving `#[allow(...)]` **attribute** suppressions are the two
-  crate-level ones in `mcp-cli` (`clippy::unused_async`, for handlers
-  uniformly dispatched through a single async entry point;
-  `clippy::needless_collect`, for a test-readability `collect()` that isn't
-  reused as an iterator afterward) — deliberately out of scope for the
-  `#[expect]` migration below, which covers item-level suppressions only.
-  Separately, the root `Cargo.toml`'s `[workspace.lints.clippy]` table pins
-  three lint IDs to `allow` at the TOML level rather than via an attribute —
-  `cargo_common_metadata`, `multiple_crate_versions`,
-  `needless_borrows_for_generic_args` — each with an inline rationale
-  comment (issue #442). This is a workspace-wide policy decision, not a
-  per-site suppression, so it is exempt from the `#[expect]`-over-`#[allow]`
-  convention below, which applies to attribute-level suppressions in source
-  files.
+- Clippy `all`, `cargo`, `nursery`, `pedantic` are `deny` at workspace level, and so is
+  `clippy::allow_attributes_without_reason`. Library and binary source carries no
+  `#[allow(...)]` attribute; the only ones left are `#![allow(..., reason = "...")]` in
+  test modules shared by several test targets, where an `#[expect]` would be unfulfilled
+  in the targets that do not trigger the lint (#829).
+  Separately, the root `Cargo.toml`'s `[workspace.lints.clippy]` table pins lint IDs to
+  `allow` at the TOML level rather than via an attribute, each with an inline rationale
+  comment (issue #442). This is a workspace-wide policy decision, not a per-site
+  suppression, so it is exempt from the `#[expect]`-over-`#[allow]` convention below,
+  which applies to attribute-level suppressions in source files.
 - Convention: every item-level lint suppression uses
   `#[expect(lint, reason = "...")]` rather than `#[allow(lint)]` — `#[expect]`
   emits its own warning if the lint stops firing, which surfaces a
@@ -115,9 +110,12 @@ related:
   threshold like `too_many_lines` breaks the build until the now-unfulfilled
   `#[expect]` is deleted; do not pad a function back over the threshold just
   to keep the attribute satisfied.
-- `unsafe_code = "deny"` workspace-wide (`[workspace.lints.rust]`); the only
-  exceptions are `#[expect(unsafe_code)]` on test modules that wrap edition-2024
-  `env::set_var`. `clippy::unwrap_used`/`expect_used` are denied outside tests
+- `unsafe_code = "deny"` workspace-wide (`[workspace.lints.rust]`). The library crates
+  `mcp-core`, `mcp-introspector`, `mcp-codegen`, `mcp-files` and `mcp-skill` also carry
+  `#![forbid(unsafe_code)]`, so adding unsafe code there needs a visible change at the
+  crate root (#811). Elsewhere the exceptions are `#[expect(unsafe_code, reason = "...")]`
+  on the process and signal handling of `mcp-execution-cli` and on tests (such as those
+  wrapping edition-2024 `env::set_var`). `clippy::unwrap_used`/`expect_used` are denied outside tests
   (`clippy.toml` exempts `#[cfg(test)]` code; integration tests, benches and
   examples carry a file-level `#![expect]`), and `.cargo/config.toml` sets
   `build.warnings = "deny"` (escape hatch: `--config build.warnings=warn`).

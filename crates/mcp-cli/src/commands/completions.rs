@@ -41,6 +41,10 @@ pub fn generate_completions(shell: Shell, cmd: &mut Command) {
 /// This function cannot fail—it always returns `Ok(ExitCode::SUCCESS)`.
 /// Completion generation delegates to `clap_complete` which handles all error
 /// cases internally and writes to stdout regardless of format variations.
+#[expect(
+    clippy::unused_async,
+    reason = "every command handler is dispatched through the same async signature"
+)]
 pub async fn run(shell: Shell, cmd: &mut Command) -> Result<ExitCode> {
     info!("Completions command for shell: {shell}");
     generate_completions(shell, cmd);

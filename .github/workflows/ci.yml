@@ -514,6 +514,35 @@ jobs:
       - name: Build and smoke-test
         run: .github/scripts/build-linux-release.sh ${{ matrix.target }}
 
+  # The release's Windows build: aws-lc-sys C code with a static Visual C++ runtime, which no
+  # other job compiles.
+  windows-release:
+    name: Windows Release Binaries (${{ matrix.target }})
+    needs: [changes]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    if: needs.changes.outputs.run-publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Build and check
+        shell: bash
+        run: .github/scripts/build-windows-release.sh ${{ matrix.target }}
+
   # Semver compatibility against the latest release tag before HEAD. The semver-checks step
   # blocks from a 1.0.0 baseline; against a 0.x baseline a breaking change is allowed.
   # Dependencies are resolved without Cargo.lock, on both sides, so every registry
@@ -707,7 +736,7 @@ jobs:
   # All checks passed
   ci-success:
     name: CI Success
-    needs: [changes, check, security, lockfile-age, build, test, coverage, msrv, benchmark, publish-dry-run, linux-release, semver, node-latest]
+    needs: [changes, check, security, lockfile-age, build, test, coverage, msrv, benchmark, publish-dry-run, linux-release, windows-release, semver, node-latest]
     runs-on: ubuntu-latest
     if: always()
     permissions:

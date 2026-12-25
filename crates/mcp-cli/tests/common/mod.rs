@@ -15,9 +15,10 @@
     reason = "test, bench and example code may panic on failure"
 )]
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -59,9 +60,24 @@ impl Out {
     }
 }
 
-/// Runs `cmd` to completion, killing and reaping it before failing at `limit`. Standard input is
-/// piped from `stdin` when given; otherwise whatever the caller already set on `cmd` is kept
-/// (`Sandbox` commands start with a null stdin).
+/// Time the output pipes get to close after a child that exited right at the limit.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+/// Reads `pipe` to its end on a detached thread; the channel yields the bytes at end of file.
+fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        let _ = sender.send(buf);
+    });
+    receiver
+}
+
+/// Runs `cmd` to completion, killing and reaping it before failing at `limit`. It also fails when a
+/// grandchild still holds an output pipe open at the limit. Standard input is piped from `stdin`
+/// when given; otherwise whatever the caller already set on `cmd` is kept (`Sandbox` commands start
+/// with a null stdin).
 pub fn run_with_watchdog(cmd: &mut Command, stdin: Option<&str>, limit: Duration) -> Out {
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
@@ -76,18 +92,8 @@ pub fn run_with_watchdog(cmd: &mut Command, stdin: Option<&str>, limit: Duration
             let _ = pipe.write_all(text.as_bytes());
         });
     }
-    let mut out_pipe = child.0.stdout.take().expect("stdout piped");
-    let mut err_pipe = child.0.stderr.take().expect("stderr piped");
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let out_reader = drain(child.0.stdout.take().expect("stdout piped"));
+    let err_reader = drain(child.0.stderr.take().expect("stderr piped"));
     let code = loop {
         if let Some(status) = child.0.try_wait().expect("poll child") {
             break status.code();
@@ -99,10 +105,17 @@ pub fn run_with_watchdog(cmd: &mut Command, stdin: Option<&str>, limit: Duration
         std::thread::sleep(Duration::from_millis(20));
     };
     let elapsed = started.elapsed();
+    let read_all = |reader: mpsc::Receiver<Vec<u8>>| {
+        let left = limit.saturating_sub(started.elapsed()).max(DRAIN_GRACE);
+        let bytes = reader.recv_timeout(left).unwrap_or_else(|_| {
+            panic!("output still open after {limit:?}; a grandchild holds the pipe")
+        });
+        String::from_utf8_lossy_owned(bytes)
+    };
     Out {
         code,
-        stdout: String::from_utf8_lossy(&out_reader.join().unwrap()).into_owned(),
-        stderr: String::from_utf8_lossy(&err_reader.join().unwrap()).into_owned(),
+        stdout: read_all(out_reader),
+        stderr: read_all(err_reader),
         elapsed,
     }
 }

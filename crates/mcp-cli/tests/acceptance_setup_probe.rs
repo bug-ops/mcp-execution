@@ -115,7 +115,7 @@ fn setup_without_node_reports_bun_with_the_caveat() {
 }
 
 #[test]
-fn setup_pretty_output_shows_the_caveat_and_the_bun_invocation() {
+fn setup_pretty_output_for_bun_shows_the_caveat_and_call_but_not_run() {
     let fakes = Fakes::new();
     fakes.install("bun", &prints("1.3.0"));
 
@@ -123,14 +123,14 @@ fn setup_pretty_output_shows_the_caveat_and_the_bun_invocation() {
 
     assert_eq!(out.code, Some(0), "{} {}", out.stdout, out.stderr);
     assert!(out.stdout.contains(CAVEAT), "{}", out.stdout);
-    assert!(
+    let suggests = |command: &str| {
         out.stdout
             .lines()
-            .any(|line| line.trim_start().starts_with("bun ") && line.contains(".ts")),
-        "{}",
-        out.stdout
-    );
-    assert!(!out.stdout.contains("node ~/.claude"), "{}", out.stdout);
+            .any(|line| line.trim_start().starts_with(command))
+    };
+    assert!(suggests("mcp-execution-cli call "), "{}", out.stdout);
+    assert!(!suggests("mcp-execution-cli run "), "{}", out.stdout);
+    assert!(!out.stdout.contains("~/.claude/servers/"), "{}", out.stdout);
 }
 
 #[test]
@@ -146,7 +146,11 @@ fn setup_probes_deno_without_config_when_bun_is_absent() {
         json!({ "name": "deno", "version": "2.5.0" }),
         "{result}"
     );
-    assert!(out.stdout.contains("deno run -A "), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("Deno v2.5.0 detected"),
+        "{}",
+        out.stdout
+    );
     let log = fakes.log("deno").unwrap();
     assert_eq!(
         logged(&log, "args="),
@@ -276,6 +280,13 @@ fn setup_with_node_reports_node_without_a_caveat() {
     assert!(result["runtime"]["version"].is_string(), "{result}");
     assert!(result["caveat"].is_null(), "{result}");
     assert!(result.get("node_version").is_none(), "{result}");
+
+    let pretty = sb.cli(&["--format", "pretty", "setup"]);
+    assert!(
+        pretty.stdout.contains("mcp-execution-cli run "),
+        "{}",
+        pretty.stdout
+    );
 }
 
 /// The real binary of `program`, since a version-manager shim only works under its own `PATH`.
