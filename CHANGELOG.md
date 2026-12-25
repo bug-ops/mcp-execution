@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **`mcp-execution-cli`, `-server`**: calls of a generated server fail after its `mcp.json` definition changes, or differs from what the MCP server was given (arguments, environment names, non-credential values), until `generate` runs again, and `drift` exits 5 for a new package when an argument or environment value changed; issue #786
+- **`mcp-execution-codegen`**: `BridgeContext::default` is removed in favor of `BridgeContext::new`; issue #786
 - **`mcp-execution-introspector`, `-cli`, `-server`**: stdio servers run in their own process group (job on Windows), so terminal prompts no longer work and a SIGKILL of the CLI's group no longer stops a server that ignores end of input; issue #853 (#877)
 - **`mcp-execution-server`**: SIGHUP and SIGQUIT stop the server's children and exit 129/131 unless inherited as ignored; issue #855 (#877)
 - **`mcp-execution-core`, `-cli`**: `Transport::Http`/`Sse`, `TransportArgs` and `McpTransport` gain a key-exchange field; issue #837 (#877)
@@ -30,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`mcp-execution-cli`**: `call --servers-dir` checks a call against a package in another servers directory; issue #786
 - **`mcp-execution-cli`**: opt-in `--require-post-quantum` and `requirePostQuantum` allow only hybrid post-quantum key exchange; issue #837 (#877)
 - **`mcp-execution-server`**: `save_categorized_tools` reports a stale `SKILL.md` in `warnings`; issue #851 (#877)
 - **Tests**: commands from the generated skill, help `Examples:` blocks and `setup` output are run against the binary, and parsers of untrusted input have property tests; issues #832, #807 (#877)

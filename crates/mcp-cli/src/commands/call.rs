@@ -4,20 +4,30 @@
 //! result is printed as one compact JSON value, strings included (quoted, like the generated
 //! wrapper), and an empty success prints nothing. Output past the stdout budget is cut and the full text
 //! is spilled to a private file named in a trailing notice.
+//!
+//! With `--from-config`, a generated package of that name is compared with the definition first:
+//! a package made from another definition refuses the call before anything starts.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Args;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_core::helper_protocol::ResultSource;
-use mcp_execution_core::{Error as CoreError, ServerId, ToolName};
+use mcp_execution_core::metadata::{
+    METADATA_FILE_NAME, MetadataReadError, read_server_metadata_async,
+};
+use mcp_execution_core::{Error as CoreError, ServerId, ServerSlug, ToolName};
 use mcp_execution_introspector::{
     CallTimeout, Introspector, ServerText, ToolCall, ToolCallOutcome,
 };
 use serde_json::{Map, Value};
 
-use super::common::{ServerSource, refuse_inside_run, resolve_server_config};
+use super::common::{
+    PackageDirectory, ResolvedServer, ServerSource, refuse_inside_run, resolve_server_config,
+};
+use super::generate::{ServerIdOrigin, generated_location};
 use crate::cli::ServerFlags;
 use crate::formatters::escape_display;
 use crate::runtime::budget::OutputBudget;
@@ -35,6 +45,11 @@ pub struct CallArgs {
     #[command(flatten)]
     pub flags: ServerFlags,
 
+    /// Base directory of the generated package to check the definition against (same as
+    /// `generate --servers-dir`; only with --from-config; default: ~/.claude/servers/)
+    #[arg(long)]
+    pub servers_dir: Option<PathBuf>,
+
     /// Tool name, then an optional JSON object of arguments (after `--`)
     #[arg(last = true, required = true, num_args = 1..=2, value_names = ["TOOL", "JSON"])]
     pub call: Vec<String>,
@@ -45,6 +60,7 @@ impl fmt::Debug for CallArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallArgs")
             .field("flags", &self.flags)
+            .field("servers_dir", &self.servers_dir)
             .field("tool", &self.call.first())
             .field("arguments", &"<redacted>")
             .finish()
@@ -56,15 +72,35 @@ impl fmt::Debug for CallArgs {
 /// Exit codes: a tool-reported or JSON-RPC error is [`ExitCode::SERVER_ERROR`] with a one-line
 /// message on stderr; connection failures are 3, a timeout 4 and invalid input 2.
 ///
+/// A `--from-config` call of a server whose generated package recorded another definition is
+/// invalid input, and so is a package whose `_meta.json` cannot be read.
+///
 /// # Errors
 ///
-/// Returns an error for invalid input (including a call made inside `mcp-execution-cli run`),
-/// connection failure or a timeout.
+/// Returns an error for invalid input (including a call made inside `mcp-execution-cli run` and
+/// a changed definition), connection failure or a timeout.
 pub async fn run(args: CallArgs, _format: OutputFormat) -> Result<ExitCode> {
     refuse_inside_run()?;
-    let CallArgs { flags, call } = args;
+    let CallArgs {
+        flags,
+        servers_dir,
+        call,
+    } = args;
     let (tool, arguments) = parse_call(&call)?;
-    let (server_id, config) = resolve_server_config(ServerSource::try_from(flags)?)?;
+    let source = ServerSource::try_from(flags)?;
+    let by_name = matches!(source, ServerSource::Config { .. });
+    // Checked here: clap drops `requires` when the required flag conflicts with a given one.
+    if !by_name && servers_dir.is_some() {
+        return Err(CoreError::InvalidArgument(
+            "--servers-dir can only be used with --from-config".to_string(),
+        )
+        .into());
+    }
+    let server = resolve_server_config(source)?;
+    if by_name {
+        check_package(&server, servers_dir.as_deref()).await?;
+    }
+    let (server_id, config) = server.into_parts();
 
     let session = Introspector::new()
         .connect(server_id.clone(), &config)
@@ -80,6 +116,35 @@ pub async fn run(args: CallArgs, _format: OutputFormat) -> Result<ExitCode> {
     let outcome = outcome.with_context(|| format!("call to '{server_id}' failed"))?;
 
     report(&server_id, &tool, outcome).await
+}
+
+/// Refuses a call of a server whose generated package recorded another definition.
+///
+/// Nothing is compared when there is no package or no `_meta.json`, when the name cannot name a
+/// package directory, or when the sidecar has another schema version.
+async fn check_package(server: &ResolvedServer, servers_dir: Option<&Path>) -> Result<()> {
+    let id = server.id();
+    if ServerSlug::new(id.as_str()).is_err() {
+        return Ok(());
+    }
+    let (_, package) = generated_location(
+        id,
+        ServerIdOrigin::ConfigKey,
+        servers_dir.map(Path::to_path_buf),
+    )?;
+    let recorded = match read_server_metadata_async(package).await {
+        Ok(metadata) => metadata.provenance.definition,
+        Err(MetadataReadError::NotFound) => return Ok(()),
+        Err(MetadataReadError::SchemaMismatch { .. }) => None,
+        Err(error) => {
+            return Err(CoreError::InvalidArgument(format!(
+                "cannot use {METADATA_FILE_NAME} of '{id}': {error}"
+            ))
+            .into());
+        }
+    };
+    let directory = servers_dir.map_or(PackageDirectory::Default, PackageDirectory::Given);
+    Ok(server.check_definition(recorded.as_ref(), directory)?)
 }
 
 fn parse_call(call: &[String]) -> Result<(ToolName, Map<String, Value>)> {

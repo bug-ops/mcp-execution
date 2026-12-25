@@ -10,6 +10,7 @@
 use mcp_execution_core::helper_protocol::{
     HELPER_PROTOCOL_VERSION, MAX_HELPER_LINE_BYTES, ResultSource,
 };
+use mcp_execution_core::provenance::DefinitionFingerprint;
 use mcp_execution_core::{ServerId, ToolName};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
@@ -89,6 +90,10 @@ pub struct Request {
     pub arguments: serde_json::Map<String, serde_json::Value>,
     /// Where the result value is read from.
     pub result: ResultSource,
+    /// Digest of the server definition the calling package was generated from, sent for calls of
+    /// its own server. The helper refuses the call when the server is no longer defined so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<DefinitionFingerprint>,
 }
 
 /// Why a call failed.

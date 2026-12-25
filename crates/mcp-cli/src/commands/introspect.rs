@@ -96,7 +96,7 @@ pub async fn run(
     output_format: OutputFormat,
 ) -> Result<ExitCode> {
     // Build server config: either from mcp.json or from CLI arguments
-    let (server_id, config) = resolve_server_config(source)?;
+    let (server_id, config) = resolve_server_config(source)?.into_parts();
 
     info!("Introspecting server: {}", server_id);
     info!("Server config: {config:?}");

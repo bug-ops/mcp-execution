@@ -78,7 +78,8 @@ impl<'a> PackageGenerator<'a> {
 pub struct ToolCategorization { pub category: String, pub keywords: Vec<String>, pub short_description: String }
 
 // BridgeContext (#[doc(hidden)]): the helper-protocol values and observed-shape bounds rendered into the
-// bridge, plus a private identifier_pattern; `Default` is the only construction path (section 14).
+// bridge, plus private identifier_pattern, server id and definition digest; `new(&ServerId, &DefinitionFingerprint)`
+// is the only construction path (section 14).
 
 // mcp_execution_codegen::package::generator
 pub const MAX_GENERATED_FILES: usize; // = introspector::MAX_TOOL_COUNT + FIXED_FILE_COUNT (7)
@@ -556,7 +557,7 @@ already exceed the cap for large servers.
 - An object schema with no properties renders `{ [key: string]: unknown }` when
   `additionalProperties` is absent or `true`, and `Record<string, never>` when it is `false`.
 - Two `generate`/`generate_with_categories` calls against identical `ServerInfo`/`ServerConfig`
-  input agree on `_meta.json`'s `provenance.config_fingerprint` and `provenance.tool_digest` —
+  input agree on `_meta.json`'s `provenance.config_fingerprint`, `provenance.definition` and `provenance.tool_digest` —
   only `provenance.generated_at` differs between runs (issue #468). `_meta.json`'s digest is
   computed from `server_info.tools`, not from the generated `.ts` files' content, so it does
   **not** detect drift introduced purely by `resolve_typescript_names`' index-based collision
@@ -851,7 +852,14 @@ every server directory generated before the upgrade must be regenerated.
   derives `ErrorKind` from `McpToolError['kind']`.
 - **`BridgeContext`** carries `helper_protocol_version`, `max_helper_line_bytes`, `helper_env`, `helper_token_env`,
   `cli_path_env` (rendered from core, [[../core/spec]]) plus the observed-shape fields and a private
-  `identifier_pattern`; the validation fields and accessors are gone.
+  `identifier_pattern`; the validation fields and accessors are gone. Since #786 it has no `Default` (breaking):
+  `BridgeContext::new(&ServerId, &DefinitionFingerprint)` also takes the package id and the definition digest, both
+  private, the id escaped with `sanitize_ts_string_literal`.
+- **Definition digest (#786).** The bridge embeds `PACKAGE_SERVER_ID` and `PACKAGE_DEFINITION`
+  ([[../core/spec#`provenance` module (`src/provenance.rs`)]]) and sends the optional request field `definition` only
+  when the called server is the package's own; a call of another server carries none. The generator computes the value
+  once and writes the same one to `_meta.json` `provenance.definition`. The protocol version stays 1: an older helper
+  ignores the field.
 - **Channel selection.** The channel registered at `globalThis[Symbol.for('mcp-execution.helper-channel')]` wins. Else,
   if `MCP_EXECUTION_HELPER` is set, the call fails with `call_failed` (never a second helper). Else, if the run marker
   `MCP_EXECUTION_RUN` is set, the call fails with `call_failed` "refused: tool calls from a child process or worker

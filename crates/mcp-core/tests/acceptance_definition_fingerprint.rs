@@ -170,3 +170,100 @@ fn generation_provenance_capture_records_the_definition_and_new_does_not() {
     let restored: GenerationProvenance = serde_json::from_value(wire).unwrap();
     assert_eq!(restored.definition, None);
 }
+
+/// Section 5.4 step 1: an `@` after a well-formed authority is part of the path, so another host
+/// of a pinned source is another definition.
+#[test]
+fn definition_fingerprint_keeps_the_host_before_a_later_at_sign() {
+    // `url` fields take only `http` and `https`, so the pinned Git source is an argument.
+    let source = |host: &str| args(&[&format!("git+https://{host}/repo@v1")]);
+    assert_ne!(
+        digest(&source("github.com/good")),
+        digest(&source("evil.example/bad"))
+    );
+
+    let pairs = [
+        ("https://h:8080/@s/p", "https://h2:8080/@s/p"),
+        ("https://[::1]/@s", "https://[::2]/@s"),
+        ("https://u:p@h/r@v1", "https://u:p@h2/r@v1"),
+    ];
+    for (left, right) in pairs {
+        assert_ne!(digest(&url(left)), digest(&url(right)), "{left} / {right}");
+        assert_ne!(
+            digest(&args(&[left])),
+            digest(&args(&[right])),
+            "{left} / {right}"
+        );
+    }
+}
+
+/// A password with a raw delimiter, or behind a nested `://`, stays masked.
+#[test]
+fn definition_fingerprint_masks_a_password_that_cuts_the_authority() {
+    for template in [
+        "https://u:SECRET/w@h",
+        "https://me@corp.example:SECRET/w@h",
+        "https://h/?to=https://u:SECRET@h2",
+        "https://h/p?email=a@b&token=SECRET",
+    ] {
+        let with = |secret: &str| url(&template.replace("SECRET", secret));
+        assert_eq!(digest(&with("one")), digest(&with("two")), "{template}");
+    }
+}
+
+#[test]
+fn definition_fingerprint_masks_after_a_short_scheme_and_beside_an_ipv6_host() {
+    let digest_of = |argument: &str| digest(&definition_support::args(&[argument]));
+
+    assert_eq!(digest_of("ws://h/p?token=a"), digest_of("ws://h/p?token=b"));
+    assert_ne!(digest_of("ws://h/p?page=1"), digest_of("ws://h/p?page=2"));
+    assert_ne!(
+        digest_of("https://u:p@[::1]/good@v1"),
+        digest_of("https://u:p@[::1]/bad@v1")
+    );
+}
+
+#[test]
+fn definition_fingerprint_keeps_the_host_of_a_url_inside_json_quotes_and_lists() {
+    let digest_of = |value: String| digest(&env("CONFIG", &value));
+
+    for template in [
+        r#"{"url":"https://HOST","from":"b@c"}"#,
+        r#"{"url":"https://HOST:8443","from":"b@c"}"#,
+        r#"{\"url\":\"https://HOST\",\"from\":\"b@c\"}"#,
+        r#"{\"url\":\"https://HOST:8443\",\"from\":\"b@c\"}"#,
+        "{'url':'https://HOST','from':'b@c'}",
+        r#"{"msg":"see https://HOST","from":"b@c"}"#,
+        "url=https://HOST,from=b@c",
+        "url=https://HOST;from=b@c",
+        "https://HOST:443,https://u:p@b",
+        r#"{"url":"https://u:pw@HOST","from":"b@c"}"#,
+    ] {
+        assert_ne!(
+            digest_of(template.replace("HOST", "good.example")),
+            digest_of(template.replace("HOST", "evil.example")),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn definition_fingerprint_masks_a_password_holding_quotes_and_separators() {
+    let digest_of = |value: String| digest(&env("CONFIG", &value));
+
+    for template in [
+        r#"{"url":"https://u:SECRET@h","from":"b@c"}"#,
+        r#"{"url":"https://u:p\"SECRET@h","from":"b@c"}"#,
+        r#"{"url":"https://u:p/SECRET@h","from":"b@c"}"#,
+        "https://us,er:SECRET@h",
+        "https://to'SECRET@h",
+        r#"https://u:p"SECRET@h"#,
+        "https://${U}:SECRET@h",
+    ] {
+        assert_eq!(
+            digest_of(template.replace("SECRET", "first")),
+            digest_of(template.replace("SECRET", "second")),
+            "{template}"
+        );
+    }
+}

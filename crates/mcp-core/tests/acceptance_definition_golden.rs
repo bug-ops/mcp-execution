@@ -53,7 +53,7 @@ fn definition_fingerprint_matches_the_reference_values() {
                 .build()
                 .unwrap()
         ),
-        "f0dd9ba714bdbec70e9915f20c0b55b6a27fff38f96f522fb9b5a732ae92f70b"
+        "ae106daad17022fdee95ec172c3eca479a07671cd137654033b1738424f9885f"
     );
 }
 
@@ -112,5 +112,37 @@ fn definition_fingerprint_golden_url_query_and_userinfo() {
     assert_eq!(
         digest(&definition_support::url("https://u:p?x=1@h/p?token=s")),
         "936ce39351288bb44fbf7bea719ee591c3d5944f6d8f8ad97f521ae580cbce9f"
+    );
+}
+
+#[test]
+fn definition_fingerprint_golden_pinned_source_and_overlapping_ranges() {
+    assert_eq!(
+        digest(&stdio(
+            "uvx",
+            &["--from", "git+https://github.com/good/repo@v1", "srv"],
+            &[]
+        )),
+        "2f76777f56f80490ffea83eba5bad8ce1a0502fcaf16e1dc1017098dda113343"
+    );
+    // The userinfo range and the `token` value range overlap and give one marker.
+    assert_eq!(
+        digest(&definition_support::url("https://u:p?token=1@h/p")),
+        "6b2c0af8851713a8edf39ba18e6212bc41201ae74a42cbbb0a511184ad742fd2"
+    );
+}
+
+#[test]
+fn definition_fingerprint_golden_url_inside_json() {
+    assert_eq!(
+        digest(&stdio(
+            "npx",
+            &["srv"],
+            &[(
+                "CONFIG",
+                r#"{"url":"https://api.good.example","from":"bot@corp.com"}"#
+            )]
+        )),
+        "1e641a2d13b4f101c7c53ae6c3034db7654c84992829b891ccf6f25b32bf86f1"
     );
 }

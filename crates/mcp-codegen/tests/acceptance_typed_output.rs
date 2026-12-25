@@ -800,3 +800,15 @@ fn recorder_key_bounds_are_rendered_from_the_bridge_context() {
         "a 5-char key exceeds 4: {shapes:?}"
     );
 }
+
+#[test]
+fn bridge_context_identifier_pattern_is_the_one_the_bridge_renders() {
+    let mut pattern = String::new();
+    let bridge = bridge_ts_with(|context| pattern = context.identifier_pattern().to_string());
+
+    assert!(pattern.len() > 1, "{pattern}");
+    assert!(
+        bridge.contains(&format!("new RegExp('{pattern}')")),
+        "{pattern}"
+    );
+}

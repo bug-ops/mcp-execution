@@ -147,7 +147,7 @@ pub async fn run(
         .map(read_observed_tail)
         .transpose()?;
     let origin = ServerIdOrigin::of(&source, name.as_deref());
-    let (server_id, server_config) = resolve_server_config(source)?;
+    let (server_id, server_config) = resolve_server_config(source)?.into_parts();
 
     let override_id = name_override(name.as_deref())?;
     let target_id = override_id.clone().unwrap_or_else(|| server_id.clone());

@@ -17,8 +17,8 @@
 //!
 //! # Hashing approach
 //!
-//! Both [`ConfigFingerprint`] and [`ToolDigest`] are SHA-256 digests (hex-encoded, lowercase)
-//! over a hand-built preimage — never over `Debug` output (no stability guarantee) or a
+//! [`ConfigFingerprint`], [`DefinitionFingerprint`] and [`ToolDigest`] are SHA-256 digests
+//! (hex-encoded, lowercase) over a hand-built preimage — never over `Debug` output (no stability guarantee) or a
 //! `serde_json::Value`'s serialized bytes (this workspace enables `serde_json/preserve_order`
 //! transitively via `handlebars`, and even without that, a `HashMap`-backed preimage would vary
 //! by process). Every preimage is built from the `Preimage` length-framing primitive over an
@@ -32,9 +32,15 @@
 //! Rotating a credential must never register as configuration drift.
 //! The timeouts and the key-exchange policy are left out too: they do not change what the server
 //! offers.
+//!
+//! [`DefinitionFingerprint`] answers a stricter question, "is this the same definition?", so it
+//! also covers argument and environment value texts, and replaces only what the masking rules of
+//! ADR-786 section 5 classify as a credential with a marker. A generated package records it and
+//! a call is refused when the definition behind the server name no longer matches.
 
 use crate::annotations::{Hint, ToolAnnotations};
 use crate::hex::lower_hex;
+use crate::masking::{Piece, mask_argument, mask_env_value, mask_url};
 use crate::redact::{UrlTailKind, split_url};
 use crate::server_config::{ServerConfig, Transport};
 use crate::untrusted::sanitize_untrusted_inline;
@@ -52,6 +58,15 @@ const TOOL_ENTRY_DOMAIN: &str = "mcp-execution:tool-entry:v2";
 
 /// Domain-separation tag for [`ToolDigest::compute`]'s aggregate preimage.
 const TOOL_DIGEST_DOMAIN: &str = "mcp-execution:tool-digest:v1";
+
+/// Domain-separation tag for [`DefinitionFingerprint::compute`]'s preimage. The masking rules
+/// belong to it.
+const DEFINITION_FINGERPRINT_DOMAIN: &str = "mcp-execution:definition-fingerprint:v1";
+
+/// Tag byte of a kept piece of a masked text, followed by the framed text.
+const PIECE_KEPT: u8 = 0;
+/// Tag byte of a masked piece; nothing follows, so no kept text can collide with it.
+const PIECE_MARKER: u8 = 1;
 
 /// Tag byte marking a URL that [`split_url`] parsed successfully, in
 /// [`push_url_and_headers`]'s preimage contribution.
@@ -133,8 +148,8 @@ impl Preimage {
 /// Error returned when a candidate string is not a well-formed digest: exactly 64 lowercase
 /// ASCII hex characters (a hex-encoded SHA-256 digest).
 ///
-/// Returned by the `TryFrom<String>` impl of [`ConfigFingerprint`], [`ToolDigest`] and
-/// [`ToolEntryDigest`], which
+/// Returned by the `TryFrom<String>` impl of [`ConfigFingerprint`], [`DefinitionFingerprint`],
+/// [`ToolDigest`] and [`ToolEntryDigest`], which
 /// their `#[serde(try_from = "String")]` `Deserialize` routes every deserialization through —
 /// mirroring [`crate::ServerId`]/[`crate::ToolName`]'s validated-newtype pattern (see their own
 /// doc comments): no separate, unvalidated deserialization path exists for either type, so a
@@ -320,7 +335,33 @@ impl ConfigFingerprint {
 }
 
 /// A digest of a server definition as written, recorded in a generated package so a call can be
-/// refused when the definition changed; unlike [`ConfigFingerprint`] it covers unmasked values.
+/// refused when the definition behind the server name changed.
+///
+/// [`ConfigFingerprint`] counts arguments and hashes no value, so `npx pkg-a` and `npx pkg-b`
+/// are equal to it. This digest covers the transport, command, working directory, argument
+/// texts, environment names and values, header names and the URL, and puts a marker in place of
+/// every credential, so rotating one does not change it. Header values and timeouts do not enter.
+/// The exact input is ADR-786 section 5.5; it is a stored format under its own domain tag.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::ServerConfig;
+/// use mcp_execution_core::provenance::DefinitionFingerprint;
+///
+/// let npx = |package: &str, token: &str| {
+///     ServerConfig::builder()
+///         .command("npx".to_string())
+///         .arg(package.to_string())
+///         .env("API_TOKEN".to_string(), token.to_string())
+///         .build()
+///         .unwrap()
+/// };
+///
+/// let recorded = DefinitionFingerprint::compute(&npx("pkg-a", "old"));
+/// assert_eq!(recorded, DefinitionFingerprint::compute(&npx("pkg-a", "new")));
+/// assert_ne!(recorded, DefinitionFingerprint::compute(&npx("pkg-b", "old")));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct DefinitionFingerprint(String);
@@ -328,22 +369,116 @@ pub struct DefinitionFingerprint(String);
 impl TryFrom<String> for DefinitionFingerprint {
     type Error = DigestFormatError;
 
-    fn try_from(_value: String) -> Result<Self, Self::Error> {
-        todo!()
+    /// Delegates to `validate_digest_string` — the sole entry point [`Deserialize`] uses.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate_digest_string(value).map(Self)
     }
 }
 
 impl DefinitionFingerprint {
-    /// Computes the digest of `config` as ADR-786 section 5.5 defines it.
+    /// Computes the digest of `config`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::ServerConfig;
+    /// use mcp_execution_core::provenance::DefinitionFingerprint;
+    ///
+    /// let config = ServerConfig::builder().command("docker".to_string()).build().unwrap();
+    /// assert_eq!(DefinitionFingerprint::compute(&config).as_str().len(), 64);
+    /// ```
     #[must_use]
-    pub fn compute(_config: &ServerConfig) -> Self {
-        todo!()
+    pub fn compute(config: &ServerConfig) -> Self {
+        let mut pre = Preimage::new();
+        pre.str(DEFINITION_FINGERPRINT_DOMAIN);
+
+        match config.transport() {
+            Transport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
+                pre.str("stdio").str(command);
+                match cwd {
+                    Some(path) => pre.byte(1).bytes(path.as_os_str().as_encoded_bytes()),
+                    None => pre.byte(0),
+                };
+                pre.u64(args.len() as u64);
+                let mut previous = None;
+                for argument in args {
+                    push_pieces(&mut pre, &mask_argument(previous, argument));
+                    previous = Some(argument.as_str());
+                }
+
+                let mut entries: Vec<(&String, &String)> = env.iter().collect();
+                entries.sort_unstable();
+                pre.u64(entries.len() as u64);
+                for (name, value) in entries {
+                    pre.str(name);
+                    push_pieces(&mut pre, &mask_env_value(name, value));
+                }
+            }
+            Transport::Http { url, headers } => {
+                pre.str("http");
+                push_masked_url_and_header_names(&mut pre, url, headers);
+            }
+            Transport::Sse { url, headers } => {
+                pre.str("sse");
+                push_masked_url_and_header_names(&mut pre, url, headers);
+            }
+        }
+
+        Self(lower_hex(&pre.finish()))
     }
 
     /// Returns the digest as a 64-character lowercase-hex string slice.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::ServerConfig;
+    /// use mcp_execution_core::provenance::DefinitionFingerprint;
+    ///
+    /// let config = ServerConfig::builder().command("docker".to_string()).build().unwrap();
+    /// let digest = DefinitionFingerprint::compute(&config);
+    /// assert!(digest.as_str().chars().all(|c| c.is_ascii_hexdigit()));
+    /// ```
     #[must_use]
     pub fn as_str(&self) -> &str {
-        todo!()
+        &self.0
+    }
+}
+
+/// Writes a masked text: the number of pieces, then each piece behind its tag.
+fn push_pieces(pre: &mut Preimage, pieces: &[Piece<'_>]) {
+    pre.u64(pieces.len() as u64);
+    for piece in pieces {
+        match piece {
+            Piece::Kept(text) => pre.byte(PIECE_KEPT).str(text),
+            Piece::Marker => pre.byte(PIECE_MARKER),
+        };
+    }
+}
+
+/// Writes the `http`/`sse` part of [`DefinitionFingerprint::compute`]'s preimage: the masked URL
+/// and the header names, without their values.
+fn push_masked_url_and_header_names(
+    pre: &mut Preimage,
+    url: &str,
+    headers: &std::collections::HashMap<String, String>,
+) {
+    push_pieces(pre, &mask_url(url));
+    push_header_names(pre, headers);
+}
+
+/// Writes the number of headers and their ASCII-lowercased names in byte order.
+fn push_header_names(pre: &mut Preimage, headers: &std::collections::HashMap<String, String>) {
+    let mut names: Vec<String> = headers.keys().map(|h| h.to_ascii_lowercase()).collect();
+    names.sort_unstable();
+    pre.u64(names.len() as u64);
+    for name in &names {
+        pre.str(name);
     }
 }
 
@@ -439,12 +574,7 @@ fn push_url_and_headers(
         }
     }
 
-    let mut header_names: Vec<String> = headers.keys().map(|h| h.to_ascii_lowercase()).collect();
-    header_names.sort_unstable();
-    pre.u64(header_names.len() as u64);
-    for name in &header_names {
-        pre.str(name);
-    }
+    push_header_names(pre, headers);
 }
 
 /// A borrowed view over one discovered tool, shaped for [`ToolDigest::compute`] without coupling
@@ -790,15 +920,17 @@ pub struct GenerationProvenance {
     pub config_fingerprint: ConfigFingerprint,
     /// Digest of the discovered tool list at generation time.
     pub tool_digest: ToolDigest,
-    /// Digest of the server definition the package was generated from; `None` for a sidecar that
-    /// recorded none.
+    /// Digest of the server definition the package was generated from. A call of the package is
+    /// refused when the definition behind its server name no longer matches; `None`, for a
+    /// sidecar written before the field existed, leaves nothing to compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<DefinitionFingerprint>,
 }
 
 impl GenerationProvenance {
     /// Creates a record from its three parts, for callers that already hold them (for example a
-    /// test fixture); a `generate` run uses [`Self::capture`].
+    /// test fixture); a `generate` run uses [`Self::capture`]. The record holds no
+    /// [`definition`](Self::definition).
     ///
     /// # Examples
     ///
@@ -829,9 +961,9 @@ impl GenerationProvenance {
         }
     }
 
-    /// Captures provenance for a `generate` run: stamps the current time and computes both the
-    /// config fingerprint and tool digest from the same inputs the run is generating from, so
-    /// the digest can never drift from the emitted files.
+    /// Captures provenance for a `generate` run: stamps the current time and computes the config
+    /// fingerprint, definition digest and tool digest from the same inputs the run is generating
+    /// from, so they can never drift from the emitted files.
     ///
     /// # Examples
     ///
@@ -849,7 +981,7 @@ impl GenerationProvenance {
             generated_at: Timestamp::now(),
             config_fingerprint: ConfigFingerprint::compute(config),
             tool_digest: ToolDigest::compute(tools),
-            definition: None,
+            definition: Some(DefinitionFingerprint::compute(config)),
         }
     }
 }

@@ -10,6 +10,7 @@ use mcp_execution_core::metadata::{
     METADATA_FILE_NAME, MetadataReadError, ServerMetadata, read_server_metadata,
     read_server_metadata_async,
 };
+use mcp_execution_core::provenance::DefinitionFingerprint;
 use mcp_execution_core::{
     Error as CoreError, HomeDir, KeyExchangePolicy, REDACTED_PLACEHOLDER, RedactedItems,
     RedactedMapValues, RedactedUrl, ServerConfig, ServerConfigBuilder, ServerId, ServerIdSlugError,
@@ -20,6 +21,7 @@ use mcp_execution_skill::MAX_SERVER_ID_LENGTH;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::error::Category;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1024,6 +1026,108 @@ pub enum ServerSource {
     },
 }
 
+/// A server selected by name or by flags, with the digest of its definition.
+///
+/// The digest is computed from the configuration when the value is made and neither can be
+/// changed afterwards, so the two always describe the same definition.
+#[derive(Debug, Clone)]
+pub struct ResolvedServer {
+    id: ServerId,
+    config: ServerConfig,
+    definition: DefinitionFingerprint,
+}
+
+/// Where the generated package being checked lives, for the `generate` command a refusal prints.
+#[derive(Debug, Clone, Copy)]
+pub enum PackageDirectory<'a> {
+    /// The default servers directory.
+    Default,
+    /// The directory given with `--servers-dir`.
+    Given(&'a Path),
+    /// The caller does not know the directory: the helper only receives the digest.
+    Unknown,
+}
+
+impl ResolvedServer {
+    /// Pairs `config` with the digest of its definition.
+    #[must_use]
+    pub fn new(id: ServerId, config: ServerConfig) -> Self {
+        let definition = DefinitionFingerprint::compute(&config);
+        Self {
+            id,
+            config,
+            definition,
+        }
+    }
+
+    /// The id the server was selected by.
+    #[must_use]
+    pub const fn id(&self) -> &ServerId {
+        &self.id
+    }
+
+    /// The configuration to connect with.
+    #[must_use]
+    pub const fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// Splits the value for a caller that needs no definition check.
+    #[must_use]
+    pub fn into_parts(self) -> (ServerId, ServerConfig) {
+        (self.id, self.config)
+    }
+
+    /// Compares the definition a generated package recorded with this one.
+    ///
+    /// `None` is accepted: a package that recorded nothing can only have been made from the one
+    /// named source there is, `mcp.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidArgument`] when the two differ. The message names the server
+    /// and the `generate` command that repairs it, and no value of either definition.
+    pub fn check_definition(
+        &self,
+        recorded: Option<&DefinitionFingerprint>,
+        package: PackageDirectory<'_>,
+    ) -> std::result::Result<(), CoreError> {
+        if recorded.is_none_or(|recorded| *recorded == self.definition) {
+            return Ok(());
+        }
+        let name = shell_word(self.id.as_str());
+        let directory = match package {
+            PackageDirectory::Default => String::new(),
+            PackageDirectory::Given(dir) => {
+                format!(" --servers-dir {}", shell_word(&dir.to_string_lossy()))
+            }
+            PackageDirectory::Unknown => {
+                " (add --servers-dir <directory> for a package outside the default directory)"
+                    .to_string()
+            }
+        };
+        Err(CoreError::InvalidArgument(format!(
+            "server '{}' in ~/.claude/mcp.json is not defined as it was when its package was \
+             generated; check the definition, then run: \
+             mcp-execution-cli generate --from-config {name}{directory}",
+            self.id
+        )))
+    }
+}
+
+/// `text` as one word of a POSIX shell command, quoted only when it has to be.
+fn shell_word(text: &str) -> Cow<'_, str> {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
+    if plain {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(format!("'{}'", text.replace('\'', r"'\''")))
+    }
+}
+
 /// Resolves a server's [`ServerId`] and [`ServerConfig`] from an
 /// already-validated [`ServerSource`], either loading `~/.claude/mcp.json`
 /// (`ServerSource::Config`) or building directly from CLI transport flags
@@ -1038,18 +1142,19 @@ pub enum ServerSource {
 /// Returns an error if `source` is `Config` and the named server is missing
 /// from the config file or the file is malformed, or if `source` is `Flags`
 /// and the resulting [`ServerConfig`] fails security validation.
-pub fn resolve_server_config(source: ServerSource) -> Result<(ServerId, ServerConfig)> {
-    match source {
+pub fn resolve_server_config(source: ServerSource) -> Result<ResolvedServer> {
+    let (id, config) = match source {
         ServerSource::Config { name } => {
             debug!("Loading server configuration from ~/.claude/mcp.json: {name}");
-            load_server_from_config(&name)
+            load_server_from_config(&name)?
         }
         ServerSource::Flags {
             transport,
             connect_timeout_secs,
             discover_timeout_secs,
-        } => build_server_config(transport, connect_timeout_secs, discover_timeout_secs),
-    }
+        } => build_server_config(transport, connect_timeout_secs, discover_timeout_secs)?,
+    };
+    Ok(ResolvedServer::new(id, config))
 }
 
 /// Lowercases `input`, collapses every run of characters outside
@@ -1366,6 +1471,49 @@ mod tests {
     use mcp_execution_core::Transport;
     use std::assert_matches;
     use std::io::Write;
+
+    fn resolved(id: &str, package: &str) -> ResolvedServer {
+        let config = ServerConfig::builder()
+            .command("npx".to_string())
+            .arg(package.to_string())
+            .build()
+            .unwrap();
+        ResolvedServer::new(ServerId::new(id).unwrap(), config)
+    }
+
+    #[test]
+    fn check_definition_accepts_the_same_definition_and_none() {
+        let server = resolved("fixture", "pkg-a");
+        let recorded = DefinitionFingerprint::compute(server.config());
+
+        for recorded in [None, Some(&recorded)] {
+            server
+                .check_definition(recorded, PackageDirectory::Default)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn check_definition_prints_a_command_that_is_safe_to_run() {
+        let server = resolved("it's", "pkg-b");
+        let recorded = DefinitionFingerprint::compute(resolved("it's", "pkg-a").config());
+        let message = |package| match server.check_definition(Some(&recorded), package) {
+            Err(CoreError::InvalidArgument(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+
+        let default = message(PackageDirectory::Default);
+        assert!(
+            default.ends_with(r"mcp-execution-cli generate --from-config 'it'\''s'"),
+            "{default}"
+        );
+        assert!(!default.contains("pkg-"), "{default}");
+        assert!(
+            message(PackageDirectory::Given(Path::new("/tmp/a b")))
+                .ends_with("--servers-dir '/tmp/a b'")
+        );
+        assert!(message(PackageDirectory::Unknown).contains("--servers-dir"));
+    }
 
     #[test]
     fn metadata_error_marks_a_schema_mismatch_as_invalid_input() {

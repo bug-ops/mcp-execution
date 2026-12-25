@@ -54,12 +54,17 @@ pub struct IntrospectServerParams {
 
     /// Command to start the server (e.g., "npx", "docker").
     ///
+    /// For a server registered in `~/.claude/mcp.json`, pass the command, the arguments and every
+    /// environment entry exactly as registered. The generated package records them, and a later
+    /// call of the server by name is refused when they differ from the registration; only a value
+    /// under a credential name (such as a token, key or password) may differ.
+    ///
     /// Capped at `mcp_execution_core::MAX_ARG_LEN` (4096 bytes) at runtime; mirrored here as a
     /// literal since schemars attributes cannot reference a `const`.
     #[schemars(length(max = 4096))]
     pub command: String,
 
-    /// Arguments to pass to the command.
+    /// Arguments to pass to the command, unchanged from the registered definition.
     ///
     /// Capped at `mcp_execution_core::MAX_ARG_COUNT` (256) entries at runtime (enforced when
     /// this becomes part of the `ServerConfig` built from these params); mirrored here as a
@@ -68,7 +73,8 @@ pub struct IntrospectServerParams {
     #[schemars(length(max = 256))]
     pub args: Vec<String>,
 
-    /// Environment variables for the server process.
+    /// Environment variables for the server process: every entry of the registered definition,
+    /// with its value unchanged unless the name is a credential name.
     ///
     /// Capped at `mcp_execution_core::MAX_ENV_COUNT` (256) entries and
     /// `mcp_execution_core::MAX_ENV_VALUE_LEN` (32KB) per value at runtime. No schemars

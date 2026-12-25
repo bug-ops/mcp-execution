@@ -79,8 +79,10 @@ pub fn build_skill_context(
     // Group tools by category
     let categories = group_by_category(tools);
 
+    let paths = WorkflowPaths::new(server_id, servers_dir);
+
     // Select representative examples
-    let example_tools = select_example_tools(server_id, tools, 5);
+    let example_tools = select_example_tools(&paths, tools, 5);
 
     // Generate skill name: caller-supplied name takes precedence over the default, and — unlike
     // the pre-#435 handler-side override — this is the name actually baked into
@@ -109,7 +111,7 @@ pub fn build_skill_context(
         &categories,
         &example_tools,
         &sanitized_hints,
-        WorkflowPaths::new(server_id, servers_dir),
+        paths,
     );
 
     let server_description = infer_server_description(tools).map(|text| {
@@ -327,7 +329,7 @@ fn humanize_category(name: &str) -> String {
 ///
 /// Prioritizes common CRUD operations and picks one per category.
 fn select_example_tools(
-    server_id: &ServerSlug,
+    paths: &WorkflowPaths,
     tools: &[ParsedToolFile],
     max_examples: usize,
 ) -> Vec<ToolExample> {
@@ -351,7 +353,7 @@ fn select_example_tools(
             let category = tool.category.as_deref().unwrap_or(UNCATEGORIZED);
 
             if tool.name.starts_with(prefix) && !seen_categories.contains(category) {
-                examples.push(build_tool_example(server_id, tool));
+                examples.push(build_tool_example(paths, tool));
                 seen_categories.insert(category.to_string());
             }
         }
@@ -366,7 +368,7 @@ fn select_example_tools(
         let category = tool.category.as_deref().unwrap_or(UNCATEGORIZED);
 
         if !seen_categories.contains(category) {
-            examples.push(build_tool_example(server_id, tool));
+            examples.push(build_tool_example(paths, tool));
             seen_categories.insert(category.to_string());
         }
     }
@@ -375,7 +377,7 @@ fn select_example_tools(
 }
 
 /// Build example for a single tool.
-fn build_tool_example(server_id: &ServerSlug, tool: &ParsedToolFile) -> ToolExample {
+fn build_tool_example(paths: &WorkflowPaths, tool: &ParsedToolFile) -> ToolExample {
     let params: serde_json::Map<String, serde_json::Value> = tool
         .parameters
         .iter()
@@ -395,7 +397,8 @@ fn build_tool_example(server_id: &ServerSlug, tool: &ParsedToolFile) -> ToolExam
         "<tool>"
     };
     let cli_command = format!(
-        "mcp-execution-cli call --from-config {server_id} -- {tool_arg} '{}'",
+        "{} -- {tool_arg} '{}'",
+        paths.call_command,
         serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string())
     );
 
@@ -1181,7 +1184,7 @@ mod tests {
             create_test_tool("delete_branch", Some("branches")),
         ];
 
-        let examples = select_example_tools(&ServerSlug::new("test").unwrap(), &tools, 3);
+        let examples = select_example_tools(&default_paths(), &tools, 3);
 
         assert_eq!(examples.len(), 3);
         // Should prioritize create, list, get
@@ -1264,7 +1267,7 @@ mod tests {
             },
         ];
 
-        let example = build_tool_example(&ServerSlug::new("test").unwrap(), &tool);
+        let example = build_tool_example(&default_paths(), &tool);
 
         assert!(
             example
