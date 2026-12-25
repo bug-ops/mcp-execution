@@ -51,8 +51,8 @@ of those modules in this spec describe internal code.
 
 | Subcommand | Purpose | Key flags |
 |---|---|---|
-| `introspect` | Connect + display server capabilities/tools | `--from-config`, `server` (positional), `--arg`/`-a`, `--env`/`-e`, `--cwd`, `--http`/`--sse`, `--header`, `--detailed`/`-d`, `--connect-timeout-secs`, `--discover-timeout-secs` |
-| `generate` | Introspect + emit a typed TypeScript SDK to `~/.claude/servers/{id}/` | identical transport flags as `introspect` (`--arg`/`-a`, `--env`/`-e`, `--cwd`, `--http`/`--sse`, `--header` — both commands flatten the same `ServerFlags`, so the `-a`/`-e` short aliases apply here too), plus `--name`, `--servers-dir`, `--observed-shapes <FILE>`, `--dry-run` |
+| `introspect` | Connect + display server capabilities/tools | `--from-config`, `server` (positional), `--arg`/`-a`, `--env`/`-e`, `--cwd`, `--http`/`--sse`, `--header`, `--require-post-quantum`, `--detailed`/`-d`, `--connect-timeout-secs`, `--discover-timeout-secs` |
+| `generate` | Introspect + emit a typed TypeScript SDK to `~/.claude/servers/{id}/` | identical transport flags as `introspect` (`--arg`/`-a`, `--env`/`-e`, `--cwd`, `--http`/`--sse`, `--header`, `--require-post-quantum` — both commands flatten the same `ServerFlags`, so the `-a`/`-e` short aliases apply here too), plus `--name`, `--servers-dir`, `--observed-shapes <FILE>`, `--dry-run` |
 | `skill` | Render SKILL.md directly from a generated server's tools (no LLM) | `-s/--server`, `--servers-dir`, `-o/--output`, `--skill-name`, `--hint` (repeatable), `--overwrite`, `--catalog {static,at-load}` (default `static`) |
 | `catalog` | Print a generated server's catalog for a skill that inserts it when it loads (section 8) | `--server`, `--servers-dir` |
 | `server` | Manage `~/.claude/mcp.json` entries | subcommand: `list`, `info <server>`, `validate <server>` (a configured name, not a command line, #796) |
@@ -93,13 +93,13 @@ inside `init_logging`, not at clap-parse time.
 
 `introspect`/`generate` flatten a shared `ServerFlags` (`#[derive(Args)]`,
 private fields, `cli.rs`) holding `from_config`/`server`/`args`/`env`/`cwd`/
-`http`/`sse`/`headers`/`connect_timeout_secs`/`discover_timeout_secs`.
+`http`/`sse`/`headers`/`require_post_quantum`/`connect_timeout_secs`/`discover_timeout_secs`.
 Exclusivity is a single clap `ArgGroup` named `server_source`
 (`required(true)`, default `multiple(false)`) over
 `[from_config, server, http, sse]` — i.e. exactly one of "load from config"
 or "pick a transport" must be chosen, enforced before any command handler
 runs. `from_config` additionally `conflicts_with_all` the non-selector args
-(`args`/`env`/`cwd`/`headers`/the two timeout overrides). `ServerFlags`
+(`args`/`env`/`cwd`/`headers`/`require_post_quantum`/the two timeout overrides). `ServerFlags`
 converts into the closed `ServerSource` domain enum via `TryFrom` (see
 below) once parsing has run — its private fields make the "no selector" /
 "multiple selectors" states unconstructible from outside `cli.rs`, not just
@@ -133,7 +133,7 @@ pub struct McpConfig { pub mcp_servers: BTreeMap<String, ConfigEntry> } // order
 pub type ConfigEntry = Result<McpServerEntry, UnsupportedEntry>;
 pub enum UnsupportedEntry { NotAnObject, Transport(Option<String>), MistypedField(Option<String>), InvalidShape(String) }
 pub struct McpServerEntry { pub transport: McpTransport, pub connect_timeout_secs, pub discover_timeout_secs }
-pub enum McpTransport { Stdio{command,args,env,cwd}, Http{url,headers}, Sse{url,headers} }
+pub enum McpTransport { Stdio{command,args,env,cwd}, Http{url,headers,key_exchange}, Sse{url,headers,key_exchange} }
 pub enum TransportArgs { Stdio{...}, Http{...}, Sse{...} } // raw, unparsed CLI-flag mirror of McpTransport; every variant is a legal state by construction (no all-`None`/"both http and sse" shape exists). `pub` with `pub` fields, so directly constructible by any caller; the real CLI path only ever produces one via `TryFrom<ServerFlags>`, which enforces "exactly one transport" at the ServerFlags -> ServerSource boundary
 ```
 
@@ -189,8 +189,20 @@ introspector logs a warning naming the server and the header names
 ([[../introspector/spec]] section 5, #810).
 
 Flags of the transport that is not selected are clap usage errors (exit 2,
-#797): `--arg`/`--env`/`--cwd` conflict with `--http`/`--sse`, and `--header`
-conflicts with a server command. All of them conflict with `--from-config`.
+#797): `--arg`/`--env`/`--cwd` conflict with `--http`/`--sse`, and `--header` and
+`--require-post-quantum` conflict with a server command. All of them conflict with `--from-config`.
+
+**Post-quantum key exchange (#837).** `--require-post-quantum` and the `mcp.json` key `requirePostQuantum`
+(boolean, http/sse entries) become `mcp_execution_core::KeyExchangePolicy::RequireHybrid` where they are parsed;
+without them the policy is `PreferHybrid`, as before. `TransportArgs` and `McpTransport` carry the enum, and
+`build_core_config`/`build_server_config` pass it to the `ServerConfig` builder, so `introspect`, `generate`,
+`call`, `drift`, `server` and the helper of `run` use it. A key that differs from `requirePostQuantum` only in case,
+`_` or `-` makes the entry unsupported, whatever its value and transport, instead of being warned about and ignored
+like other unknown keys. `requirePostQuantum: true` on a stdio entry makes the entry unsupported with a reason that
+names the key; `false` is accepted. An `http://` URL with the policy is a
+`ValidationError` (exit 2); a server without a hybrid group fails the connection (exit 3) with no second attempt.
+The policy covers the key exchange only: certificates are still verified with classical signatures, and the flag
+help says so.
 
 ### Shared directories and the metadata reader (#618)
 
@@ -377,8 +389,9 @@ failure) through the same `report_and_classify`.
 
 **Log colour (#843).** Log lines carry ANSI codes only when stderr is a terminal and `NO_COLOR` is unset or empty.
 
-**Termination signals (#802).** `introspect`, `generate`, `server`, `call` and `drift` can start a server and have no
-handling of their own (`runner_handles_signals`, an exhaustive match, so a new subcommand must choose).
+**Termination signals (#802).** `introspect`, `generate`, `server`, `setup`, `call` and `drift` can start a server
+or a runtime probe and have no handling of their own (`runner_handles_signals`, an exhaustive match, so a new
+subcommand must choose).
 `execute_command` runs each as a separate task raced against `runtime::signal::Termination` (the subscription of
 `run`, same inherited-ignore rules). The subscription is watched from a thread with a runtime of its own
 (`Termination::watch`, which also times the grace periods), so a command blocked in a write to a pipe nobody reads
@@ -387,14 +400,27 @@ kills its stdio servers, and the exit code is `128 + signal number`; nothing is 
 hold the lock of standard error. A task blocked outside an await is abandoned after `CANCEL_GRACE` (500 ms). `main.rs` then shuts the runtime down with a 500 ms
 bound, which drops whatever tasks are left and their servers.
 
-`run`, `setup` and `helper` subscribe themselves. The generated bridge ends its `helper` with SIGTERM on every normal
+The error of a failed command, of any subcommand, is printed through the same race (#854), so a standard error
+that nobody reads cannot keep a signal from ending the process. If the signals cannot be watched it is printed
+directly.
+
+`run` and `helper` subscribe themselves. The generated bridge ends its `helper` with SIGTERM on every normal
 exit, so `helper` treats a signal like end of input: it stops serving, cancels calls in flight and closes all its
 sessions at once (`SessionPool::close_with_exit_grace`: stdin closed, killed after `EXIT_GRACE` 1 s, waited once for
 all servers, see [[../introspector/spec]]), then exits `128 + signal number`. After `SHUTDOWN_BOUND` (5 s) the
 sessions still open are dropped, which kills their servers. A server whose connect is still in flight is killed at
 once. `run` and `call` do not wait: `Session::close` kills the server as soon as its input is closed. The other
-subcommands start no server and keep the default signal effect. Residual: only the direct child is killed, and SIGKILL
-of the CLI stops nothing.
+subcommands start no server and keep the default signal effect.
+
+**Server process trees (#853).** Every stdio server that `introspect`, `generate`, `server`, `call`, `drift` or the
+helper starts is spawned through `mcp_execution_introspector::ProcessTree`: it leads its own process group (Unix) or
+job (Windows), and killing or dropping it stops the whole tree ([[../introspector/spec]]). `main.rs` calls
+`kill_spawned_processes()` between the runtime shutdown and `process::exit`, so a task stuck outside an await cannot
+leave a server behind (a no-op on Windows, where closing the job handles ends the trees). Because of the group, a
+server receives no terminal signal of its own, and one that prompts on the terminal (an `ssh` passphrase, `sudo`) is
+stopped by the OS and times out. On a terminal with `stty tostop` a stdio server's standard error is a pipe that
+the CLI forwards, so logging does not stop it; see [[../introspector/spec#Process trees]]. Residual: a descendant that
+leaves the group (`setsid`) survives, and SIGKILL of the CLI stops nothing.
 
 `classify_exit_code`/`classify_core_error` walk the `anyhow::Error`'s cause
 chain (not just the top) looking first for a `mcp_execution_core::Error`,
@@ -462,7 +488,9 @@ command.
    afterwards; the result document is printed for every `--format`, also with `--dry-run` (#792). The MCP server's
    `save_categorized_tools` does the same with an empty list. After the export of an empty package, when
    `~/.claude/skills/<id>/SKILL.md` exists, a warning names that file as stale: it may still name the removed tools,
-   and `skill` cannot rewrite it from an empty package (#840).
+   and `skill` cannot rewrite it from an empty package (#840). The check and the warning text are
+   `mcp_execution_skill::stale_skill` ([[../skill/spec]] §8a), which the server's `save_categorized_tools` also
+   uses and returns in `warnings` (#851).
 4. `PackageGenerator::generate` (uncategorized — no LLM step in this
    path, unlike `mcp-server`'s `save_categorized_tools`). When `--observed-shapes <FILE>` is given
    (#587), the file is read **before** the connection attempt by `read_observed_tail` and its text
@@ -652,6 +680,11 @@ or `{"status":"unsupported","reason":...}` with no `command` for an entry this
 tool cannot use (#798). `validate` reports such an entry as
 `valid: false` with the reason, and `info` fails with it.
 
+The stdio precheck of `validate` looks a command up with `which`. A rejected bare name is
+`Command '<name>' not found in PATH`; a command with a path separator is
+`Command '<path>' does not exist or is not an executable file`, with the path passed through
+`sanitize_path_for_error`, because `PATH` is not searched for it (#856).
+
 Every `ValidationResult` message built from an error carries the whole cause
 chain (`{e:#}`) through `escape_error_text`, so a malformed `mcp.json` reports
 its line and column (#821).
@@ -750,14 +783,16 @@ spawn failure gives the "Node.js not found in PATH" message; a read or wait fail
 - Output: `--format json` and `--format text` (compact JSON) carry `runtime` and `caveat` only. The pretty summary
   ends with the two ways to execute tools, `mcp-execution-cli call --from-config <server> -- <tool> '<json>'` and
   `mcp-execution-cli run <script>.mts`, not with a direct run of a tool file, which bypasses the journal, dry run and
-  output budget (#805). The `run` line is printed only for Node.js, the one runtime that has `run`.
+  output budget (#805). The `run` line is printed only for Node.js, the one runtime that has `run`. The next steps
+  name the configuration in `mcp.json` first and then `mcp-execution-cli generate --from-config <server>` (#857).
 - Exhausted: exit 1 with "no usable runtime: Bun and Deno were not found or failed the probe" and the Node.js error
   as its cause.
 
-**Signals.** `setup` races every check against SIGINT, SIGTERM and, on Unix, SIGHUP and SIGQUIT (Ctrl-C and
-Ctrl-Break on Windows), prints `setup cancelled by <SIGNAL>` on stderr and exits `128 + signal number`. A signal
-ignored at startup stays ignored; SIGTERM is always handled. A running probe or `node --version` check and its whole
-process tree are stopped, on timeout as well. Residuals: SIGKILL of `setup` can leave a hanging probe, and a signal in
+**Signals.** `setup` has no signal handling of its own: the runner cancels it like the other commands (section 5,
+#854). On SIGINT, SIGTERM and, on Unix, SIGHUP and SIGQUIT (Ctrl-C and Ctrl-Break on Windows) it is dropped and the
+exit code is `128 + signal number`; nothing is printed, also when `setup` is blocked writing to a full standard
+output or error. A signal ignored at startup stays ignored; SIGTERM is always handled. A running probe or
+`node --version` check and its whole process tree are stopped, on timeout as well. Residuals: SIGKILL of `setup` can leave a hanging probe, and a signal in
 the instant a shim forks can miss that child.
 
 Non-Unix platforms always report `servers_dir_found: false`,
@@ -969,6 +1004,12 @@ itself.
   signal that slips past it is caught by the cancel-first select and kills the freshly spawned node (same exit code).
   A cancelled script reports the trailer status `cancelled by SIGINT|SIGTERM|SIGHUP|SIGQUIT` and JSON `script_status`
   the same text; the call journal summary is printed (the status is not `exit 0`).
+- Writes (#854): every write of the runner (anchor line, type-check diagnostics, report, cancel notice) runs in
+  `spawn_blocking` and is raced against `termination.recv()` (`write_or_stop`). Without a signal it waits without a
+  bound and its error is the run's error. After a signal, earlier or during the write, it gets `CANCEL_GRACE`
+  (500 ms), a further signal ends the wait at once, a write error is only logged, and the result is
+  `Ok(128 + signal number)`. So a full standard output or error that nobody reads cannot keep the run alive.
+  Residual: a log line written by the `run` task itself to such a standard error still blocks signal handling.
 - Wrap-up (`wrap_up` in `commands/run.rs`): after the script ends, `run` waits for `helper.finish()` (closing the helper and
   the MCP sessions) **without a bound** while no signal has arrived, so a normal run always reports its call summary, the
   `--dry-run` report and the journal marker. The bound `WRAP_UP_BOUND` (4 s) applies only once a signal has arrived: the
@@ -1008,8 +1049,9 @@ itself.
   `signal::reset_inherited_child_disposition`) a SIGCHLD handler is registered for the life of the process on Unix,
   replacing an inherited `SIG_IGN`, so spawned processes (`node`, `tsc`, servers) stay waitable. No-op elsewhere. The
   `mcp-execution` server binary does the same (#689, [[../server/spec]]).
-  On Windows (#649) the script and `tsc` are assigned to a job object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, no breakaway) in
-  `ProcessTree` (`runtime/exec.rs`, private `job` module): the job is terminated on timeout, cancel and drop, and after a normal
+  On Windows (#649) the script and `tsc` are assigned to a kill-on-close job object without breakaway (the `win32job` crate) by
+  `ProcessTree` (in `mcp-execution-introspector` since #853, re-exported by `runtime/exec.rs`): dropping the job handle ends
+  the job on timeout, cancel and drop, and after a normal
   exit of the script or `tsc`, which kills leftovers on Windows (Unix does not signal after a normal `tsc` exit). When the job
   cannot be created or the child cannot be assigned, only the direct child is stopped (`kill_on_drop`). Residuals: a process
   started before the assignment can escape the job; a grandchild left by a
@@ -1184,11 +1226,12 @@ it.
   a stream was cut the line `tsc output exceeded 8388608 bytes; remaining diagnostics were not read` follows the bounded
   diagnostics; a `Skipped` outcome is left as is. Each distinct file named by the diagnostics is canonicalized once
   (`distinct_files`, a `HashMap`), not once per diagnostic group. A signal during the type check kills `tsc` (section 16).
-  On Unix `tsc` (and, since #646, the `run` script process) runs in its own process group (`ProcessTree`, `runtime/exec.rs`, #633): on timeout or cancel the whole group
+  On Unix `tsc` (and, since #646, the `run` script process) runs in its own process group (`ProcessTree`, #633): on timeout or cancel the whole group
   gets SIGKILL through `rustix::process::kill_process_group` while the leader is unreaped, so a recycled pgid is never hit,
   and nothing is signalled after a normal exit (a descendant that outlives tsc survives on Unix; unlike the `run` script, which
-  is killed after a normal exit, section 16). On Windows (#649) `tsc` runs in a job object (kill-on-close, no breakaway) that is
-  terminated on timeout, cancel, drop and after a normal exit, with the fallback to the direct child described in section 16.
+  is killed after a normal exit, section 16; `tsc` is awaited with `ProcessTree::wait_leader`, the script and the probe with
+  `ProcessTree::wait`). On Windows (#649) `tsc` runs in a job object (kill-on-close, no breakaway) that is
+  ended on timeout, cancel, drop and after a normal exit, with the fallback to the direct child described in section 16.
   The capture tasks are aborted when the `PipeCapture` is dropped, on every platform. Residual: the unhandled-signal cases
   listed in section 16 leave tsc running.
 - Skipped with a `typecheck skipped: <reason>` notice after the anchor when `tsc` is not on PATH ("tsc was not found on

@@ -11,9 +11,9 @@ use mcp_execution_core::metadata::{
     read_server_metadata_async,
 };
 use mcp_execution_core::{
-    Error as CoreError, HomeDir, REDACTED_PLACEHOLDER, RedactedItems, RedactedMapValues,
-    RedactedUrl, ServerConfig, ServerConfigBuilder, ServerId, ServerIdSlugError, ServerSlug,
-    sanitize_path_for_error,
+    Error as CoreError, HomeDir, KeyExchangePolicy, REDACTED_PLACEHOLDER, RedactedItems,
+    RedactedMapValues, RedactedUrl, ServerConfig, ServerConfigBuilder, ServerId, ServerIdSlugError,
+    ServerSlug, sanitize_path_for_error,
 };
 pub use mcp_execution_core::{ServersDir, SkillsDir};
 use mcp_execution_skill::MAX_SERVER_ID_LENGTH;
@@ -149,6 +149,8 @@ pub enum McpTransport {
         url: String,
         /// HTTP headers sent with every request (e.g. `Authorization`).
         headers: HashMap<String, String>,
+        /// Which TLS key exchange the connection accepts.
+        key_exchange: KeyExchangePolicy,
     },
     /// Server-Sent Events transport.
     Sse {
@@ -156,6 +158,8 @@ pub enum McpTransport {
         url: String,
         /// HTTP headers sent with every request (e.g. `Authorization`).
         headers: HashMap<String, String>,
+        /// Which TLS key exchange the connection accepts.
+        key_exchange: KeyExchangePolicy,
     },
 }
 
@@ -174,15 +178,25 @@ impl fmt::Debug for McpTransport {
                 .field("env", &RedactedMapValues(env))
                 .field("cwd", &cwd.as_deref().map(sanitize_path_for_error))
                 .finish(),
-            Self::Http { url, headers } => f
+            Self::Http {
+                url,
+                headers,
+                key_exchange,
+            } => f
                 .debug_struct("Http")
                 .field("url", &RedactedUrl(url))
                 .field("headers", &RedactedMapValues(headers))
+                .field("key_exchange", key_exchange)
                 .finish(),
-            Self::Sse { url, headers } => f
+            Self::Sse {
+                url,
+                headers,
+                key_exchange,
+            } => f
                 .debug_struct("Sse")
                 .field("url", &RedactedUrl(url))
                 .field("headers", &RedactedMapValues(headers))
+                .field("key_exchange", key_exchange)
                 .finish(),
         }
     }
@@ -220,6 +234,24 @@ impl TransportTag {
     }
 }
 
+/// The policy that `--require-post-quantum` and the `requirePostQuantum` key stand for.
+#[must_use]
+pub const fn key_exchange_policy(require_post_quantum: bool) -> KeyExchangePolicy {
+    if require_post_quantum {
+        KeyExchangePolicy::RequireHybrid
+    } else {
+        KeyExchangePolicy::PreferHybrid
+    }
+}
+
+/// Whether `key` spells `requirePostQuantum` differently in case, `_` or `-` only.
+fn misspells_require_post_quantum(key: &str) -> bool {
+    key.chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .eq("requirepostquantum".chars())
+}
+
 /// Flat, all-optional serde landing zone for a raw `mcp.json` server entry.
 ///
 /// Every field is optional so that stdio, http, and sse shapes can share one
@@ -251,6 +283,8 @@ struct RawMcpServerEntry {
     url: Option<String>,
     #[serde(default)]
     headers: HashMap<String, String>,
+    #[serde(default)]
+    require_post_quantum: bool,
     connect_timeout_secs: Option<u64>,
     discover_timeout_secs: Option<u64>,
     #[serde(flatten)]
@@ -295,6 +329,7 @@ impl fmt::Debug for RawMcpServerEntry {
             )
             .field("url", &self.url.as_deref().map(RedactedUrl))
             .field("headers", &RedactedMapValues(&self.headers))
+            .field("require_post_quantum", &self.require_post_quantum)
             .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field("discover_timeout_secs", &self.discover_timeout_secs)
             .field("extra", &RedactedExtra(&self.extra))
@@ -321,6 +356,17 @@ impl TryFrom<RawMcpServerEntry> for McpServerEntry {
     type Error = String;
 
     fn try_from(raw: RawMcpServerEntry) -> Result<Self, Self::Error> {
+        // Ignoring it, as other unknown keys are, would silently allow a classical key exchange.
+        if raw
+            .extra
+            .keys()
+            .any(|key| misspells_require_post_quantum(key))
+        {
+            return Err(
+                "server entry misspells \"requirePostQuantum\" (check case, \"_\" and \"-\")"
+                    .to_string(),
+            );
+        }
         if !raw.extra.is_empty() {
             let mut keys: Vec<&str> = raw.extra.keys().map(String::as_str).collect();
             keys.sort_unstable();
@@ -348,6 +394,11 @@ impl TryFrom<RawMcpServerEntry> for McpServerEntry {
                 if raw.url.is_some() {
                     return Err("stdio server entry must not set \"url\"".to_string());
                 }
+                if raw.require_post_quantum {
+                    return Err(
+                        "stdio server entry must not set \"requirePostQuantum\"".to_string()
+                    );
+                }
                 let command = raw
                     .command
                     .ok_or_else(|| "stdio server entry requires \"command\"".to_string())?;
@@ -365,7 +416,11 @@ impl TryFrom<RawMcpServerEntry> for McpServerEntry {
                     raw.url,
                     raw.headers,
                 )?;
-                McpTransport::Http { url, headers }
+                McpTransport::Http {
+                    url,
+                    headers,
+                    key_exchange: key_exchange_policy(raw.require_post_quantum),
+                }
             }
             TransportTag::Sse => {
                 let (url, headers) = http_like_transport(
@@ -374,7 +429,11 @@ impl TryFrom<RawMcpServerEntry> for McpServerEntry {
                     raw.url,
                     raw.headers,
                 )?;
-                McpTransport::Sse { url, headers }
+                McpTransport::Sse {
+                    url,
+                    headers,
+                    key_exchange: key_exchange_policy(raw.require_post_quantum),
+                }
             }
         };
 
@@ -647,15 +706,27 @@ fn builder_for_transport(transport: McpTransport) -> ServerConfigBuilder {
             }
             builder
         }
-        McpTransport::Http { url, headers } => {
-            let mut builder = ServerConfig::builder().http_transport(url);
+        McpTransport::Http {
+            url,
+            headers,
+            key_exchange,
+        } => {
+            let mut builder = ServerConfig::builder()
+                .http_transport(url)
+                .key_exchange(key_exchange);
             for (key, value) in headers {
                 builder = builder.header(key, value);
             }
             builder
         }
-        McpTransport::Sse { url, headers } => {
-            let mut builder = ServerConfig::builder().sse_transport(url);
+        McpTransport::Sse {
+            url,
+            headers,
+            key_exchange,
+        } => {
+            let mut builder = ServerConfig::builder()
+                .sse_transport(url)
+                .key_exchange(key_exchange);
             for (key, value) in headers {
                 builder = builder.header(key, value);
             }
@@ -783,6 +854,8 @@ pub enum TransportArgs {
         url: String,
         /// HTTP headers in `KEY=VALUE` format.
         headers: Vec<String>,
+        /// Which TLS key exchange the connection accepts (`--require-post-quantum`).
+        key_exchange: KeyExchangePolicy,
     },
     /// SSE transport: raw CLI flags.
     Sse {
@@ -790,6 +863,8 @@ pub enum TransportArgs {
         url: String,
         /// HTTP headers in `KEY=VALUE` format.
         headers: Vec<String>,
+        /// Which TLS key exchange the connection accepts (`--require-post-quantum`).
+        key_exchange: KeyExchangePolicy,
     },
 }
 
@@ -812,15 +887,25 @@ impl fmt::Debug for TransportArgs {
                         .map(|cwd| sanitize_path_for_error(Path::new(cwd))),
                 )
                 .finish(),
-            Self::Http { url, headers } => f
+            Self::Http {
+                url,
+                headers,
+                key_exchange,
+            } => f
                 .debug_struct("Http")
                 .field("url", &RedactedUrl(url))
                 .field("headers", &RedactedItems(headers))
+                .field("key_exchange", key_exchange)
                 .finish(),
-            Self::Sse { url, headers } => f
+            Self::Sse {
+                url,
+                headers,
+                key_exchange,
+            } => f
                 .debug_struct("Sse")
                 .field("url", &RedactedUrl(url))
                 .field("headers", &RedactedItems(headers))
+                .field("key_exchange", key_exchange)
                 .finish(),
         }
     }
@@ -842,13 +927,23 @@ impl TryFrom<TransportArgs> for McpTransport {
                 env: parse_key_values(&env, "environment variable")?,
                 cwd: cwd.map(PathBuf::from),
             }),
-            TransportArgs::Http { url, headers } => Ok(Self::Http {
+            TransportArgs::Http {
+                url,
+                headers,
+                key_exchange,
+            } => Ok(Self::Http {
                 url,
                 headers: parse_key_values(&headers, "header")?,
+                key_exchange,
             }),
-            TransportArgs::Sse { url, headers } => Ok(Self::Sse {
+            TransportArgs::Sse {
+                url,
+                headers,
+                key_exchange,
+            } => Ok(Self::Sse {
                 url,
                 headers: parse_key_values(&headers, "header")?,
+                key_exchange,
             }),
         }
     }
@@ -1268,6 +1363,7 @@ mod tests {
     use super::home_env::HomeEnv;
     use super::test_isolation::process_per_test;
     use super::*;
+    use mcp_execution_core::Transport;
     use std::assert_matches;
     use std::io::Write;
 
@@ -1314,6 +1410,7 @@ mod tests {
         TransportArgs::Http {
             url: url.to_string(),
             headers: headers.into_iter().map(String::from).collect(),
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         }
     }
 
@@ -1321,6 +1418,7 @@ mod tests {
         TransportArgs::Sse {
             url: url.to_string(),
             headers: headers.into_iter().map(String::from).collect(),
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         }
     }
 
@@ -1680,6 +1778,87 @@ mod tests {
         );
     }
 
+    /// The key exchange policy of the configuration's http/sse transport.
+    fn key_exchange_of(config: &ServerConfig) -> Option<KeyExchangePolicy> {
+        if let Transport::Http { key_exchange, .. } | Transport::Sse { key_exchange, .. } =
+            config.transport()
+        {
+            Some(*key_exchange)
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn the_mcp_json_key_reaches_the_server_config_of_http_and_sse() {
+        for kind in ["http", "sse"] {
+            for (fields, expected) in [
+                (
+                    r#""requirePostQuantum": true,"#,
+                    KeyExchangePolicy::RequireHybrid,
+                ),
+                (
+                    r#""requirePostQuantum": false,"#,
+                    KeyExchangePolicy::PreferHybrid,
+                ),
+                ("", KeyExchangePolicy::PreferHybrid),
+            ] {
+                let json = format!(r#"{{{fields} "type": "{kind}", "url": "https://h/mcp"}}"#);
+                let entry = parse_entry(&serde_json::from_str(&json).unwrap()).unwrap();
+
+                let config = build_core_config(&entry).unwrap();
+
+                assert_eq!(key_exchange_of(&config), Some(expected), "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_flag_policy_reaches_the_server_config() {
+        let transport = TransportArgs::Http {
+            url: "https://h/mcp".to_string(),
+            headers: vec![],
+            key_exchange: key_exchange_policy(true),
+        };
+
+        let (_, config) = build_server_config(transport, None, None).unwrap();
+
+        assert_eq!(
+            key_exchange_of(&config),
+            Some(KeyExchangePolicy::RequireHybrid)
+        );
+    }
+
+    #[test]
+    fn a_required_hybrid_exchange_is_a_stdio_entry_error_only_when_true() {
+        let strict = r#"{"command": "node", "requirePostQuantum": true}"#;
+        assert!(unsupported_reason(strict).contains("requirePostQuantum"));
+
+        let relaxed = r#"{"command": "node", "requirePostQuantum": false}"#;
+        assert!(parse_entry(&serde_json::from_str(relaxed).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_misspelled_require_post_quantum_key_makes_the_entry_unsupported() {
+        for key in [
+            "requirePostquantum",
+            "require_post_quantum",
+            "require-post-quantum",
+            "REQUIREPOSTQUANTUM",
+        ] {
+            for entry in [
+                format!(r#"{{"type": "http", "url": "https://x.test/mcp", "{key}": true}}"#),
+                format!(r#"{{"command": "node", "{key}": false}}"#),
+            ] {
+                let reason = unsupported_reason(&entry);
+                assert!(
+                    reason.contains(r#"misspells "requirePostQuantum""#),
+                    "{reason}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_build_server_config_stdio() {
         let (id, config) = build_server_config(
@@ -1829,6 +2008,7 @@ mod tests {
         let transport = McpTransport::Http {
             url: "https://api.example.com/mcp".to_string(),
             headers: HashMap::from([("Authorization".to_string(), secret.clone())]),
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         };
 
         let debug_output = format!("{transport:?}");
@@ -1847,6 +2027,7 @@ mod tests {
         let transport = McpTransport::Sse {
             url: "https://api.example.com/sse".to_string(),
             headers: HashMap::from([("Authorization".to_string(), secret.clone())]),
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         };
 
         let debug_output = format!("{transport:?}");
@@ -1883,6 +2064,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: "https://api.example.com/mcp".to_string(),
                 headers: HashMap::from([("Authorization".to_string(), secret.clone())]),
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -1905,6 +2087,7 @@ mod tests {
             transport: TransportArgs::Http {
                 url: "https://api.example.com/mcp".to_string(),
                 headers: vec![format!("Authorization={secret}")],
+                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
             },
             connect_timeout_secs: None,
             discover_timeout_secs: None,
@@ -1926,6 +2109,7 @@ mod tests {
         let http = TransportArgs::Http {
             url: "https://api.example.com/mcp".to_string(),
             headers: vec![header_entry.clone()],
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         };
         let http_debug = format!("{http:?}");
         assert!(!http_debug.contains(&header_entry));
@@ -1936,6 +2120,7 @@ mod tests {
         let sse = TransportArgs::Sse {
             url: "https://api.example.com/sse".to_string(),
             headers: vec![header_entry.clone()],
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         };
         let sse_debug = format!("{sse:?}");
         assert!(!sse_debug.contains(&header_entry));
@@ -1975,6 +2160,7 @@ mod tests {
         let http = McpTransport::Http {
             url: format!("https://user:{secret}@api.example.com/mcp?token={secret}"),
             headers: HashMap::new(),
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         };
         let http_debug = format!("{http:?}");
         assert!(!http_debug.contains(secret));
@@ -1983,6 +2169,7 @@ mod tests {
         let sse = McpTransport::Sse {
             url: format!("https://user:{secret}@api.example.com/sse?token={secret}"),
             headers: HashMap::new(),
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         };
         let sse_debug = format!("{sse:?}");
         assert!(!sse_debug.contains(secret));
@@ -2009,6 +2196,7 @@ mod tests {
         let http = TransportArgs::Http {
             url: format!("https://user:{secret}@api.example.com/mcp?token={secret}"),
             headers: vec![],
+            key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
         };
         let http_debug = format!("{http:?}");
         assert!(!http_debug.contains(secret));
@@ -2032,6 +2220,7 @@ mod tests {
                 "someUnknownSecret".to_string(),
                 serde_json::Value::String(secret.to_string()),
             )]),
+            require_post_quantum: false,
         };
 
         let debug_output = format!("{entry:?}");

@@ -73,7 +73,7 @@ pub use types::{
 };
 
 // Re-export server configuration types
-pub use server_config::{ServerConfig, ServerConfigBuilder, Transport};
+pub use server_config::{KeyExchangePolicy, ServerConfig, ServerConfigBuilder, Transport};
 
 // Re-export command validation
 pub use command::{

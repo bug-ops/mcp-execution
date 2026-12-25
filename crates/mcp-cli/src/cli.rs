@@ -14,7 +14,7 @@ use std::str::FromStr;
 use crate::actions::ServerAction;
 use crate::commands::call::CallArgs;
 use crate::commands::catalog::CatalogArgs;
-use crate::commands::common::{ServerSource, TransportArgs};
+use crate::commands::common::{ServerSource, TransportArgs, key_exchange_policy};
 use crate::commands::drift::DriftArgs;
 use crate::commands::run::RunArgs;
 use crate::commands::scripts::ScriptsAction;
@@ -154,8 +154,8 @@ pub struct ServerFlags {
     ///
     /// When specified, all other server configuration options are rejected as conflicting
     /// arguments. The entry of that name holds "command", "args" and "env", or "type": "http" with
-    /// "url" and "headers".
-    #[arg(long = "from-config", conflicts_with_all = ["server", "args", "env", "cwd", "http", "sse", "headers", "connect_timeout_secs", "discover_timeout_secs"])]
+    /// "url", "headers" and "requirePostQuantum".
+    #[arg(long = "from-config", conflicts_with_all = ["server", "args", "env", "cwd", "http", "sse", "headers", "require_post_quantum", "connect_timeout_secs", "discover_timeout_secs"])]
     from_config: Option<String>,
 
     /// Server command (binary name or path)
@@ -197,6 +197,17 @@ pub struct ServerFlags {
     /// add them to its `headers` field instead.
     #[arg(long = "header", num_args = 1, conflicts_with = "server")]
     headers: Vec<String>,
+
+    /// Accept only a post-quantum hybrid TLS key exchange (for HTTP/SSE transport)
+    ///
+    /// Needs an https URL and a server that offers a hybrid group over TLS 1.3; there is no
+    /// fallback. This covers the key exchange only: certificates are still verified with
+    /// classical signatures.
+    ///
+    /// HTTP/SSE only: conflicts with a server command. Conflicts with `--from-config`: set
+    /// "requirePostQuantum": true in the `mcp.json` entry instead.
+    #[arg(long, conflicts_with = "server")]
+    require_post_quantum: bool,
 
     /// Override the connection (handshake) timeout, in seconds.
     ///
@@ -248,6 +259,7 @@ impl fmt::Debug for ServerFlags {
             http,
             sse,
             headers,
+            require_post_quantum,
             connect_timeout_secs,
             discover_timeout_secs,
         } = self;
@@ -269,6 +281,7 @@ impl fmt::Debug for ServerFlags {
             .field("http", &http.as_deref().map(RedactedUrl))
             .field("sse", &sse.as_deref().map(RedactedUrl))
             .field("headers", &RedactedItems(headers))
+            .field("require_post_quantum", require_post_quantum)
             .field("connect_timeout_secs", connect_timeout_secs)
             .field("discover_timeout_secs", discover_timeout_secs)
             .finish()
@@ -299,6 +312,7 @@ impl TryFrom<ServerFlags> for ServerSource {
             http,
             sse,
             headers,
+            require_post_quantum,
             connect_timeout_secs,
             discover_timeout_secs,
         } = flags;
@@ -316,12 +330,20 @@ impl TryFrom<ServerFlags> for ServerSource {
                 discover_timeout_secs,
             }),
             (None, None, Some(url), None) => Ok(Self::Flags {
-                transport: TransportArgs::Http { url, headers },
+                transport: TransportArgs::Http {
+                    url,
+                    headers,
+                    key_exchange: key_exchange_policy(require_post_quantum),
+                },
                 connect_timeout_secs,
                 discover_timeout_secs,
             }),
             (None, None, None, Some(url)) => Ok(Self::Flags {
-                transport: TransportArgs::Sse { url, headers },
+                transport: TransportArgs::Sse {
+                    url,
+                    headers,
+                    key_exchange: key_exchange_policy(require_post_quantum),
+                },
                 connect_timeout_secs,
                 discover_timeout_secs,
             }),
@@ -543,12 +565,11 @@ pub enum Commands {
     /// Call one tool of one server and print its result within the output budget.
     ///
     /// The tool name and an optional JSON object of arguments follow the server flags after
-    /// `--`, e.g. `call --from-config github -- list_issues '{"state":"open"}'`. The result is
-    /// printed in one form for every `--format`.
-    #[command(after_help = "The tool name goes after `--`, for example:\n  \
-        call --from-config github -- create_issue '{\"title\":\"x\"}'\n  \
-        call --http URL -- echo\n  \
-        call fixture-bin -a stdio -- echo '{}'")]
+    /// `--`. The result is printed in one form for every `--format`.
+    #[command(after_long_help = "Examples:\n  \
+        mcp-execution-cli call --from-config github -- create_issue '{\"title\":\"x\"}'\n  \
+        mcp-execution-cli call --http https://api.githubcopilot.com/mcp/ -- list_issues\n  \
+        mcp-execution-cli call github-mcp-server -a stdio -- list_issues '{\"state\":\"open\"}'")]
     Call(CallArgs),
 
     /// Inspect the saved scripts of a skill.
@@ -1606,6 +1627,7 @@ mod tests {
             http: None,
             sse: None,
             headers: vec![],
+            require_post_quantum: false,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -1681,7 +1703,7 @@ mod tests {
 
         match source {
             ServerSource::Flags {
-                transport: TransportArgs::Http { url, headers },
+                transport: TransportArgs::Http { url, headers, .. },
                 ..
             } => {
                 assert_eq!(url, "https://api.example.com/mcp");
@@ -1704,7 +1726,7 @@ mod tests {
 
         match source {
             ServerSource::Flags {
-                transport: TransportArgs::Sse { url, headers },
+                transport: TransportArgs::Sse { url, headers, .. },
                 ..
             } => {
                 assert_eq!(url, "https://api.example.com/sse");

@@ -1,0 +1,102 @@
+//! A stdio server may log to standard error on a terminal with `stty tostop`, although it is not
+//! in the terminal's foreground process group. Without `tostop` it keeps the terminal itself.
+//!
+//! The CLI runs under `sh -c` on a pseudo-terminal created by `fixtures/pty_driver.py` (Python 3
+//! is needed).
+//!
+//! Unix only: terminals.
+
+#![cfg(all(feature = "test-fixtures", unix))]
+
+mod common;
+
+use common::{
+    CLI_BIN, FIXTURE_BIN, SERVER, Sandbox, WATCHDOG, require_node, require_python,
+    run_with_watchdog,
+};
+use serde_json::json;
+
+const DRIVER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pty_driver.py");
+
+/// Logs what its standard error is, then serves as the fixture server.
+const LOGGING_SERVER: &str =
+    "if [ -t 2 ]; then echo log-to-a-tty >&2; else echo log-to-a-pipe >&2; fi\nexec \"$1\"\n";
+
+/// A sandbox whose [`SERVER`] logs before it serves.
+fn sandbox(test: &str) -> Option<Sandbox> {
+    require_python(test).then(|| {
+        let sb = Sandbox::new();
+        let script = sb.script("logging.sh", LOGGING_SERVER);
+        sb.write_mcp_json(&json!({ SERVER: {
+            "command": "sh",
+            "args": [script.display().to_string(), FIXTURE_BIN],
+        }}));
+        sb
+    })
+}
+
+/// Runs the CLI with `args` as the foreground job of a shell on a new terminal, after `setup`,
+/// and returns what the terminal showed.
+///
+/// Job control gives the CLI a process group that is not orphaned, as in an interactive shell:
+/// the kernel stops such a group with `SIGTTOU`, while an orphaned one only gets `EIO`.
+fn on_terminal(sb: &Sandbox, setup: &str, args: &str) -> String {
+    let shell = format!("set -m; {setup}; '{CLI_BIN}' {args}; echo rc=$?");
+    let mut cmd = sb.command_for("python3");
+    cmd.args(["-I", DRIVER, &shell]);
+    let out = run_with_watchdog(&mut cmd, None, WATCHDOG);
+    assert_eq!(out.code, Some(0), "pty driver failed: {}", out.stderr);
+    assert!(out.stdout.contains("rc=0"), "{}", out.stdout);
+    out.stdout
+}
+
+#[test]
+fn a_server_that_logs_on_a_tostop_terminal_is_introspected_and_its_log_shown() {
+    let Some(sb) = sandbox("a_server_that_logs_on_a_tostop_terminal") else {
+        return;
+    };
+
+    let shown = on_terminal(&sb, "stty tostop", "introspect --from-config fixture");
+
+    assert!(shown.contains("log-to-a-pipe"), "{shown}");
+}
+
+/// The runner is a background group while the script holds the terminal, so forwarding the
+/// server's log must not stop it.
+#[test]
+fn a_script_calls_a_logging_server_on_a_tostop_terminal() {
+    let test = "a_script_calls_a_logging_server_on_a_tostop_terminal";
+    let Some(sb) = sandbox(test).filter(|_| require_node(test)) else {
+        return;
+    };
+    sb.generate();
+    let bridge = sb.servers.join(SERVER).join("_runtime/mcp-bridge.ts");
+    let script = sb.script(
+        "call.mts",
+        &format!(
+            "import {{ callMCPTool }} from {bridge:?};\n\
+             await callMCPTool({SERVER:?}, 'echo', {{}}, 'content');\n",
+            bridge = bridge.display().to_string(),
+        ),
+    );
+    let args = format!(
+        "run '{}' --servers-dir '{}' --timeout 30",
+        script.display(),
+        sb.servers.display()
+    );
+
+    let shown = on_terminal(&sb, "stty tostop", &args);
+
+    assert!(shown.contains("log-to-a-pipe"), "{shown}");
+}
+
+#[test]
+fn without_tostop_the_server_keeps_the_terminal_as_its_standard_error() {
+    let Some(sb) = sandbox("without_tostop_the_server_keeps_the_terminal") else {
+        return;
+    };
+
+    let shown = on_terminal(&sb, "stty -tostop", "introspect --from-config fixture");
+
+    assert!(shown.contains("log-to-a-tty"), "{shown}");
+}

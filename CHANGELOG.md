@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **`mcp-execution-introspector`, `-cli`, `-server`**: stdio servers run in their own process group (job on Windows), so terminal prompts no longer work and a SIGKILL of the CLI's group no longer stops a server that ignores end of input; issue #853 (#PR)
+- **`mcp-execution-server`**: SIGHUP and SIGQUIT stop the server's children and exit 129/131 unless inherited as ignored; issue #855 (#PR)
+- **`mcp-execution-core`, `-cli`**: `Transport::Http`/`Sse`, `TransportArgs` and `McpTransport` gain a key-exchange field; issue #837 (#PR)
+- **`mcp-execution-cli`**: `setup` no longer prints `setup cancelled by <SIGNAL>`; issue #854 (#PR)
+- **`mcp-execution-skill`**: four error messages no longer repeat their cause, which stays in `source()`; issue #852 (#PR)
 - **`mcp-execution-codegen`**: a tool named `then` is exported as `then_2`; issue #801 (#859)
 - **`mcp-execution-server`**: `save_categorized_tools` rejects blank categorization fields; issue #800 (#859)
 - **`mcp-execution-core`**: a missing absolute command path is a connection error, not a security policy violation; issue #804 (#859)
@@ -25,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`mcp-execution-cli`**: opt-in `--require-post-quantum` and `requirePostQuantum` allow only hybrid post-quantum key exchange; issue #837 (#PR)
+- **`mcp-execution-server`**: `save_categorized_tools` reports a stale `SKILL.md` in `warnings`; issue #851 (#PR)
+- **Tests**: commands from the generated skill, help `Examples:` blocks and `setup` output are run against the binary, and parsers of untrusted input have property tests; issues #832, #807 (#PR)
 - **`mcp-execution-skill`**: `ServersDirText::resolve` and `ServersDirTextError::Unresolvable`; issue #828 (#859)
 - **`mcp-execution-files`**: `ReplacePolicy` limits which directories an export may replace; issue #789 (#844)
 - **`mcp-execution-skill`**: the generated skill shows the required `mcp.json` entry, MCP tool names and saved scripts; issues #790, #791, #794 (#844)
@@ -42,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mcp-execution-cli`**: `setup` suggests `generate --from-config`; issue #857 (#PR)
+- **`mcp-execution-cli`**: SIGTERM and SIGINT end `run` and `setup` while output is blocked; issue #854 (#PR)
+- **`mcp-execution-cli`**: `server validate` no longer reports a missing command path as not found in `PATH`; issue #856 (#PR)
+- **`mcp-execution-introspector`**: an undecodable reply over SSE fails the request at once; issue #838 (#PR)
+- **CI**: the `adr` label matches `specs/decisions/`; issue #858 (#PR)
 - **`mcp-execution-cli`, `-server`**: SIGTERM and SIGINT (in the CLI also SIGHUP and SIGQUIT) stop the connected stdio server before exit; issue #802 (#859)
 - **`mcp-execution-cli`, `-introspector`**: `helper` gives its stdio servers 1 s to exit after closing their input before killing them; new `Session::close_with_exit_grace`; issue #802 (#859)
 - **`mcp-execution-cli`, `-server`**: redirected logs carry no ANSI color codes; issue #843 (#859)

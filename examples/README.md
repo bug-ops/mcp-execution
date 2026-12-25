@@ -105,6 +105,12 @@ setting `"type"` and `"url"` instead of `"command"`:
 `"type"` defaults to `"stdio"` when `"command"` is set, so existing stdio-only
 configs keep working unchanged.
 
+Set `"requirePostQuantum": true` on an `http` or `sse` entry to accept only a
+post-quantum hybrid TLS key exchange; the URL must be `https://`, and a server
+without a hybrid group is refused. The default, `false`, offers a hybrid group
+first and accepts a classical one. Certificates are verified with classical
+signatures in both modes.
+
 ## What Does Generation Produce?
 
 `generate` writes one TypeScript file per MCP tool, a type-only `catalog.ts` with one signature per tool, and a runtime bridge. A model reads the signatures it needs, then writes a script that calls the tools and prints only the answer. Loops, joins and large results stay in the script.

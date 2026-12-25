@@ -19,6 +19,7 @@ use mcp_execution_core::untrusted::sanitize_untrusted_inline;
 use mcp_execution_core::{Error as CoreError, ServerConfig, ServerId, ServerSlug, counted};
 use mcp_execution_files::{ExportOptions, FilesBuilder, FilesError, ReplacePolicy};
 use mcp_execution_introspector::{Introspector, ServerInfo};
+use mcp_execution_skill::stale_skill;
 use serde::Serialize;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -541,17 +542,8 @@ fn stale_skill_warning(server_info: &ServerInfo) -> Option<String> {
     if !server_info.tools.is_empty() {
         return None;
     }
-    let skill_file = SkillsDir::resolve(None)
-        .ok()?
-        .skill(&server_info.id)
-        .join("SKILL.md");
-    skill_file.exists().then(|| {
-        format!(
-            "the skill file {} is stale: it may still name tools that the server no longer \
-             lists; delete it",
-            skill_file.display()
-        )
-    })
+    let skills_dir = SkillsDir::resolve(None).ok()?;
+    stale_skill(skills_dir.as_path(), &server_info.id).map(|stale| stale.to_string())
 }
 
 /// Renders a [`GenerationResult`] for the given `output_format`.

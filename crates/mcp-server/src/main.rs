@@ -4,8 +4,9 @@
 //! SDK for other MCP servers. Claude provides categorization
 //! intelligence through natural language understanding.
 //!
-//! SIGINT and SIGTERM (Unix) drop the requests in flight, which kills the servers they are
-//! introspecting, and exit 130 or 143.
+//! SIGINT, SIGTERM, SIGHUP and SIGQUIT (Unix) drop the requests in flight, which kills the
+//! servers they are introspecting, and exit 130, 143, 129 or 131. A SIGHUP or SIGQUIT that was
+//! ignored at startup stays ignored.
 //!
 //! # Usage
 //!
@@ -386,19 +387,60 @@ enum Stopped {
     Signalled(ExitCode),
 }
 
-/// Subscribes to SIGINT and SIGTERM and returns a future resolving to the exit code of the first.
+/// Reads the disposition a signal was inherited with.
+// Copied from `mcp-execution-cli`'s `runtime/signal.rs`; a change there must reach this copy.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "inherited signal disposition query (#855); no safe API in std, nix or rustix"
+)]
+mod inherited {
+    use std::ptr;
+
+    /// Whether `signal` is ignored, read without changing it.
+    pub fn is_ignored(signal: libc::c_int) -> bool {
+        // SAFETY: `sigaction` is a plain C struct for which all-zero bytes are a valid value.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: a null `act` makes the call a pure query, and `old` is valid writable memory.
+        let status = unsafe { libc::sigaction(signal, ptr::null(), &raw mut old) };
+        status == 0 && old.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Subscribes to `signal`, unless it was ignored at startup: `nohup` ignores SIGHUP.
+#[cfg(unix)]
+fn subscribe_unless_ignored(
+    signal: libc::c_int,
+) -> std::io::Result<Option<tokio::signal::unix::Signal>> {
+    use tokio::signal::unix::SignalKind;
+
+    if inherited::is_ignored(signal) {
+        return Ok(None);
+    }
+    tokio::signal::unix::signal(SignalKind::from_raw(signal)).map(Some)
+}
+
+/// The next delivery of a subscribed signal; `None` without a subscription.
+#[cfg(unix)]
+async fn delivered(source: &mut Option<tokio::signal::unix::Signal>) -> Option<()> {
+    source.as_mut()?.recv().await
+}
+
+/// Subscribes to the stop signals and returns a future resolving to the exit code of the first.
 ///
 /// # Errors
 ///
 /// Returns an error when a handler cannot be registered or their thread cannot be started.
-// Unlike `run`, a SIGINT ignored at startup is not left ignored: querying the inherited
-// disposition needs `unsafe`, and #802 asks that SIGINT stop the server and its children.
+// Unlike `run`, a SIGINT ignored at startup is not left ignored: #802 asks that SIGINT stop the
+// server and its children.
 #[cfg(unix)]
 fn termination_signal() -> Result<impl Future<Output = ExitCode>> {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut interrupt = signal(SignalKind::interrupt()).context("cannot listen for SIGINT")?;
     let mut terminate = signal(SignalKind::terminate()).context("cannot listen for SIGTERM")?;
+    let mut hangup = subscribe_unless_ignored(libc::SIGHUP).context("cannot listen for SIGHUP")?;
+    let mut quit = subscribe_unless_ignored(libc::SIGQUIT).context("cannot listen for SIGQUIT")?;
     let (send, received) = oneshot::channel();
     // A thread of their own: a log write to a standard error nobody reads can hold every worker,
     // and the signal must arrive all the same.
@@ -406,6 +448,8 @@ fn termination_signal() -> Result<impl Future<Output = ExitCode>> {
         let code = tokio::select! {
             Some(()) = interrupt.recv() => ExitCode::INTERRUPTED,
             Some(()) = terminate.recv() => ExitCode::TERMINATED,
+            Some(()) = delivered(&mut hangup) => ExitCode::HANGUP,
+            Some(()) = delivered(&mut quit) => ExitCode::QUIT,
             else => std::future::pending().await,
         };
         if send.send(code).is_err() {
@@ -467,6 +511,8 @@ fn main() -> Result<()> {
             // Drops every request in flight and with it the servers it spawned. The bound is
             // needed because the blocked read of standard input never returns.
             runtime.shutdown_timeout(SHUTDOWN_GRACE);
+            // A request that outlived the grace period was never dropped.
+            mcp_execution_introspector::kill_spawned_processes();
             std::process::exit(code.as_i32());
         }
     }

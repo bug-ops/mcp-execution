@@ -138,10 +138,8 @@ fn a_stop_signal_stops_the_probe_tree_and_removes_the_probe_file() {
             .unwrap();
         assert_eq!(exit, Some(code), "SIG{signal}: {stderr}");
         assert!(stdout.is_empty(), "SIG{signal}: {stdout}");
-        assert!(
-            stderr.contains(&format!("setup cancelled by SIG{signal}")),
-            "{stderr}"
-        );
+        // Cancelling prints nothing: the write itself could block the exit.
+        assert!(stderr.is_empty(), "SIG{signal}: {stderr}");
         assert_gone(pid, Duration::from_secs(5), "the probe's child");
         assert_eq!(
             fakes.sb.state_files("probe"),

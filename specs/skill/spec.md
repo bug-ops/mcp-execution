@@ -54,6 +54,7 @@ pub use inert::to_inert_skill_text; // section 5a
 pub use parser::{MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES,
     ParsedParameter, ParsedToolFile, ScanError, ScanResult, SkillMetadataError,
     extract_skill_metadata, scan_tools_directory};
+pub use stale::{StaleSkill, stale_skill}; // section 8a
 pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md};
 pub use types::{GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH,
     MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH,
@@ -710,14 +711,25 @@ the stored field with `{:?}` (`Debug`), not `{}` (`Display`) — `Debug`
 escapes such characters to `\u{200d}` — as a required second layer. This
 defends error text that can be LLM-facing (issue #461).
 
+## 8a. `stale_skill` — Skill Without Tools (#851)
+
+`pub fn stale_skill(skills_dir: &Path, server: &ServerId) -> Option<StaleSkill>` returns `Some` only when
+`<skills_dir>/<server>/SKILL.md` exists. It does not read the file: the caller calls it only for a package without
+tools, where any skill written earlier is stale. `StaleSkill`'s `Display` is the one warning text of both callers,
+the CLI `generate` command and the server's `save_categorized_tools`: `the skill file <path> is stale: it may still
+name tools that the server no longer lists; delete it`.
+
 ## 9. Error Conditions
+
+A variant that exposes its cause as `source` does not repeat it in `Display` (#803, #852), so a caller that shows one
+line walks the chain.
 
 `ScanError`: `Io`, `DirectoryNotFound`, `MissingMetadata`, `MetadataEscapesDirectory` (#483, #618: a sidecar that is not a regular file),
 `MetadataParse`, `UnsupportedSchema { found, expected }`, `TooManyFiles`, `FileTooLarge`,
 `StaleMetadata`. `UnsupportedSchema`'s message carries "re-run 'generate' to regenerate this
 server" guidance, matching its sibling `StaleMetadata` (issue #468). `MetadataParse`'s message names only the
-sidecar; the parse error is its `source` and is not repeated in `Display`, so a caller that shows one line walks the
-chain, as the server's `generate_skill` does.
+sidecar, and the parse error is its `source`. `Io` reads `failed to read the server directory or its metadata`
+(sidecar read errors arrive there too), with the I/O error as `source`.
 
 `SkillMetadataError`: `MissingFrontmatter`, `FrontmatterTooLarge`,
 `InvalidYaml`, `MissingField`, `NameTooLong { len, limit }` (issue #419 — `name` exceeded
@@ -731,14 +743,15 @@ Variants: `AbsolutePath`, `ParentTraversal`,
 `TildeComponent` (issue #434/#441 — a literal `~` path component anywhere
 in `output_path`, distinct from `ParentTraversal`; see §8),
 `InvalidPath`, `ServerIdIsSymlink`, `Escape`, `NotADirectory`, `NotAFile`,
-`CreateDir`, `Io`.
+`CreateDir` (`failed to create directory <path>`), `Io` (`failed to resolve skills directory`); both keep the I/O
+error as `source`.
 
 `ServersDirTextError`: `NotAbsolute`, `Unresolvable`, `NotPlainText` (§6); no message carries the path.
 
 `SkillDescriptionError`: `Empty`, `TooLong { len, limit }` (§2); neither carries the text.
 
-`TemplateError`: `AtLoadWithServersDir` (#715), `DelimiterInName`, `NotInert { line }` (§6), and `RenderFailed`, holding `#[source] Box<dyn Error + Send + Sync>`, so no `handlebars` type is public
-(#678). The never-constructed `RegistrationFailed` is removed (#691).
+`TemplateError`: `AtLoadWithServersDir` (#715), `DelimiterInName`, `NotInert { line }` (§6), and `RenderFailed` (`template rendering failed`), holding `#[source] Box<dyn Error + Send + Sync>`, so no `handlebars` type
+is public (#678). The never-constructed `RegistrationFailed` is removed (#691).
 
 ## 10. Cross-Crate Contracts
 
@@ -754,6 +767,7 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 - **Used by** `mcp-cli skill` (directly calls `scan_tools_directory` +
   `build_skill_context` + `render_skill_md`, no LLM/prompt step — see
   [[../cli/spec#skill]]).
+- **Used by** `mcp-cli generate` and `mcp-server`'s `save_categorized_tools` (`stale_skill`, §8a).
 - **Used by** `mcp-server`'s `generate_skill`/`save_skill` tools (returns
   the LLM-facing prompt via `generate_skill`, writes Claude's composed
   content via `save_skill` — see [[../server/spec#generate_skill]] and
@@ -1021,6 +1035,7 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 | `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `SaveSkillResult`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample` | tool parameter and result types | Also the schema of the `mcp-execution` server tools (`NFR-COM-066`) |
 | `resolve_skill_output_path`, `skill_directory_name`, `OutputPathError` | confinement | |
 | `ParsedParameter`, `ParsedToolFile`, `ScanError`, `ScanResult`, `SkillMetadataError`, `TemplateError` | parser and template types | |
+| `stale_skill`, `StaleSkill` | stale-skill check | §8a (#851) |
 | module `scripts` | saved scripts | `RecipeName`, `ToolRef`, `WriteIntent`, `Overwrite`, `ScriptParameter`, `ScriptHeader`, `ScriptError`, `ScriptListing`, `MissingTool`, `CheckReport`, `InvalidScript`, `InvalidScriptReason`, `parse_header`, bounds; the header is a persisted format (`NFR-COM-050`), versioned by `v` = 1, exact match for 1.x (`NFR-COM-054`) |
 | bounds | constants | `MAX_SKILL_NAME_LENGTH`, `MAX_SKILL_DESCRIPTION_LENGTH`, `MAX_USE_CASE_HINT_LENGTH`, `MAX_USE_CASE_HINTS`, `MAX_FILE_SIZE`, `MAX_FRONTMATTER_SIZE`, `MAX_TOOL_FILES`, `MAX_SERVER_ID_LENGTH` |
 

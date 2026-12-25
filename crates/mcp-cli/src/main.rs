@@ -42,6 +42,9 @@ fn main() -> Result<()> {
     let exit_code = runtime.block_on(run(cli))?;
     // Not a plain drop, which waits without bound for a blocked read of standard input.
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    // A task stuck outside an await survives the shutdown, and its processes are in groups of
+    // their own, so nothing else would stop them.
+    mcp_execution_introspector::kill_spawned_processes();
 
     std::process::exit(exit_code.as_i32());
 }

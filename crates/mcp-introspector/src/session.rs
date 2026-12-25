@@ -16,10 +16,9 @@ use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult};
 use rmcp::service::{RunningService, ServiceError};
-use tokio::process::Child;
 
 use crate::{
-    Introspector, LostReply, ReplyWatch, connect_bounded, connect_http_client,
+    Introspector, LostReply, ProcessTree, ReplyWatch, connect_bounded, connect_http_client,
     spawn_introspection_child, stdio_halves, take_child_stdio,
 };
 
@@ -218,9 +217,10 @@ pub enum ToolCallOutcome {
 
 /// A live connection to one MCP server.
 ///
-/// Opened by [`Introspector::connect`]. A stdio session owns its child process; [`close`](Self::close)
-/// kills it and `Drop` is the backstop. [`close_with_exit_grace`](Self::close_with_exit_grace) lets
-/// the server exit on its own first.
+/// Opened by [`Introspector::connect`]. A stdio session owns its server's process tree;
+/// [`close`](Self::close) kills it and `Drop` is the backstop.
+/// [`close_with_exit_grace`](Self::close_with_exit_grace) lets the server exit on its own first.
+/// Either way the processes the server started are stopped with it.
 ///
 /// # Examples
 ///
@@ -241,8 +241,8 @@ pub enum ToolCallOutcome {
 pub struct Session {
     server_id: ServerId,
     client: RunningService<RoleClient, ()>,
-    // `kill_on_drop` is set at spawn, so dropping a session without `close` still kills it.
-    child: Option<Child>,
+    // Dropping the tree kills it, so a session dropped without `close` leaves nothing behind.
+    child: Option<ProcessTree>,
     /// Holds the reason once a stdio server sent a response line over the size cap and the
     /// session was closed because of it.
     watch: Option<ReplyWatch>,
@@ -340,7 +340,7 @@ impl Session {
         }
     }
 
-    /// Closes the session, killing any child process it owns.
+    /// Closes the session, killing any process tree it owns.
     ///
     /// # Examples
     ///
@@ -356,7 +356,7 @@ impl Session {
 
     /// Closes the session like [`close`](Self::close), but gives a child process up to `grace` to
     /// exit on its own, so it can clean up after its input is closed. A child still running then
-    /// is killed.
+    /// is killed, and so is whatever it started and left behind.
     ///
     /// # Examples
     ///
@@ -374,7 +374,7 @@ impl Session {
         if let Some(mut child) = self.child.take()
             && (grace.is_zero()
                 || !matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))))
-            && let Err(error) = child.kill().await
+            && let Err(error) = child.kill_and_wait().await
         {
             tracing::warn!(server = %self.server_id, %error, "failed to terminate MCP server process");
         }
@@ -449,7 +449,7 @@ impl Introspector {
                 match connect_bounded(&server_id, config, ().serve(halves)).await {
                     Ok(client) => (client, Some(child), Some(watch)),
                     Err(error) => {
-                        if let Err(kill_error) = child.kill().await {
+                        if let Err(kill_error) = child.kill_and_wait().await {
                             tracing::warn!(%kill_error, "failed to terminate MCP server process");
                         }
                         // The transport failure a dropped line causes says nothing; the line does.

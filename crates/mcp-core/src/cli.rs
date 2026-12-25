@@ -231,7 +231,7 @@ impl ExitCode {
     /// ```
     pub const TERMINATED: Self = Self(143);
 
-    /// The runner was stopped by SIGHUP (exit code 129, `128 + 1`).
+    /// The process was stopped by SIGHUP (exit code 129, `128 + 1`).
     ///
     /// # Examples
     ///
@@ -242,7 +242,7 @@ impl ExitCode {
     /// ```
     pub const HANGUP: Self = Self(129);
 
-    /// The runner was stopped by SIGQUIT (exit code 131, `128 + 3`).
+    /// The process was stopped by SIGQUIT (exit code 131, `128 + 3`).
     ///
     /// # Examples
     ///

@@ -107,7 +107,7 @@
 'adr':
   - changed-files:
     - any-glob-to-any-file:
-      - 'docs/adr/**/*'
+      - 'specs/decisions/**/*'
 
 # Build configuration
 'build':

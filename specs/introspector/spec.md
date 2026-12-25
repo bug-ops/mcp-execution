@@ -75,16 +75,15 @@ concurrently-discovered servers' log output be correlated.
    builder-constructed `ServerConfig` is already validated (see
    [[../core/spec#Defense in depth]]).
 2. Dispatch on `config.transport()`:
-   - `Stdio` → `discover_via_stdio_process`: spawns the child
-     (`kill_on_drop(true)` as a backstop against a dropped future leaking the
-     process — deliberately *not* relying on `rmcp`'s own `TokioChildProcess`
-     cleanup, whose `tokio::spawn`-based `Drop` can be starved under a
-     short-lived runtime); wires stdout through a **size-bounded** decoder
+   - `Stdio` → `discover_via_stdio_process`: spawns the child as a
+     `ProcessTree` (section [[#Process trees]]), deliberately *not* relying on
+     `rmcp`'s own `TokioChildProcess` cleanup, whose `tokio::spawn`-based
+     `Drop` can be starved under a short-lived runtime; wires stdout through a **size-bounded** decoder
      (`bounded_response_stream`, see [[#4. Response-Line Bounding (stdio)]])
      instead of `rmcp`'s default unbounded `AsyncRwTransport`; always kills
-     the child afterward regardless of outcome.
+     the child and what it started afterward regardless of outcome.
    - `Http`/`Sse` → `discover_via_http`: builds a `StreamableHttpClientTransport`
-     with caller headers converted to `http::HeaderValue`/`HeaderName` and the
+     over this crate's own client (section [[#Transport security]]), with caller headers converted to `http::HeaderValue`/`HeaderName` and the
      response limits of [[#5. HTTP Response Limits]] set explicitly.
 
    Both branches converge on a single private `connect_and_list_tools`
@@ -188,6 +187,21 @@ results of a `Session` as well.
 
 ### Transport security
 
+- The client is built by `build_http_client` (`http_client.rs`) and passed to
+  `StreamableHttpClientTransport::with_client`. It reuses no idle connection and
+  follows only same-origin 307 and 308 redirects, at most 10, which is what
+  `rmcp`'s own default client does (#838).
+- `KeyExchangePolicy::RequireHybrid` (#837) builds a TLS setup whose provider
+  offers only `X25519MLKEM768`, `SECP256R1MLKEM768` and `SECP384R1MLKEM1024`,
+  speaks TLS 1.3 only, verifies certificates with the platform verifier and
+  refuses a plain `http://` request. A server without a hybrid group fails the
+  handshake with `ConnectionFailed`; there is no second attempt. It covers the
+  key exchange only: the certificate chain and the handshake signature stay
+  classical.
+- `rmcp` ends the error chain of a failed handshake above the HTTP client's own
+  causes, so the crate appends them, sanitized and capped, as one more source of
+  the `ConnectionFailed` cause. They name the certificate or TLS alert that
+  failed.
 - The HTTP client is `reqwest` over `rustls` with `aws-lc-rs`. The crate
   requires `rustls` 0.23.49 or later with `prefer-post-quantum`, so the first
   key share is `X25519MLKEM768` (#781); downstream users of the library get the
@@ -197,6 +211,22 @@ results of a `Session` as well.
   or that URL carries userinfo (which the client sends as `Authorization`),
   `connect_http_client` logs a WARN naming the server and the header names,
   never the values (#810). The connection is not refused.
+
+### Replies that do not decode
+
+`rmcp` skips an SSE event that does not decode, so a lost reply would only show as
+a timeout. The client therefore replaces such an event with a JSON-RPC error
+(code -32700, `the server's response could not be decoded: <sanitized reason>`)
+when the event looks like a reply (#838): a top-level `result` or `error` and no
+top-level `method`, read as far as the JSON goes, so a truncated reply counts and
+a nested key does not. In the stream answering a POSTed request the error takes
+that request's id, and an event whose readable id names another request is left
+skipped, so that a later reply can still answer; an id that is absent, cut off
+before it or not a request id does not count as another. A
+numeric id cut in the middle of its digits reads as another request, which then waits for its timeout. On a standalone or
+resumed stream the error takes the id of the event, and an event without one
+stays skipped. Every other undecodable event is still skipped. A tool call then
+returns `ToolCallOutcome::RpcError` and the session stays usable.
 
 ## 6. Error Conditions
 
@@ -209,6 +239,8 @@ results of a `Session` as well.
 | A stdio line over the line cap | `ResourceLimitExceeded { resource: ResourceKind::ResponseLine { server_id }, .. }` |
 | A stdio response that does not decode | `ConnectionFailed`, the cause naming the parser error |
 | An HTTP or SSE reply over its limit | `ConnectionFailed` |
+| An SSE reply that does not decode | `ConnectionFailed` in discovery, `ToolCallOutcome::RpcError` for a tool call |
+| `RequireHybrid` and no hybrid group on the server | `ConnectionFailed` |
 | Accumulated tool count > `MAX_TOOL_COUNT` during paging | `ResourceLimitExceeded { resource: ResourceKind::ToolCount { server_id }, .. }` |
 | Single tool's name/description/schema exceeds its bound | `ResourceLimitExceeded { resource: ResourceKind::ToolNameLength \| DescriptionLength { tool_name } \| InputSchemaSize { tool_name } \| OutputSchemaSize { tool_name }, .. }` |
 | Tool name fails `ToolName::new`'s invariant (e.g. contains `/`, empty) | `ValidationError { field: "tool name", reason }` — hard-fails the *entire* `discover_server` call via `?`-propagation, exactly like an oversized name/description/schema above: a single malformed tool name is not skipped-with-a-warning while the rest of the server's tools are returned (#287) |
@@ -225,8 +257,8 @@ results of a `Session` as well.
   `mcp-codegen`'s responsibility.
 - Dropping the `Introspector::discover_server` future (e.g. a caller racing
   it against its own cancellation via `tokio::select!`) still reliably
-  kills the spawned stdio child, via `kill_on_drop(true)` set at spawn time
-  — not via any code inside `discover_server` itself.
+  kills the spawned stdio child and what it started, via the `Drop` of its
+  `ProcessTree` — not via any code inside `discover_server` itself.
 - `list_tools_bounded` bails out **as soon as** the page that first pushes
   the running total over `MAX_TOOL_COUNT` is fetched — at most one page's
   worth of tools beyond the limit is ever held in memory at once, not the
@@ -239,6 +271,45 @@ results of a `Session` as well.
   (e.g. containing `..` or a path separator) now fails outright instead of
   silently producing an unvalidated value, closing a gap that predates this
   invariant.
+
+### Process trees
+
+Every stdio server is spawned as a `ProcessTree` (#853): on Unix in a process
+group of its own, on Windows in a job object with kill-on-close. Killing or
+dropping the tree signals the whole group, so what a wrapper script or `npx`
+started ends too. On Unix a process-wide registry holds the group leaders that
+have not been reaped; `kill_spawned_processes()` kills all of them and makes later
+spawns fail, for a binary that is about to exit on a signal. It is a no-op on
+Windows, where the job closes with the process. `ProcessTree` and
+`kill_spawned_processes` are `#[doc(hidden)]`, shared with the CLI and the server
+and outside the semver promise.
+
+On Unix a server inherits standard error, unless that is a terminal with
+`stty tostop` set: the server's first write from its background group would stop
+it with `SIGTTOU` and the connect would time out. There it gets a pipe instead,
+and a thread of the spawning process writes the bytes, unchanged, to a copy of
+the standard error descriptor. The thread blocks `SIGTTOU`, because the spawner
+can be in the background itself (under `run` the script holds the terminal), and
+it is never joined, so output cannot hold up the exit. If forwarding cannot be
+set up the server inherits standard error.
+
+Limitations:
+
+- A server's process group is not the foreground group of the terminal, so a
+  server that prompts on the terminal (a password, a `sudo` question) no longer
+  works: it is stopped or gets an error on read. A direct write to `/dev/tty`
+  under `tostop` stops it too.
+- With forwarding, the server's standard error is not a terminal.
+- With forwarding, the lines a server writes just before a quick exit can be
+  lost, including the reason for a failure.
+- `tostop` is looked at once, when the server is spawned; setting it later has no
+  effect.
+- A descendant that left the group and still holds the pipe keeps the forwarding
+  thread alive until the process exits.
+- A descendant that starts its own session or process group is not killed on Unix.
+- If the owning process is killed with `SIGKILL`, the group stays alive on Unix.
+- `kill_spawned_processes` waits at most 200 ms for a spawn in flight. A child whose `exec` takes
+  longer can outlive the exit; it then only sees its standard input close.
 
 ## 8. Cross-Crate Contracts
 
@@ -293,8 +364,8 @@ Ask first: making any consumer read a hint for a decision (that belongs to the d
   `pub(crate)`. `discover` and `connect` both use them, so validation, timeouts and errors are identical.
 - **`Introspector::discover`** returns `Discovery{info, hints}` (`ListingHints{ttl, cache_scope}`, most conservative
   across pages, absent when absent, never used to skip a request); `discover_server` is `discover().map(|d| d.info)`.
-- **`Session`** (`session.rs`) holds the rmcp `RunningService` and the optional child (`kill_on_drop` is the
-  backstop). `call_tool` runs `call_tool_once` under `tokio::time::timeout` and `classify` (the FR-030 extraction,
+- **`Session`** (`session.rs`) holds the rmcp `RunningService` and the optional child's `ProcessTree` (its `Drop` is
+  the backstop). `call_tool` runs `call_tool_once` under `tokio::time::timeout` and `classify` (the FR-030 extraction,
   structured first, content fallback). `close` waits `CLOSE_GRACE` 2 s for the protocol layer, which closes the
   child's stdin, then kills the child. `close_with_exit_grace(grace)` waits up to `grace` for the child to exit
   before killing it (#802; used by the CLI `helper` only). Dropping a `Session` kills the child at once.
@@ -411,7 +482,8 @@ protocol-version decision record.
 
 The `test-fixtures` feature (server-side `rmcp` features for fixture servers) is not a public feature
 (`NFR-COM-033`). `RecoveringCodec` and `DecodedFrame` are `#[doc(hidden)]`, shared with `mcp-server` only (#814), and
-outside the semver promise.
+so are `ProcessTree` and `kill_spawned_processes`, shared with `mcp-cli` and `mcp-server` (#853); all are outside the
+semver promise.
 
 ### Foreign types (`NFR-COM-044`)
 

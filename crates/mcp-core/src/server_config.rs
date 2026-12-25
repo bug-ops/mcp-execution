@@ -77,6 +77,37 @@ const fn default_discover_timeout() -> Duration {
 /// accessors can keep returning a plain `&HashMap` instead of an `Option`.
 static EMPTY_MAP: LazyLock<HashMap<String, String>> = LazyLock::new(HashMap::new);
 
+/// Which TLS key exchange an HTTP or SSE connection accepts.
+///
+/// It covers the key exchange only: in both modes the server's certificate is verified with
+/// classical signatures.
+///
+/// The enum is deliberately exhaustive: a later policy must break every `match` instead of
+/// falling into a default client.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::{KeyExchangePolicy, ServerConfig};
+///
+/// assert_eq!(KeyExchangePolicy::default(), KeyExchangePolicy::PreferHybrid);
+///
+/// let config = ServerConfig::builder()
+///     .http_transport("https://api.example.com/mcp".to_string())
+///     .key_exchange(KeyExchangePolicy::RequireHybrid)
+///     .build();
+/// assert!(config.is_ok());
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyExchangePolicy {
+    /// Offer a post-quantum hybrid group first and accept a classical one.
+    #[default]
+    PreferHybrid,
+    /// Accept only a post-quantum hybrid group over TLS 1.3, which requires an `https` URL.
+    RequireHybrid,
+}
+
 /// Transport-specific configuration for connecting to an MCP server.
 ///
 /// Each variant carries exactly the fields meaningful for that transport, so a config with
@@ -156,6 +187,10 @@ pub enum Transport {
         /// note on [`ServerConfig`]'s own doc comment.
         #[serde(default)]
         headers: HashMap<String, String>,
+
+        /// Which TLS key exchange the connection accepts.
+        #[serde(default)]
+        key_exchange: KeyExchangePolicy,
     },
     /// SSE transport: Server-Sent Events for streaming communication.
     Sse {
@@ -169,6 +204,10 @@ pub enum Transport {
         /// Same shape and redaction guarantee as [`Transport::Http`]'s `headers`.
         #[serde(default)]
         headers: HashMap<String, String>,
+
+        /// Which TLS key exchange the connection accepts.
+        #[serde(default)]
+        key_exchange: KeyExchangePolicy,
     },
 }
 
@@ -187,6 +226,7 @@ impl fmt::Debug for Transport {
     /// let transport = Transport::Http {
     ///     url: "https://user:sk-secret@api.example.com/mcp?token=sk-secret".to_string(),
     ///     headers: HashMap::from([("Authorization".to_string(), "Bearer sk-secret".to_string())]),
+    ///     key_exchange: Default::default(),
     /// };
     ///
     /// let debug_output = format!("{transport:?}");
@@ -208,15 +248,25 @@ impl fmt::Debug for Transport {
                 .field("env", &RedactedMapValues(env))
                 .field("cwd", &cwd.as_deref().map(sanitize_path_for_error))
                 .finish(),
-            Self::Http { url, headers } => f
+            Self::Http {
+                url,
+                headers,
+                key_exchange,
+            } => f
                 .debug_struct("Http")
                 .field("url", &RedactedUrl(url))
                 .field("headers", &RedactedMapValues(headers))
+                .field("key_exchange", key_exchange)
                 .finish(),
-            Self::Sse { url, headers } => f
+            Self::Sse {
+                url,
+                headers,
+                key_exchange,
+            } => f
                 .debug_struct("Sse")
                 .field("url", &RedactedUrl(url))
                 .field("headers", &RedactedMapValues(headers))
+                .field("key_exchange", key_exchange)
                 .finish(),
         }
     }
@@ -447,15 +497,25 @@ impl fmt::Debug for ServerConfig {
                     .field("env", &RedactedMapValues(env))
                     .field("cwd", &cwd.as_deref().map(sanitize_path_for_error));
             }
-            Transport::Http { url, headers } => {
+            Transport::Http {
+                url,
+                headers,
+                key_exchange,
+            } => {
                 s.field("transport", &"http")
                     .field("url", &RedactedUrl(url))
-                    .field("headers", &RedactedMapValues(headers));
+                    .field("headers", &RedactedMapValues(headers))
+                    .field("key_exchange", key_exchange);
             }
-            Transport::Sse { url, headers } => {
+            Transport::Sse {
+                url,
+                headers,
+                key_exchange,
+            } => {
                 s.field("transport", &"sse")
                     .field("url", &RedactedUrl(url))
-                    .field("headers", &RedactedMapValues(headers));
+                    .field("headers", &RedactedMapValues(headers))
+                    .field("key_exchange", key_exchange);
             }
         }
         s.field("connect_timeout", &self.connect_timeout)
@@ -744,6 +804,7 @@ pub struct ServerConfigBuilder {
     cwd: Option<PathBuf>,
     url: Option<String>,
     headers: HashMap<String, String>,
+    key_exchange: KeyExchangePolicy,
     connect_timeout: Duration,
     discover_timeout: Duration,
 }
@@ -764,6 +825,7 @@ impl fmt::Debug for ServerConfigBuilder {
             .field("cwd", &self.cwd.as_deref().map(sanitize_path_for_error))
             .field("url", &self.url.as_deref().map(RedactedUrl))
             .field("headers", &RedactedMapValues(&self.headers))
+            .field("key_exchange", &self.key_exchange)
             .field("connect_timeout", &self.connect_timeout)
             .field("discover_timeout", &self.discover_timeout)
             .finish()
@@ -780,6 +842,7 @@ impl Default for ServerConfigBuilder {
             cwd: None,
             url: None,
             headers: HashMap::new(),
+            key_exchange: KeyExchangePolicy::default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             discover_timeout: DEFAULT_DISCOVER_TIMEOUT,
         }
@@ -998,6 +1061,30 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// Sets which TLS key exchange an HTTP or SSE connection accepts, overriding
+    /// [`KeyExchangePolicy::PreferHybrid`].
+    ///
+    /// [`Self::build`] rejects [`KeyExchangePolicy::RequireHybrid`] for a transport without TLS:
+    /// stdio, or a URL that is not `https`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::{KeyExchangePolicy, ServerConfig};
+    ///
+    /// let err = ServerConfig::builder()
+    ///     .http_transport("http://api.example.com/mcp".to_string())
+    ///     .key_exchange(KeyExchangePolicy::RequireHybrid)
+    ///     .build()
+    ///     .unwrap_err();
+    /// assert!(err.to_string().contains("https"));
+    /// ```
+    #[must_use]
+    pub const fn key_exchange(mut self, policy: KeyExchangePolicy) -> Self {
+        self.key_exchange = policy;
+        self
+    }
+
     /// Sets the connection (handshake) timeout, overriding the 30-second default.
     ///
     /// # Examples
@@ -1056,6 +1143,7 @@ impl ServerConfigBuilder {
     /// Returns `Error::ValidationError` if:
     /// - Command is not set (or is empty) for stdio transport
     /// - URL is not set for HTTP/SSE transport
+    /// - [`KeyExchangePolicy::RequireHybrid`] is set for stdio or for a URL that is not `https`
     ///
     /// Returns `Error::SecurityViolation` or `Error::ValidationError` for any
     /// reason documented on [`validate_server_config`] (forbidden shell
@@ -1110,6 +1198,15 @@ impl ServerConfigBuilder {
                     });
                 }
 
+                if self.key_exchange == KeyExchangePolicy::RequireHybrid {
+                    return Err(crate::Error::ValidationError {
+                        field: "key_exchange".to_string(),
+                        reason: "a required hybrid key exchange needs an https URL; \
+                                 stdio has no TLS"
+                            .to_string(),
+                    });
+                }
+
                 Transport::Stdio {
                     command,
                     args: self.args,
@@ -1126,6 +1223,7 @@ impl ServerConfigBuilder {
                 Transport::Http {
                     url,
                     headers: self.headers,
+                    key_exchange: self.key_exchange,
                 }
             }
             TransportKind::Sse => {
@@ -1137,6 +1235,7 @@ impl ServerConfigBuilder {
                 Transport::Sse {
                     url,
                     headers: self.headers,
+                    key_exchange: self.key_exchange,
                 }
             }
         };
@@ -1786,6 +1885,7 @@ mod tests {
         let transport = Transport::Http {
             url: format!("https://user:{secret}@api.example.com/mcp?token={secret}"),
             headers: HashMap::from([("Authorization".to_string(), secret.to_string())]),
+            key_exchange: KeyExchangePolicy::default(),
         };
 
         let debug_str = format!("{transport:?}");
@@ -1802,6 +1902,7 @@ mod tests {
         let transport = Transport::Sse {
             url: "https://api.example.com/sse".to_string(),
             headers: HashMap::from([("Authorization".to_string(), secret.to_string())]),
+            key_exchange: KeyExchangePolicy::default(),
         };
 
         let debug_str = format!("{transport:?}");

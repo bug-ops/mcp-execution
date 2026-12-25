@@ -322,9 +322,10 @@ handle the new `Result`.
 ```rust
 pub enum Transport {
     Stdio { command: String, args: Vec<String>, env: HashMap<String,String>, cwd: Option<PathBuf> },
-    Http { url: String, headers: HashMap<String,String> },
-    Sse { url: String, headers: HashMap<String,String> },
+    Http { url: String, headers: HashMap<String,String>, key_exchange: KeyExchangePolicy },
+    Sse { url: String, headers: HashMap<String,String>, key_exchange: KeyExchangePolicy },
 }
+pub enum KeyExchangePolicy { #[default] PreferHybrid, RequireHybrid } // closed set; serde kebab-case
 pub struct ServerConfig {
     transport: Transport,           // private
     connect_timeout: Duration,      // private, default 30s, all transports
@@ -344,7 +345,7 @@ applicable" — mirroring `url()`, which was already `Option<&str>` (`None` for 
 
 Builder methods: `command`, `arg`, `args`, `env`, `environment`, `cwd`,
 `http_transport(url)`, `sse_transport(url)`, `url`, `header`, `headers`,
-`connect_timeout`, `discover_timeout`, `build() -> Result<ServerConfig>`. The builder itself
+`connect_timeout`, `discover_timeout`, `key_exchange`, `build() -> Result<ServerConfig>`. The builder itself
 still accumulates all six transport-specific fields as flat, independently-settable state
 (via a private `TransportKind` discriminant) — only the *assembled* `ServerConfig` enforces
 the enum shape; `build()` picks the right `Transport` variant's fields from what was set.
@@ -359,6 +360,15 @@ builder cannot exist without having passed it. Since #313 this is also a
 shape and then run `validate_server_config` before returning an `Err` on failure — so a
 struct literal (impossible outside this module — fields are private) or
 `serde_json::from_str` can no longer bypass validation. See [[#Defense in depth]].
+
+`KeyExchangePolicy` (#837) says which TLS key exchange an `Http`/`Sse` connection accepts.
+`PreferHybrid` (default, also for a config that does not name one) offers a post-quantum hybrid
+group first and still accepts a classical one. `RequireHybrid` accepts only a hybrid group and fails
+otherwise, with no second attempt; how the client enforces it is in
+[[../introspector/spec#Transport security]]. It covers the key exchange only: certificates stay
+classical. `RequireHybrid` with a `stdio` transport is a `ValidationError` from `build()`, and with a
+URL that is not `https://` a `ValidationError` from `validate_server_config` (field `key_exchange` in
+both cases).
 
 `ServerConfig` and `ServerConfigBuilder` both hand-write `Debug` to redact
 `args` (wholesale, via `RedactedItems`), `env`/`headers` (values only, keys
@@ -409,7 +419,8 @@ regardless of transport, before transport-specific checks):
    - `Http`/`Sse` → `validate_network_config`: `url` required,
      `validate_url_scheme` (must be `http://`/`https://`, case-insensitive),
      header name (RFC 7230 `tchar` charset) and value (no control chars)
-     checks, duplicate header names rejected case-insensitively.
+     checks, duplicate header names rejected case-insensitively, and
+     `RequireHybrid` only with an `https://` URL (case-insensitive).
 3. `validate_timeout` on `connect_timeout`/`discover_timeout` — must be
    `> 0` and `<= MAX_TIMEOUT` (10 minutes); **no infinite-timeout option is
    supported by design** (an unbounded wait would let a hung server block
@@ -684,7 +695,8 @@ query-parameter value, or userinfo is ever fed** — this is a deliberate secrec
 an oversight: rotating a credential must never register as configuration drift. The URL is
 parsed via `redact::split_url` (the same parser `RedactedUrl`'s `Debug` impl uses, factored out
 so the two can't disagree about where the authority ends), never via `RedactedUrl`'s `Debug`
-output itself. A bare query parameter (no `=`) and an unparseable URL each contribute a
+output itself. The key-exchange policy, like the timeouts, is not fed: it changes how the server
+is reached, not which server it is. A bare query parameter (no `=`) and an unparseable URL each contribute a
 type-tagged marker rather than literal `<bare>`/`<unparseable>` text, so a real parameter or URL
 segment that happens to contain that literal string cannot collide with the marker.
 
@@ -1293,6 +1305,7 @@ and byte-preserving of each variant's existing `Display` message.
 | Header names differing only by case (`Authorization` vs `authorization`) | Rejected as duplicate (case-insensitive comparison), since `http::HeaderName` would otherwise silently collapse them |
 | Header name containing space/`:`/`@` | Rejected — not a control character, but outside RFC 7230 `tchar` |
 | `mcp.json` with `"transport": "http"` and no `url` | Fails to deserialize (`url` is a required field of `Transport::Http`, not `#[serde(default)]`) — rejected before a `ServerConfig` value exists at all |
+| `RequireHybrid` with an `http://` URL or a `stdio` transport | Rejected with `ValidationError { field: "key_exchange", .. }` |
 | Timeout of exactly `0` | Always rejected — no "infinite timeout" sentinel exists |
 | Timeout of `601s` (`MAX_TIMEOUT` = 600s) | Rejected; `600s` itself is accepted |
 | Absolute-path command that exists but lacks the execute bit | Rejected (Unix only) |
@@ -1336,7 +1349,7 @@ and byte-preserving of each variant's existing `Display` message.
 - **`ExitCode`** gains `CHECK_FAILED` (5: drift found or `scripts check` problems) and `SCRIPT_FAILED` (6: a script
   exited non-zero or was killed by a signal); success 0, error 1, invalid input 2, server error 3, timeout 4. #627 adds
   `INTERRUPTED` (130, the runner stopped by SIGINT) and `TERMINATED` (143, SIGTERM), `128 + signal number` as shells
-  report them; #646 adds `HANGUP` (129, SIGHUP) and `QUIT` (131, SIGQUIT) the same way; `run` is the only command that returns them ([[../cli/spec#`run` (#571, `commands/run.rs`, `runtime/{exec,notice,import_hook}.rs`)]]).
+  report them; #646 adds `HANGUP` (129, SIGHUP) and `QUIT` (131, SIGQUIT) the same way; `run` is the only CLI command that returns them ([[../cli/spec#`run` (#571, `commands/run.rs`, `runtime/{exec,notice,import_hook}.rs`)]]); the `mcp-execution` server binary also exits with these four codes when a signal stops it ([[../server/spec]], #855).
 
 ## 7. Per-tool digests (#688)
 
@@ -1389,7 +1402,7 @@ digest, so it is Ask First and lands only with a schema bump.
 |------|------|-------|
 | `Error`, `ResourceKind`, `Result` | error types | Crate-wide error hierarchy; `Error::ConnectionFailed.server` is a `ServerId` |
 | `ServerId`, `ToolName`, `ServerSlug`, `ServerIdError`, `ServerIdSlugError`, `ToolNameError`, `MAX_SERVER_ID_LENGTH` | typed identifiers | The validated server id of `NFR-COM-035` is built here; the slug rule excludes the Windows reserved device names (#696) |
-| `ServerConfig`, `ServerConfigBuilder`, `Transport` | configuration | Validation runs at construction |
+| `ServerConfig`, `ServerConfigBuilder`, `Transport`, `KeyExchangePolicy` | configuration | Validation runs at construction |
 | `validate_server_config`, `validate_url_scheme`, the `MAX_ARG_*`, `MAX_ENV_*`, `MAX_HEADER_*`, `MAX_URL_LEN` bounds | validation | The bound values are documented limits (`NFR-COM-040`) |
 | `HomeDir`, `HomeDirError`, `ServersDir`, `SkillsDir`, `expand_home` | directories | One resolution of home, servers and skills directories |
 | `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `ConfinementTarget`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_existing`, `resolve_confined_path`, `write_confined_file` | path confinement | Shared by `mcp-execution-skill` and `mcp-execution-server` |
@@ -1429,7 +1442,7 @@ or dependency.
 Structs built outside the crate have a constructor (`new` with the required fields; `ToolAnnotations::not_stated`).
 
 Closed sets (adding a variant is a major change, stated in the rustdoc): `Hint`, `ConfinementTarget`,
-`helper_protocol::ResultSource`.
+`helper_protocol::ResultSource`, `KeyExchangePolicy`.
 
 ### Owned wire formats
 

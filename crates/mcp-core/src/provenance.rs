@@ -30,6 +30,8 @@
 //! environment variable values, header values, query-parameter values, userinfo) from its
 //! preimage — only structural signal (names, counts, the URL's scheme/authority/path) goes in.
 //! Rotating a credential must never register as configuration drift.
+//! The timeouts and the key-exchange policy are left out too: they do not change what the server
+//! offers.
 
 use crate::annotations::{Hint, ToolAnnotations};
 use crate::hex::lower_hex;
@@ -286,11 +288,11 @@ impl ConfigFingerprint {
                     pre.str(name);
                 }
             }
-            Transport::Http { url, headers } => {
+            Transport::Http { url, headers, .. } => {
                 pre.str("http");
                 push_url_and_headers(&mut pre, url, headers);
             }
-            Transport::Sse { url, headers } => {
+            Transport::Sse { url, headers, .. } => {
                 pre.str("sse");
                 push_url_and_headers(&mut pre, url, headers);
             }

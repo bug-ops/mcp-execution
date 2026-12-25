@@ -93,7 +93,7 @@ pub enum OutputPathError {
     },
 
     /// Creating a directory needed to hold the output file failed.
-    #[error("failed to create directory {path}: {source}")]
+    #[error("failed to create directory {path}")]
     CreateDir {
         /// Sanitized display form of the directory that could not be created.
         path: String,
@@ -103,7 +103,7 @@ pub enum OutputPathError {
     },
 
     /// I/O error resolving the base directory itself.
-    #[error("failed to resolve skills directory: {0}")]
+    #[error("failed to resolve skills directory")]
     Io(#[from] std::io::Error),
 }
 

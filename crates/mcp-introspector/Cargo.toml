@@ -58,10 +58,19 @@ test-fixtures = [
     "rmcp/transport-streamable-http-server",
 ]
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["signal"] }
+rustix = { workspace = true, features = ["process", "termios"] }
+
+[target.'cfg(windows)'.dependencies]
+win32job = { workspace = true }
+
 [dependencies]
 futures-util.workspace = true
 http.workspace = true
 mcp-execution-core.workspace = true
+# The same `reqwest` that rmcp uses, so the HTTP transport accepts the client built here.
+reqwest = { workspace = true, features = ["rustls"] }
 rmcp = { workspace = true, features = [
     "client",
     # Selects reqwest's rustls TLS backend for https:// URLs; the
@@ -75,9 +84,9 @@ rmcp = { workspace = true, features = [
     # feature.
     "transport-async-rw",
 ] }
-# Not called directly: raises the minimum `rustls` of the HTTP transport to a
-# release that offers the post-quantum key share first, for downstream users too.
-rustls.workspace = true
+# The minimum version also keeps the post-quantum key share first for downstream users.
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+rustls-platform-verifier.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time"] }
@@ -88,6 +97,8 @@ url.workspace = true
 [dev-dependencies]
 axum.workspace = true
 criterion = { workspace = true, features = ["async_tokio"] }
+rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "net"] }
+tokio-rustls.workspace = true
 tracing-subscriber.workspace = true
