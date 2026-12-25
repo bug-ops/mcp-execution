@@ -7,10 +7,12 @@ use crate::package::observed::{
     OBSERVED_SHAPE_MAX_DEPTH, OBSERVED_SHAPE_MAX_KEY_LEN, OBSERVED_SHAPE_MAX_KEYS,
     OBSERVED_SHAPE_MAX_LINE_BYTES,
 };
+use mcp_execution_core::ServerId;
 use mcp_execution_core::helper_protocol::{
     CLI_PATH_ENV, HELPER_CHANNEL_KEY, HELPER_ENV, HELPER_PROTOCOL_VERSION, HELPER_TOKEN_ENV,
     MAX_HELPER_LINE_BYTES, RUN_MARKER_ENV, ResultSource,
 };
+use mcp_execution_core::provenance::DefinitionFingerprint;
 use mcp_execution_core::untrusted::BARE_IDENTIFIER_PATTERN;
 use serde::{Deserialize, Serialize};
 
@@ -163,16 +165,23 @@ impl ToolCategorization {
 /// from this crate's `observed` constants. Nothing is hand-copied into the template, so a limit
 /// cannot drift between the two ends.
 ///
-/// `identifier_pattern` is private with an accessor and [`Default`] is the only constructor:
+/// `identifier_pattern` is private with an accessor and [`Self::new`] is the only constructor:
 /// an empty pattern would render `new RegExp('')`, which matches every key, so "always populated"
-/// is a property of the type rather than a convention.
+/// is a property of the type rather than a convention. The package id and definition digest are
+/// per package, so there is no `Default`.
 ///
 /// # Examples
 ///
 /// ```
 /// use mcp_execution_codegen::package::BridgeContext;
+/// use mcp_execution_core::provenance::DefinitionFingerprint;
+/// use mcp_execution_core::{ServerConfig, ServerId};
 ///
-/// let context = BridgeContext::default();
+/// let config = ServerConfig::builder().command("docker".to_string()).build().unwrap();
+/// let context = BridgeContext::new(
+///     &ServerId::new("github").unwrap(),
+///     &DefinitionFingerprint::compute(&config),
+/// );
 /// assert_eq!(context.helper_protocol_version, 1);
 /// assert!(context.max_helper_line_bytes > 0);
 /// assert_ne!(context.identifier_pattern(), "");
@@ -212,28 +221,32 @@ pub struct BridgeContext {
     /// Anchored `RegExp` pattern source for the identifier keys a recorded shape may keep,
     /// pre-escaped for embedding inside a single-quoted TypeScript string literal.
     identifier_pattern: String,
+    /// Id of the package's server, pre-escaped for a single-quoted TypeScript string literal
+    /// exactly as the tool files write it.
+    server_id_literal: String,
+    /// Digest of the definition the package was generated from.
+    definition: DefinitionFingerprint,
 }
 
 impl BridgeContext {
-    /// Anchored `RegExp` pattern source for the identifier keys a recorded observed shape may
-    /// keep. Never empty.
+    /// Context for the bridge of the package of `server_id`, generated from `definition`: the
+    /// bridge sends `definition` with every call to `server_id`, and with no other.
     ///
     /// # Examples
     ///
     /// ```
     /// use mcp_execution_codegen::package::BridgeContext;
+    /// use mcp_execution_core::provenance::DefinitionFingerprint;
+    /// use mcp_execution_core::{ServerConfig, ServerId};
     ///
-    /// assert!(!BridgeContext::default().identifier_pattern().is_empty());
+    /// let config = ServerConfig::builder().command("docker".to_string()).build().unwrap();
+    /// let _context = BridgeContext::new(
+    ///     &ServerId::new("github").unwrap(),
+    ///     &DefinitionFingerprint::compute(&config),
+    /// );
     /// ```
     #[must_use]
-    pub fn identifier_pattern(&self) -> &str {
-        &self.identifier_pattern
-    }
-}
-
-impl Default for BridgeContext {
-    /// Populates every field from its canonical source constant.
-    fn default() -> Self {
+    pub fn new(server_id: &ServerId, definition: &DefinitionFingerprint) -> Self {
         Self {
             helper_protocol_version: HELPER_PROTOCOL_VERSION,
             max_helper_line_bytes: MAX_HELPER_LINE_BYTES,
@@ -249,7 +262,33 @@ impl Default for BridgeContext {
             identifier_pattern: crate::package::generator::sanitize_ts_string_literal(
                 BARE_IDENTIFIER_PATTERN,
             ),
+            server_id_literal: crate::package::generator::sanitize_ts_string_literal(
+                server_id.as_str(),
+            ),
+            definition: definition.clone(),
         }
+    }
+
+    /// Anchored `RegExp` pattern source for the identifier keys a recorded observed shape may
+    /// keep. Never empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_codegen::package::BridgeContext;
+    /// use mcp_execution_core::provenance::DefinitionFingerprint;
+    /// use mcp_execution_core::{ServerConfig, ServerId};
+    ///
+    /// let config = ServerConfig::builder().command("docker".to_string()).build().unwrap();
+    /// let context = BridgeContext::new(
+    ///     &ServerId::new("github").unwrap(),
+    ///     &DefinitionFingerprint::compute(&config),
+    /// );
+    /// assert!(!context.identifier_pattern().is_empty());
+    /// ```
+    #[must_use]
+    pub fn identifier_pattern(&self) -> &str {
+        &self.identifier_pattern
     }
 }
 
@@ -328,8 +367,17 @@ mod tests {
     }
 
     #[test]
-    fn test_bridge_context_default() {
-        let context = BridgeContext::default();
+    fn test_bridge_context_new() {
+        let config = mcp_execution_core::ServerConfig::builder()
+            .command("docker".to_string())
+            .build()
+            .unwrap();
+        let context = BridgeContext::new(
+            &ServerId::new("it's").unwrap(),
+            &DefinitionFingerprint::compute(&config),
+        );
+        assert_eq!(context.server_id_literal, r"it\'s");
+        assert_eq!(context.definition, DefinitionFingerprint::compute(&config));
         let _serialized = serde_json::to_string(&context).unwrap();
 
         assert_eq!(

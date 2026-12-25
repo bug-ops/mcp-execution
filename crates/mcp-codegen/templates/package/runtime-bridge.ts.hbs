@@ -60,6 +60,13 @@ const OBSERVED_SHAPE_MAX_KEY_LEN = {{observed_shape_max_key_len}};
 const OBSERVED_SHAPE_MAX_LINE_BYTES = {{observed_shape_max_line_bytes}};
 const OBSERVED_KEY_REGEX = new RegExp('{{{identifier_pattern}}}');
 
+/**
+ * The server this package was generated for, and the digest of its definition at generation. The
+ * helper refuses a call of this server once the definition behind its name no longer matches.
+ */
+const PACKAGE_SERVER_ID = '{{{server_id_literal}}}';
+const PACKAGE_DEFINITION = '{{{definition}}}';
+
 /** Debug mode flag (set via the MCPBRIDGE_DEBUG environment variable). */
 const DEBUG = process.env.MCPBRIDGE_DEBUG === '1';
 
@@ -222,6 +229,8 @@ interface HelperRequest {
   tool: string;
   arguments: Record<string, unknown>;
   result: ResultSource;
+  /** Present only for calls of the package's own server. */
+  definition?: string;
 }
 
 /** A call awaiting its response line. */
@@ -331,7 +340,8 @@ class HelperConnection {
     if (this.failure !== undefined) throw channelClosed(this.failure);
 
     const id = this.nextId++;
-    const request: HelperRequest = { id, server, tool, arguments: args, result };
+    const definition = server === PACKAGE_SERVER_ID ? PACKAGE_DEFINITION : undefined;
+    const request: HelperRequest = { id, server, tool, arguments: args, result, definition };
     const line = JSON.stringify(request) + '\n';
     if (byteLength(line) > MAX_HELPER_LINE_BYTES) {
       throw new McpToolError(

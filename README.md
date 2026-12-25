@@ -183,6 +183,8 @@ mcp-execution-cli call --from-config github -- create_issue '{"owner":"myorg","r
 
 `call` accepts the same server flags as `generate` (`--from-config`, `--http`, `--sse` or a command) and prints the result as one compact JSON line within the output budget. An empty success prints nothing. A tool error exits 3, a non-object or malformed JSON argument exits 2 without echoing it.
 
+A generated server records a digest of the definition it was made from (command, arguments, environment, URL, header names). Only recognised credentials are left out of the digest; put any other secret in a variable with a credential name, such as `DB_PASSWORD`. When the `mcp.json` entry of that name has changed since, `call --from-config` and generated code refuse the call before anything starts and ask you to run `generate` again. For a server generated into another directory, pass `--servers-dir` to `call --from-config`.
+
 A generated tool file also runs directly with Node.js, one JSON object as the argument. This bypasses the call journal, dry run and output budget, so prefer `call` and `run`:
 
 ```bash
@@ -265,7 +267,7 @@ mcp-execution-cli scripts check --server github
 mcp-execution-cli drift --from-config github
 ```
 
-Exit 0: no drift. Exit 5: the tool list or endpoint differs from the recorded one. When the server was generated under another name or into another directory, pass the same `--name` and `--servers-dir` you gave `generate`.
+Exit 0: no drift. Exit 5: the tool list or endpoint (the server definition) differs from the recorded one. When the server was generated under another name or into another directory, pass the same `--name` and `--servers-dir` you gave `generate`.
 
 ### Supported Runtimes
 

@@ -47,7 +47,9 @@ use mcp_execution_core::metadata::{
     CATALOG_FILE_NAME, INDEX_FILE_NAME, MAX_METADATA_FILE_BYTES, METADATA_FILE_NAME,
     METADATA_SCHEMA_VERSION, ServerMetadata, ToolMetadata,
 };
-use mcp_execution_core::provenance::{GenerationProvenance, ToolDigestEntry, ToolEntryDigest};
+use mcp_execution_core::provenance::{
+    DefinitionFingerprint, GenerationProvenance, ToolDigestEntry, ToolEntryDigest,
+};
 use mcp_execution_core::{
     Error, Result, ServerConfig, UNCATEGORIZED, compare_categories, counted,
     is_reserved_device_name,
@@ -483,6 +485,18 @@ impl PackageGenerator<'_> {
         let mut code = GeneratedCode::new();
         let mut total_bytes = 0usize;
         let typescript_names = resolve_typescript_names(&server_info.tools);
+        // Captured before rendering, so the bridge and the sidecar carry one definition digest.
+        let digest_entries: Vec<ToolDigestEntry<'_>> = server_info
+            .tools
+            .iter()
+            .map(ToolInfo::digest_entry)
+            .collect();
+        let provenance = GenerationProvenance::capture(server_config, &digest_entries);
+        // `capture` always records it, so the fallback never runs.
+        let definition = provenance
+            .definition
+            .clone()
+            .unwrap_or_else(|| DefinitionFingerprint::compute(server_config));
 
         let (tool_metadata, catalog_entries) = self.emit_tool_files(
             server_info,
@@ -502,13 +516,17 @@ impl PackageGenerator<'_> {
 
         Self::emit_catalog_file(server_info, catalog_entries, &mut code, &mut total_bytes)?;
 
-        self.emit_scaffolding_files(&mut code, &mut total_bytes)?;
+        self.emit_scaffolding_files(
+            &BridgeContext::new(&server_info.id, &definition),
+            &mut code,
+            &mut total_bytes,
+        )?;
 
         // Generate _meta.json sidecar with structured tool metadata
         add_tracked(
             &mut code,
             &mut total_bytes,
-            Self::create_metadata_file(server_info, server_config, tool_metadata)?,
+            Self::create_metadata_file(server_info, provenance, tool_metadata)?,
         )?;
 
         tracing::debug!("Generated {}", METADATA_FILE_NAME);
@@ -736,14 +754,14 @@ impl PackageGenerator<'_> {
     /// `package.json`, and `tsconfig.json`.
     fn emit_scaffolding_files(
         &self,
+        bridge_context: &BridgeContext,
         code: &mut GeneratedCode,
         total_bytes: &mut usize,
     ) -> Result<()> {
         // Generate runtime bridge (same as non-categorized)
-        let bridge_context = BridgeContext::default();
         let bridge_code = self
             .engine
-            .render("package/runtime-bridge", &bridge_context)?;
+            .render("package/runtime-bridge", bridge_context)?;
 
         add_tracked(
             code,
@@ -985,9 +1003,8 @@ impl PackageGenerator<'_> {
     /// Builds the `_meta.json` sidecar file from per-tool metadata already collected
     /// during the tool-file generation loop.
     ///
-    /// Computes [`GenerationProvenance`] from `server_config` and `server_info.tools` — the
-    /// same inputs this whole call is generating from — so the recorded digest can never drift
-    /// from the files actually emitted.
+    /// `provenance` is captured by the caller from the same inputs this whole call is generating
+    /// from, so the recorded digests can never drift from the files actually emitted.
     ///
     /// Per-tool digests are optional, so all of them are omitted when the file would exceed
     /// [`MAX_METADATA_FILE_BYTES`] with them: they must not make a readable sidecar unreadable.
@@ -998,16 +1015,9 @@ impl PackageGenerator<'_> {
     /// with these plain-data types).
     fn create_metadata_file(
         server_info: &ServerInfo,
-        server_config: &ServerConfig,
+        provenance: GenerationProvenance,
         tools: Vec<ToolMetadata>,
     ) -> Result<GeneratedFile> {
-        let digest_entries: Vec<ToolDigestEntry<'_>> = server_info
-            .tools
-            .iter()
-            .map(ToolInfo::digest_entry)
-            .collect();
-        let provenance = GenerationProvenance::capture(server_config, &digest_entries);
-
         let mut meta = ServerMetadata::new(
             METADATA_SCHEMA_VERSION,
             server_info.id.clone(),

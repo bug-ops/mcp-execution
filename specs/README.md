@@ -132,6 +132,8 @@ sections 16 to 19.
   project relates to the host's code mode; its investigation is deferred.
 - Accepted: `specs/decisions/ADR-670-1-0-api-wire-release-contract.md` (#670), the 1.0 API, wire-format, CLI,
   MSRV and release contract; the stable crate set and OD-1 to OD-5 are all decided.
+- Accepted: `specs/decisions/ADR-786-claude-code-server-sources.md` (#786), servers registered in Claude Code. The
+  call-time definition check (D7) is implemented; sources, approval and expansion are not yet.
 
 `mcp-server` and `mcp-cli` are **parallel front doors** onto the same lower
 four crates (`introspector`/`codegen`/`files`/`skill`) — they do not depend
@@ -262,7 +264,9 @@ resolve_server_config() [cli/common.rs]     introspect_server tool [server/servi
    environment names, the channel key), rendered via Handlebars at generation
    time (`BridgeContext`), so the bridge and the helper cannot drift apart.
    Server connection, validation and negotiation exist once, in
-   `mcp-introspector::Introspector::connect` (#569, #575).
+   `mcp-introspector::Introspector::connect` (#569, #575). A generated package also records the definition it was
+   made from, in `_meta.json` and in the bridge; the helper and `call --from-config` refuse a call by name when the
+   definition has changed ([[decisions/ADR-786-claude-code-server-sources]] D7).
 
 7. **Prompt-injection defense is one primitive (`mcp-core::untrusted`), two
    independent call sites.** Both `mcp-skill` (SKILL.md body + LLM

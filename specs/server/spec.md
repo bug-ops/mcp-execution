@@ -153,6 +153,10 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
   guard against reintroducing SSRF risk, since `ServerConfig`'s own docs
   note this crate is exactly the kind of server-context embedder expected
   to add SSRF allowlisting before ever setting Http/Sse transport.
+- The `command`, `args` and `env` descriptions ask for the registered command, arguments and every environment entry
+  unchanged; only a value under a credential name may differ (#786). The package records a definition fingerprint, and
+  a later call by name is refused when the `~/.claude/mcp.json` entry differs ([[../cli/spec]]). There is no `cwd`
+  parameter, so a server registered with `cwd` has to be generated with the CLI.
 - `server_id` is a `mcp_execution_core::ServerSlug` in the parameter type (#677), so an invalid id never reaches
   a handler: argument deserialization fails and the call returns a **tool result with `isError: true`** naming
   `server_id` and the rule, not a JSON-RPC error (no `-32602`), and without echoing markup from the rejected value.

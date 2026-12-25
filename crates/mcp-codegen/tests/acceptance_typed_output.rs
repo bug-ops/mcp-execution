@@ -313,7 +313,10 @@ fn run_tool_empty_success_resolves_to_nothing_and_exits_zero() {
 }
 
 fn bridge_ts_with(configure: impl FnOnce(&mut BridgeContext)) -> String {
-    let mut context = BridgeContext::default();
+    let mut context = BridgeContext::new(
+        &mcp_execution_core::ServerId::new("fake").unwrap(),
+        &mcp_execution_core::provenance::DefinitionFingerprint::compute(&support::test_config()),
+    );
     configure(&mut context);
     TemplateEngine::new()
         .expect("template engine")
@@ -795,5 +798,17 @@ fn recorder_key_bounds_are_rendered_from_the_bridge_context() {
     assert!(
         shapes[2].get("additionalProperties").is_some(),
         "a 5-char key exceeds 4: {shapes:?}"
+    );
+}
+
+#[test]
+fn bridge_context_identifier_pattern_is_the_one_the_bridge_renders() {
+    let mut pattern = String::new();
+    let bridge = bridge_ts_with(|context| pattern = context.identifier_pattern().to_string());
+
+    assert!(pattern.len() > 1, "{pattern}");
+    assert!(
+        bridge.contains(&format!("new RegExp('{pattern}')")),
+        "{pattern}"
     );
 }

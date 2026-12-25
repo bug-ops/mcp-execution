@@ -82,6 +82,8 @@ mcp-execution-cli call --from-config github -- create_issue '{"owner":"myorg","r
 
 `call` takes the server flags of `generate` (`--from-config NAME`, `--http URL`, `--sse URL`, or a command with `-a`/`-e`), then `--`, the tool name and an optional JSON object. On success the result is printed as one compact JSON line (an empty success prints nothing); a tool error exits 3 and a non-object or malformed JSON argument exits 2 without echoing it.
 
+If the `mcp.json` entry of a generated server has changed since generation, `call --from-config` and the tool files refuse the call and ask you to run `generate` again. Add `--servers-dir` to `call --from-config` for a server generated into another directory.
+
 A generated tool file runs on its own as well, one JSON object as the argument:
 
 ```bash

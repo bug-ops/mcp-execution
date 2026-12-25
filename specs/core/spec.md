@@ -50,7 +50,7 @@ related:
    - `annotations` (#568) — `Hint`, `AnnotationTitle`, `ToolAnnotations`: the typed, sanitized
      shape of the untrusted tool annotations that `mcp-introspector` captures, `mcp-codegen`
      renders and stores, and `provenance` hashes.
-   - `provenance` (issue #468) — `GenerationProvenance`/`ConfigFingerprint`/`ToolDigest`, the
+   - `provenance` (issue #468) — `GenerationProvenance`/`ConfigFingerprint`/`DefinitionFingerprint`/`ToolDigest`, the
      generation-timestamp-and-fingerprint data `mcp-codegen` stamps into every
      `metadata::ServerMetadata` it writes, computed from the same `ServerConfig`/tool list a
      `generate` run is generating from.
@@ -547,6 +547,9 @@ policy suggestions) and `mcp-skill`'s scan all call it, so the rules below canno
 
 #### Registry of v3 fields (single registry for the whole specification package)
 
+`provenance.definition` (#786) is the one optional field added inside version 3 (`NFR-COM-053`): `serde` default, omitted
+when `None`, so an older sidecar stays readable and a missing value means that nothing was recorded.
+
 No other block defines a metadata field of its own; every other block refers here. Version 3 is
 the one bump of the script-first package (FR-034.1, FR-034.2).
 
@@ -634,14 +637,17 @@ hints (read-only with destructive) are stored as advertised.
 ### `provenance` module (`src/provenance.rs`)
 
 ```rust
-pub struct GenerationProvenance { generated_at: jiff::Timestamp, config_fingerprint: ConfigFingerprint, tool_digest: ToolDigest }
+pub struct GenerationProvenance { generated_at: jiff::Timestamp, config_fingerprint: ConfigFingerprint, tool_digest: ToolDigest, definition: Option<DefinitionFingerprint> }
 pub struct ConfigFingerprint(String); // 64 lowercase hex chars (SHA-256)
+pub struct DefinitionFingerprint(String); // same form (#786)
 pub struct ToolDigest(String);        // 64 lowercase hex chars (SHA-256)
 pub struct ToolEntryDigest(String);   // same form, one tool entry; derives Eq + Ord (#688)
 pub struct ToolDigestEntry<'a> { name: &'a str, description: &'a str, input_schema: &'a Value, output_schema: Option<&'a Value>, annotations: Option<&'a ToolAnnotations> } // #[non_exhaustive], pub fields, `new(name, description, input_schema)`
 pub struct DigestFormatError { value: String } // not exactly 64 lowercase hex chars
 impl GenerationProvenance { pub fn capture(config: &ServerConfig, tools: &[ToolDigestEntry<'_>]) -> Self; }
 impl ConfigFingerprint { pub fn compute(config: &ServerConfig) -> Self; }
+impl DefinitionFingerprint { pub fn compute(config: &ServerConfig) -> Self; pub fn as_str(&self) -> &str; }
+impl TryFrom<String> for DefinitionFingerprint; // Error = DigestFormatError
 impl ToolDigest { pub fn compute(entries: &[ToolDigestEntry<'_>]) -> Self; }
 impl ToolEntryDigest { pub fn compute(entry: &ToolDigestEntry<'_>) -> Self; pub fn as_str(&self) -> &str; }
 impl TryFrom<String> for ToolEntryDigest; // Error = DigestFormatError
@@ -665,6 +671,17 @@ one of these types holding a value that violates `as_str`'s documented "64-chara
 lowercase-hex" contract. Both types' own `compute` is the only internal construction path and
 always produces a valid value, so this validation only ever fires against externally-sourced
 (deserialized) data.
+
+#### Definition fingerprint (#786)
+
+`ConfigFingerprint` hashes the number of arguments and no value, so `npx pkg-a` and `npx pkg-b` are equal.
+`DefinitionFingerprint` covers the definition as written: command, `cwd`, argument texts, environment names and values,
+header names, URL and query. A credential contributes a marker only, so rotating it is not a change. `capture` records it
+as `GenerationProvenance::definition`; `GenerationProvenance::new` leaves it `None`. It is compared at call time and by
+`drift` ([[../cli/spec]]). The credential names, field and URL rules, digest input and domain tag
+`mcp-execution:definition-fingerprint:v1` are fixed in [[../decisions/ADR-786-claude-code-server-sources]] section 5;
+changing any of them makes calls through existing packages fail until they are generated again. The masking rules live
+in the private module `masking` (`src/masking.rs`).
 
 #### What provenance does and does not answer
 
@@ -1271,11 +1288,11 @@ a capture of the function. The `untrusted_text` section of `mcp-codegen`'s `shar
 | Consumer | What it depends on from `mcp-core` |
 |---|---|
 | `mcp-introspector` | `counted` (workspace-internal), `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
-| `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` and `counted` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::ToolDigestEntry` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
+| `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` and `counted` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::{ToolDigestEntry, DefinitionFingerprint}` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
 | `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::open_confined_write` directly (issue #504) |
 | `mcp-skill` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path}` |
 | `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path, write_confined_file}` |
-| `mcp-cli` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
+| `mcp-cli` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, DefinitionFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
 
 ## 4. Defense in Depth
 
@@ -1411,7 +1428,7 @@ digest, so it is Ask First and lands only with a schema bump.
 | module `cli` | CLI contract types | `OutputFormat`, `LogFormat`, `ExitCode` (values frozen by `NFR-COM-061`), `ServerConnectionString`, `LOG_FORMAT_ENV_VAR` |
 | module `helper_protocol` | wire constants and types | `HELPER_PROTOCOL_VERSION`, the line bounds, environment names, channel key and `ResultSource` (`NFR-COM-050`, `NFR-COM-034`) |
 | module `metadata` | wire format | `METADATA_SCHEMA_VERSION` (3), `ServerMetadata`, `ToolMetadata`, `ParameterMetadata`, `ResultTypeOrigin`, `MetadataReadError`, `read_server_metadata`, `read_server_metadata_async`, file-name constants, `MAX_TOOL_COUNT`, `MAX_METADATA_FILE_BYTES` |
-| module `provenance` | persisted record | `GenerationProvenance`, `ToolDigestEntry`, `ToolDigest`, `ConfigFingerprint`, `ToolEntryDigest` (`compute`, `as_str`, `Ord`), `DigestFormatError` (#688) |
+| module `provenance` | persisted record | `GenerationProvenance`, `ToolDigestEntry`, `ToolDigest`, `ConfigFingerprint`, `DefinitionFingerprint` (`compute`, `as_str`, #786), `ToolEntryDigest` (`compute`, `as_str`, `Ord`), `DigestFormatError` (#688) |
 | module `untrusted` | injection defense | `sanitize_untrusted_text`, `sanitize_untrusted_inline`, `wrap_untrusted_block`, `is_bare_identifier`, the bound constants |
 
 ### Workspace-internal (`NFR-COM-032`)
@@ -1446,7 +1463,7 @@ Closed sets (adding a variant is a major change, stated in the rustdoc): `Hint`,
 
 ### Owned wire formats
 
-`_meta.json` version 3 (including the optional `tools[].digest`, #688) and helper protocol version 1 ([[#2. Public API Surface]] and
+`_meta.json` version 3 (including the optional `tools[].digest`, #688, and `provenance.definition`, #786) and helper protocol version 1 ([[#2. Public API Surface]] and
 [[#6. Helper Protocol and Exit Codes (as built)]]); rules in `NFR-COM-050` to `NFR-COM-056`.
 
 ## 9. See Also

@@ -884,6 +884,7 @@ mod tests {
             tool: mcp_execution_core::ToolName::new(tool).unwrap(),
             arguments: serde_json::Map::new(),
             result: ResultSource::Content,
+            definition: None,
         }
     }
 

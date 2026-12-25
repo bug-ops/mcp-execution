@@ -435,6 +435,9 @@ remain, the one exception being the trusted `AtLoad` line. Otherwise the result 
 - the catalog path is `<dir>/<server-id>/catalog.ts` (joined with the platform separator);
 - the script command is `mcp-execution-cli run --servers-dir '<dir>' script.ts`, so that `mcp:<id>` imports resolve
   from the same directory;
+- the one-tool command, in the workflow and in every `ToolExample.cli_command`, is
+  `mcp-execution-cli call --from-config <id> --servers-dir '<dir>' -- ...`, so that the call is checked against this
+  package ([[../cli/spec]], #786);
 - the "keep scripts outside" line of the render names `<dir>` with a trailing separator (the prompt has no such line).
 
 `AtLoad` together with a custom directory is `TemplateError::AtLoadWithServersDir`, because the load-time command

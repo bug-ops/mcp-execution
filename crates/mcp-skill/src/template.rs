@@ -139,6 +139,8 @@ pub fn server_entry_example(server_id: &ServerSlug) -> String {
 pub struct WorkflowPaths {
     /// The server's catalog file.
     pub catalog_path: String,
+    /// The command that calls one tool of this server, without the `--` part.
+    pub call_command: String,
     /// The command that runs a script against this servers directory.
     pub run_command: String,
     /// The command that runs a saved script of this server.
@@ -153,6 +155,7 @@ impl WorkflowPaths {
     /// `None` means the default directory, written with a literal `~`.
     pub fn new(server_id: &ServerSlug, servers_dir: Option<&ServersDirText>) -> Self {
         let mut run = "mcp-execution-cli run".to_string();
+        let mut call = format!("mcp-execution-cli call --from-config {server_id}");
         let (catalog_path, servers_root) = servers_dir.map_or_else(
             || {
                 (
@@ -161,7 +164,9 @@ impl WorkflowPaths {
                 )
             },
             |dir| {
-                run = format!("{run} --servers-dir '{}'", dir.as_str());
+                let flag = format!("--servers-dir '{}'", dir.as_str());
+                run = format!("{run} {flag}");
+                call = format!("{call} {flag}");
                 let root = Path::new(dir.as_str());
                 let catalog = root.join(server_id.as_str()).join(CATALOG_FILE_NAME);
                 (
@@ -172,6 +177,7 @@ impl WorkflowPaths {
         );
         Self {
             catalog_path,
+            call_command: call,
             run_command: format!("{run} script.ts"),
             // `run --save` writes under the default skills directory, whatever `--output` was.
             saved_run_command: format!("{run} ~/.claude/skills/{server_id}/scripts/<name>.ts"),
@@ -184,6 +190,7 @@ impl WorkflowPaths {
     fn insert_into(self, server_id: &ServerSlug, value: &mut serde_json::Value) {
         value["server_entry"] = server_entry_example(server_id).into();
         value["catalog_path"] = self.catalog_path.into();
+        value["call_command"] = self.call_command.into();
         value["run_command"] = self.run_command.into();
         value["saved_run_command"] = self.saved_run_command.into();
         value["save_command"] = self.save_command.into();

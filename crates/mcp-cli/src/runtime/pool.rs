@@ -1,9 +1,13 @@
 //! The helper's pool of live server sessions.
 //!
 //! One [`Session`] per server id, opened lazily and shared by all calls of a run. The pool
-//! keeps one `OnceCell` per id and releases its lock before awaiting the connect, so two
+//! keeps one entry per id and releases its lock before awaiting the connect, so two
 //! concurrent first calls to one server produce one initialize and no lock is held across an
 //! await.
+//!
+//! An entry has two cells, the resolved definition and then the session. A request that carries
+//! the digest of another definition is refused between them: it starts no server, and it leaves
+//! an open session serving the calls that match.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,15 +24,26 @@ use tokio::sync::OnceCell;
 
 use super::journal::CallStatus;
 use super::protocol::{ErrorBody, ErrorKind, Request, ResponseBody};
-use crate::commands::common::{ServerSource, resolve_server_config};
+use crate::commands::common::{
+    PackageDirectory, ResolvedServer, ServerSource, resolve_server_config,
+};
 
-/// Most servers a run may have open at once.
+/// Most servers a run may have open, or be opening, at once. A refused request holds none of
+/// these slots once it is answered.
 pub const MAX_POOLED_SERVERS: usize = 16;
 
 /// Most calls in flight at once; further requests queue.
 pub const MAX_INFLIGHT_CALLS: usize = 16;
 
-type Cell = Arc<OnceCell<Session>>;
+/// What the pool holds for one server id: the definition it resolved first, and the session once a
+/// call of that definition was accepted.
+#[derive(Debug, Default)]
+struct Entry {
+    server: OnceCell<ResolvedServer>,
+    session: OnceCell<Session>,
+}
+
+type Cell = Arc<Entry>;
 
 /// Lazily opened sessions, one per server id.
 ///
@@ -71,8 +86,10 @@ impl SessionPool {
 
     /// Performs one call and maps every outcome, including failures, onto a [`CallReply`].
     ///
-    /// The server is opened on first use from `~/.claude/mcp.json`. Runner-written text is in
-    /// `message`; server text only in `server_message`, sanitized and capped.
+    /// The server is opened on first use from `~/.claude/mcp.json`. A request whose
+    /// `definition` differs from that of the resolved server fails without starting or calling
+    /// anything. Runner-written text is in `message`; server text only in `server_message`,
+    /// sanitized and capped.
     ///
     /// # Examples
     ///
@@ -90,11 +107,14 @@ impl SessionPool {
             tool,
             arguments,
             result: result_source,
+            definition,
             ..
         } = request;
         let result = async {
             let cell = self.cell_for(&server)?;
-            let session = self.open(&cell, &server).await?;
+            let resolved = self.resolve(&cell, &server).await?;
+            resolved.check_definition(definition.as_ref(), PackageDirectory::Unknown)?;
+            let session = self.open(&cell, resolved).await?;
             let outcome = session
                 .call_tool(
                     ToolCall::new(&tool, arguments, result_source),
@@ -158,24 +178,49 @@ impl SessionPool {
     fn take_sessions(&self) -> Vec<Session> {
         self.lock()
             .drain()
-            .filter_map(|(_, cell)| Arc::into_inner(cell).and_then(OnceCell::into_inner))
+            .filter_map(|(_, cell)| {
+                Arc::into_inner(cell).and_then(|entry| entry.session.into_inner())
+            })
             .collect()
     }
 
-    /// Opens the session of `cell` once; on failure drops the map entry only if it is still
-    /// this very cell, so a newer attempt is never evicted.
-    async fn open<'a>(&self, cell: &'a Cell, id: &ServerId) -> Result<&'a Session, CoreError> {
-        let opened = cell
+    /// Resolves the definition of `cell` once; on failure drops the map entry only if it is
+    /// still this very cell, so a newer attempt is never evicted.
+    async fn resolve<'a>(
+        &self,
+        cell: &'a Cell,
+        id: &ServerId,
+    ) -> Result<&'a ResolvedServer, CoreError> {
+        let resolved = cell
+            .server
             .get_or_try_init(|| async {
-                let (server_id, config) = resolve_server_config(ServerSource::Config {
+                resolve_server_config(ServerSource::Config {
                     name: id.to_string(),
                 })
-                .map_err(|e| CoreError::InvalidArgument(format!("{e:#}")))?;
-                self.introspector.connect(server_id, &config).await
+                .map_err(|e| CoreError::InvalidArgument(format!("{e:#}")))
+            })
+            .await;
+        if resolved.is_err() {
+            self.evict_if_current(id, cell);
+        }
+        resolved
+    }
+
+    /// Opens the session of `cell` once, evicting like [`Self::resolve`] on failure.
+    async fn open<'a>(
+        &self,
+        cell: &'a Cell,
+        server: &ResolvedServer,
+    ) -> Result<&'a Session, CoreError> {
+        let opened = cell
+            .session
+            .get_or_try_init(|| {
+                self.introspector
+                    .connect(server.id().clone(), server.config())
             })
             .await;
         if opened.is_err() {
-            self.evict_if_current(id, cell);
+            self.evict_if_current(server.id(), cell);
         }
         opened
     }
@@ -192,6 +237,10 @@ impl SessionPool {
         let mut cells = self.lock();
         if let Some(cell) = cells.get(id) {
             return Ok(Arc::clone(cell));
+        }
+        if cells.len() >= MAX_POOLED_SERVERS {
+            // Nothing can be using an entry that only the map holds: clones are made under this lock.
+            cells.retain(|_, cell| cell.session.initialized() || Arc::strong_count(cell) > 1);
         }
         if cells.len() >= MAX_POOLED_SERVERS {
             return Err(CoreError::InvalidArgument(format!(
@@ -329,6 +378,7 @@ mod tests {
             tool: mcp_execution_core::ToolName::new("echo").unwrap(),
             arguments: serde_json::Map::new(),
             result: ResultSource::Content,
+            definition: None,
         }
     }
 
@@ -346,12 +396,24 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_refuses_more_than_the_server_cap() {
+    fn an_entry_without_a_session_or_a_holder_takes_no_slot() {
         let pool = pool();
-        for index in 0..MAX_POOLED_SERVERS {
+        // What a refused request leaves behind: the returned cell is dropped, nothing is opened.
+        for index in 0..=MAX_POOLED_SERVERS {
             pool.cell_for(&ServerId::new(format!("s{index}")).unwrap())
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn the_pool_refuses_more_than_the_server_cap() {
+        let pool = pool();
+        let _in_use: Vec<Cell> = (0..MAX_POOLED_SERVERS)
+            .map(|index| {
+                pool.cell_for(&ServerId::new(format!("s{index}")).unwrap())
+                    .unwrap()
+            })
+            .collect();
 
         assert!(
             pool.cell_for(&ServerId::new("one-too-many").unwrap())

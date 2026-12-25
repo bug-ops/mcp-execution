@@ -115,8 +115,14 @@ pub enum ServerSource {
     Config { name: String },
     Flags { transport: TransportArgs, connect_timeout_secs: Option<u64>, discover_timeout_secs: Option<u64> },
 }
-pub(crate) fn resolve_server_config(source: ServerSource) -> Result<(ServerId, ServerConfig)>;
+pub(crate) fn resolve_server_config(source: ServerSource) -> Result<ResolvedServer>;
 ```
+`ResolvedServer` (#786) holds the id, the validated `ServerConfig` and its `DefinitionFingerprint`; `into_parts()`
+gives the first two. `check_definition(recorded, PackageDirectory::{Default, Given(dir), Unknown})` accepts `None` and
+an equal fingerprint, and otherwise returns `Error::InvalidArgument` (exit 2) that names the server and the command
+`mcp-execution-cli generate --from-config <name>` (with `--servers-dir` for a given directory, or a hint to add it when
+the directory is unknown). It prints no part of either definition.
+
 `ServerSource` is the output of `TryFrom<ServerFlags> for ServerSource`
 (`cli.rs`, needs `ServerFlags`'s private fields). Every value of this type
 is a legal state: `--from-config` and the timeout overrides are folded into
@@ -950,8 +956,8 @@ itself.
   `call --from-config github -- create_issue '{"title":"x"}'` and `call --http URL -- echo`. `ServerFlags` is
   unchanged, so `introspect`, `generate` and `drift` keep their positional server.
 - Flow: the tool name is validated as `ToolName` and the argument as a single JSON object before the server config is
-  resolved (exit 2; the error carries only the JSON error class and line and column, never argument text); then
-  `Introspector::connect`, one `Session::call_tool` with `CALL_TIMEOUT` 60 s, then `close`.
+  resolved (exit 2; the error carries only the JSON error class and line and column, never argument text); then the
+  definition check below (`--from-config` only), `Introspector::connect`, one `Session::call_tool` with `CALL_TIMEOUT` 60 s, then `close`.
 - Output: result within the 16 KiB budget, over-budget output spilled with a notice naming path and byte count. A
   tool-reported or JSON-RPC error is one stderr line and exit 3; an empty success prints nothing and exits 0. Exit
   codes otherwise come from the classifier (invalid input 2, connection failure 3, timeout 4).
@@ -961,6 +967,12 @@ itself.
   `serde_json::to_string` (a string is quoted); `--format` is ignored. This matches the generated wrapper's
   `JSON.stringify`. The earlier raw-string form is withdrawn. `DEFAULT_CALL_TIMEOUT` (60 s) now lives in
   `runtime/helper.rs` and is shared by `call`, `helper` and `run`. The wave-1 raw-string form was rejected by the architect.
+- Definition check (#786, [[../decisions/ADR-786-claude-code-server-sources]] D7): with `--from-config`, `call` reads
+  `provenance.definition` from `_meta.json` of the package of that name (`--servers-dir`, default `~/.claude/servers`)
+  and refuses a different definition before anything starts (exit 2). No package, a sidecar of another schema version
+  or one without the field passes; a name that is not a valid server slug has no package; a sidecar that exists but
+  cannot be read fails the call (exit 2). `--servers-dir` without `--from-config` is exit 2, checked in the command
+  because clap drops `requires` against a conflicting flag. `call` with `--http`, `--sse` or a command is not checked.
 
 ### `run` (#571, `commands/run.rs`, `runtime/{exec,notice,import_hook}.rs`)
 
@@ -1124,7 +1136,7 @@ itself.
 ### `drift` (#580, `commands/drift.rs`)
 
 - Flow: `ServerFlags`, `resolve_server_config`, `~/.claude/servers/<server id>/_meta.json` read through
-  `read_generated_metadata_async` (bounded, regular non-symlink file, schema v3; section 3), `Introspector::discover()`, fingerprint first, then `ToolDigest::compute` over
+  `read_generated_metadata_async` (bounded, regular non-symlink file, schema v3; section 3), `Introspector::discover()`, endpoint first (the recorded `definition` against the resolved one; `config_fingerprint` when none is recorded, #786), then `ToolDigest::compute` over
   `ToolInfo::digest_entry`, then a name diff. Types: `DriftOutcome{NoDrift,EndpointDiffers,ToolsDiffer{added,removed,changed}}`; a per-tool digest comparison follows the name diff.
 - Exit: 0 no drift; 5 (`CHECK_FAILED`) drift or endpoint differs; could-not-complete errors use the runner
   classification (a missing directory gives 1; a `_meta.json` schema-version mismatch gives 2, distinct from drift, #618). Writes nothing; prints no descriptions.
@@ -1184,8 +1196,12 @@ it.
 - Ownership (#620, #628): `CallHooks::execute` and `SessionPool::call` take the `Request` by value and move its arguments
   into the `ToolCall`; `classify` takes the `CallToolResult` by value and moves the value out; the journal digest and
   argument size are computed from the arguments map by reference, before the move, without cloning it.
-- Pool (`pool.rs`): `ServerId` to `Arc<OnceCell<Session>>`; the lock is released before the connect await; a failed
-  init evicts only when `Arc::ptr_eq` matches; `MAX_POOLED_SERVERS` 16. Servers resolve through
+- Pool (`pool.rs`): `ServerId` to `Arc<Entry>`, two `OnceCell`s (the `ResolvedServer`, then the `Session`); the lock is
+  released before any await; `check_definition` runs on every request, before connecting and before reusing a session
+  (#786), and a refusal neither starts a server nor closes an open session. A failed resolution or connection evicts
+  only when `Arc::ptr_eq` matches; `MAX_POOLED_SERVERS` 16, and at the cap an entry with no session and no request
+  holding it (a refused one) is dropped, so a refusal keeps no slot. The request field `definition` is optional and omitted when absent; a request
+  without it is not checked. Servers resolve through
   `resolve_server_config(ServerSource::Config)`, so the helper reads `mcp.json` (`HelperConfig::servers_dir` also
   feeds the dry-run suggestions, see section 18). Every outcome maps to a `ResponseBody`; runner text goes in `message` and server text only in
   `server_message`; failure texts are sanitized and capped at 500 characters.
@@ -1550,6 +1566,8 @@ drift check (FR-045, #580), not to this component. FR-038.4 is satisfied by neve
 | FR-039.9 | WHEN the call exceeds its time limit THE SYSTEM SHALL fail with the timeout code and shut the connection down | must |
 | FR-039.10 | WHEN the call ends THE SYSTEM SHALL terminate any server process it started | must |
 | FR-039.11 | THE SYSTEM SHALL map failures to the CLI's exit codes; the classification of a tool-reported error is stated, not implied | must |
+| FR-039.12 | WHEN a call by name, from `call --from-config` or from generated code, finds a definition that differs from the one the package recorded THE SYSTEM SHALL fail it before any process starts or request is sent, name the command that generates the package again, and print no part of either definition | must |
+| FR-039.13 | WHERE the package recorded no definition, or no package of that name exists, THE SYSTEM SHALL make the call | must |
 
 **Constraints.**
 
@@ -1791,7 +1809,7 @@ recorded at generation. `rmcp` 3.10.0, the version locked when this was written,
 | ID | Requirement | Priority |
 |----|-------------|----------|
 | FR-045.10 | WHEN the check runs THE SYSTEM SHALL resolve the server as `generate` does (`ServerSource`, §3) and obtain the live tool list through `Introspector::discover_server`, adding no second connection path, and SHALL derive the generated directory as `generate` derives it (§7 step 2) | must |
-| FR-045.11 | WHEN the check compares THE SYSTEM SHALL compute the live digest with the one mapping and function `generate` uses, and WHEN the config fingerprint differs from the recorded one SHALL report that the endpoint differs rather than present a tool difference as the server changing | must |
+| FR-045.11 | WHEN the check compares THE SYSTEM SHALL compute the live digest with the one mapping and function `generate` uses, and WHEN the definition fingerprint (or, where none is recorded, the config fingerprint) differs from the recorded one SHALL report that the endpoint differs rather than present a tool difference as the server changing | must |
 | FR-045.12 | WHEN the digests differ THE SYSTEM SHALL name the tools present only in the live list and only in `_meta.json`; WHEN the names are identical but the digests differ and no per-tool digests are recorded THE SYSTEM SHALL report that the tool list differs and that which tool changed cannot be determined from the recorded data | must |
 | FR-045.13 | WHERE per-tool digests are recorded THE SYSTEM SHALL also name tools present on both sides whose digest differs, and a change confined to tool annotations SHALL be reported as drift once the digest decision of the `_meta.json` v3 registry allows it | should |
 | FR-045.14 | THE SYSTEM SHALL exit with distinct codes usable in CI for no drift, drift detected, and check could not complete (connection, timeout, unreadable or unsupported sidecar, invalid input) | must |

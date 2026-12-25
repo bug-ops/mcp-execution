@@ -95,6 +95,27 @@ fn drift_names_added_and_removed_tools_and_exits_5() {
 fn drift_reports_a_different_endpoint_instead_of_a_tool_difference() {
     let sb = prepared();
     sb.edit_meta("fixture", |meta| {
+        meta["provenance"]["definition"] = json!(DIFFERENT_DIGEST);
+    });
+
+    let out = drift(&sb);
+
+    assert_eq!(out.code, Some(5), "stderr: {}", out.stderr);
+    assert!(
+        out.stdout.to_lowercase().contains("endpoint"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn drift_without_a_definition_compares_the_config_fingerprint() {
+    let sb = prepared();
+    sb.edit_meta("fixture", |meta| {
+        meta["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("definition");
         meta["provenance"]["config_fingerprint"] = json!(DIFFERENT_DIGEST);
     });
 

@@ -38,6 +38,7 @@ mod confinement;
 mod error;
 mod hex;
 mod home;
+mod masking;
 mod path;
 mod redact;
 mod server_config;
