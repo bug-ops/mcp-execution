@@ -21,10 +21,9 @@ use thiserror::Error;
 pub enum OutputDirError {
     /// `server_id` failed [`mcp_execution_core::ServerSlug::new`]'s slug-format check
     /// (e.g. it is empty, too long, or contains a character other than a lowercase ASCII
-    /// letter, digit, or hyphen). `source` carries the precise reason; the message is derived
-    /// from it rather than hardcoded, so it can't independently drift from the actual rule
-    /// enforced.
-    #[error("invalid server_id {server_id:?}: {source}")]
+    /// letter, digit, or hyphen). `source` carries the precise reason, so the message does not
+    /// state a rule that could drift from the one enforced.
+    #[error("invalid server_id {server_id:?}")]
     InvalidServerId {
         /// Sanitized display form of the rejected server id (see
         /// [`mcp_execution_core::untrusted::sanitize_untrusted_inline`]). The `{server_id:?}`
@@ -79,7 +78,7 @@ pub enum OutputDirError {
     },
 
     /// Creating a directory needed along the path failed.
-    #[error("failed to create directory {path}: {source}")]
+    #[error("failed to create directory {path}")]
     CreateDir {
         /// Sanitized display form of the directory that could not be created.
         path: String,
@@ -89,7 +88,7 @@ pub enum OutputDirError {
     },
 
     /// I/O error resolving the base directory itself.
-    #[error("failed to resolve servers directory: {0}")]
+    #[error("failed to resolve servers directory")]
     Io(#[from] std::io::Error),
 }
 
@@ -232,6 +231,31 @@ pub async fn resolve_output_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #861: a cause is in `source()` only, so walking the chain prints it once.
+    #[test]
+    fn causes_are_not_repeated_in_display() {
+        use std::error::Error as _;
+
+        const CAUSE: &str = "the-underlying-cause";
+        let io = || std::io::Error::other(CAUSE);
+        for error in [
+            OutputDirError::CreateDir {
+                path: "p".to_string(),
+                source: io(),
+            },
+            OutputDirError::from(io()),
+        ] {
+            assert!(!error.to_string().contains(CAUSE), "{error}");
+            assert_eq!(error.source().unwrap().to_string(), CAUSE);
+        }
+
+        let invalid = OutputDirError::from(ConfinementError::InvalidSegment {
+            segment: "UP".to_string(),
+        });
+        let cause = invalid.source().unwrap().to_string();
+        assert!(!invalid.to_string().contains(&cause), "{invalid}");
+    }
     use std::assert_matches;
     use tempfile::TempDir;
 

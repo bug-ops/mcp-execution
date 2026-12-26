@@ -139,7 +139,7 @@ pub enum ConfinementError {
     },
 
     /// Creating a directory needed along the path failed.
-    #[error("failed to create directory {path}: {source}")]
+    #[error("failed to create directory {path}")]
     CreateDir {
         /// Sanitized display form of the directory that could not be created.
         path: String,
@@ -149,7 +149,7 @@ pub enum ConfinementError {
     },
 
     /// I/O error resolving the base directory or a path component.
-    #[error("failed to resolve confined path: {0}")]
+    #[error("failed to resolve confined path")]
     Io(#[from] std::io::Error),
 }
 
@@ -606,7 +606,7 @@ pub enum RegularFileError {
     NotRegularFile,
 
     /// The file could not be opened or examined.
-    #[error("file is unreadable: {0}")]
+    #[error("file is unreadable")]
     Io(#[source] io::Error),
 }
 
@@ -784,6 +784,25 @@ pub async fn resolve_confined_existing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #861: a cause is in `source()` only, so walking the chain prints it once.
+    #[test]
+    fn io_causes_are_not_repeated_in_display() {
+        const CAUSE: &str = "the-underlying-cause";
+        let io = || std::io::Error::other(CAUSE);
+        let errors: [Box<dyn std::error::Error>; 3] = [
+            Box::new(ConfinementError::CreateDir {
+                path: "p".to_string(),
+                source: io(),
+            }),
+            Box::new(ConfinementError::from(io())),
+            Box::new(RegularFileError::Io(io())),
+        ];
+        for error in errors {
+            assert!(!error.to_string().contains(CAUSE), "{error}");
+            assert_eq!(error.source().unwrap().to_string(), CAUSE);
+        }
+    }
     use std::assert_matches;
     use tempfile::TempDir;
 

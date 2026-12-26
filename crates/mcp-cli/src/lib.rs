@@ -8,13 +8,18 @@ mod actions;
 mod cli;
 mod commands;
 mod formatters;
+mod log_writer;
 mod runner;
 #[doc(hidden)]
 pub mod runtime;
 
 pub use cli::Cli;
 
+use anyhow::Context as _;
 use mcp_execution_core::cli::ExitCode;
+
+use crate::cli::Commands;
+use crate::log_writer::LogOutput;
 
 /// Runs the command line `cli` and reports the process exit code the binary should end with.
 ///
@@ -41,6 +46,18 @@ use mcp_execution_core::cli::ExitCode;
 /// # }
 /// ```
 pub async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    runner::init_logging(cli.verbose, cli.log_format, cli.command.log_profile())?;
-    runner::execute_command(cli.command, cli.format).await
+    // Only `run` hands the terminal away and logs on the task that watches the stop signals.
+    let logs = match cli.command {
+        Commands::Run(_) => LogOutput::background().context("cannot start the log writer")?,
+        _ => LogOutput::Stderr,
+    };
+    runner::init_logging(
+        cli.verbose,
+        cli.log_format,
+        cli.command.log_profile(),
+        logs.clone(),
+    )?;
+    let code = runner::execute_command(cli.command, cli.format).await;
+    logs.drain(runner::CANCEL_GRACE);
+    code
 }

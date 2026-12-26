@@ -6,9 +6,11 @@
 //! `paginate` and `mapBounded`, each reporting truncation.
 //!
 //! When `MCP_EXECUTION_HELPER` is set the preload also claims the helper channel (the socket on
-//! file descriptor 0, or a named pipe), sends the hello and immediately `unref`s the socket,
-//! registers it under [`HELPER_CHANNEL_KEY`], replaces `process.stdin` with an empty stream and
-//! deletes the helper variables from `process.env`, so children never learn the channel.
+//! file descriptor 0, or a named pipe), sends the hello and immediately `unref`s the socket.
+//! [`HELPER_CHANNEL_KEY`] is a getter on `globalThis`: each read returns a new view of the socket
+//! with its own request ids, so the bridge copies of several packages share one channel. The
+//! preload also replaces `process.stdin` with an empty stream and deletes the helper variables
+//! from `process.env`, so children never learn the channel.
 
 use std::path::Path;
 

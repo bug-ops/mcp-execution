@@ -9,6 +9,7 @@
 //! a package made from another definition refuses the call before anything starts.
 
 use std::fmt;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -29,7 +30,7 @@ use super::common::{
 };
 use super::generate::{ServerIdOrigin, generated_location};
 use crate::cli::ServerFlags;
-use crate::formatters::escape_display;
+use crate::formatters::{escape_display, write_stdout};
 use crate::runtime::budget::OutputBudget;
 use crate::runtime::dirs::RuntimeDirs;
 use crate::runtime::helper::DEFAULT_CALL_TIMEOUT;
@@ -73,12 +74,14 @@ impl fmt::Debug for CallArgs {
 /// message on stderr; connection failures are 3, a timeout 4 and invalid input 2.
 ///
 /// A `--from-config` call of a server whose generated package recorded another definition is
-/// invalid input, and so is a package whose `_meta.json` cannot be read.
+/// invalid input, and so are a package whose `_meta.json` cannot be read and a given
+/// `--servers-dir` that holds no `_meta.json` for the server.
 ///
 /// # Errors
 ///
-/// Returns an error for invalid input (including a call made inside `mcp-execution-cli run` and
-/// a changed definition), connection failure or a timeout.
+/// Returns an error for invalid input (including a call made inside `mcp-execution-cli run`,
+/// a changed definition and a given `--servers-dir` without the package), connection failure or a
+/// timeout.
 pub async fn run(args: CallArgs, _format: OutputFormat) -> Result<ExitCode> {
     refuse_inside_run()?;
     let CallArgs {
@@ -120,12 +123,31 @@ pub async fn run(args: CallArgs, _format: OutputFormat) -> Result<ExitCode> {
 
 /// Refuses a call of a server whose generated package recorded another definition.
 ///
-/// Nothing is compared when there is no package or no `_meta.json`, when the name cannot name a
-/// package directory, or when the sidecar has another schema version.
+/// In the default directory, nothing is compared when there is no package or no `_meta.json`, or
+/// when the name cannot name a package directory. A given `--servers-dir` must hold the sidecar,
+/// and is refused for such a name.
+/// Nothing is compared either when the sidecar has another schema version.
 async fn check_package(server: &ResolvedServer, servers_dir: Option<&Path>) -> Result<()> {
     let id = server.id();
+    let without_package = || {
+        servers_dir.map_or(Ok(()), |dir| {
+            Err(CoreError::InvalidArgument(format!(
+                "--servers-dir {} holds no {METADATA_FILE_NAME} of server '{id}'; check the path, \
+                 or generate the package there",
+                escape_display(&dir.display().to_string())
+            ))
+            .into())
+        })
+    };
     if ServerSlug::new(id.as_str()).is_err() {
-        return Ok(());
+        if servers_dir.is_none() {
+            return Ok(());
+        }
+        return Err(CoreError::InvalidArgument(format!(
+            "no package can exist under the name '{id}', so --servers-dir cannot be used with it; \
+             drop --servers-dir"
+        ))
+        .into());
     }
     let (_, package) = generated_location(
         id,
@@ -134,7 +156,7 @@ async fn check_package(server: &ResolvedServer, servers_dir: Option<&Path>) -> R
     )?;
     let recorded = match read_server_metadata_async(package).await {
         Ok(metadata) => metadata.provenance.definition,
-        Err(MetadataReadError::NotFound) => return Ok(()),
+        Err(MetadataReadError::NotFound) => return without_package(),
         Err(MetadataReadError::SchemaMismatch { .. }) => None,
         Err(error) => {
             return Err(CoreError::InvalidArgument(format!(
@@ -200,27 +222,33 @@ async fn report(
         }
         ToolCallOutcome::Empty => Ok(ExitCode::SUCCESS),
         ToolCallOutcome::ToolError { server_text } => {
-            eprintln!(
-                "Error: tool '{tool}' on server '{server_id}' reported an error{}",
+            report_failure(format_args!(
+                "tool '{tool}' on server '{server_id}' reported an error{}",
                 server_message(server_text.as_ref())
-            );
+            ));
             Ok(ExitCode::SERVER_ERROR)
         }
         ToolCallOutcome::RpcError { code, server_text } => {
             let code = code.map_or_else(String::new, |c| format!(" (code {c})"));
-            eprintln!(
-                "Error: server '{server_id}' answered the call to '{tool}' with a JSON-RPC error{code}{}",
+            report_failure(format_args!(
+                "server '{server_id}' answered the call to '{tool}' with a JSON-RPC error{code}{}",
                 server_message(server_text.as_ref())
-            );
+            ));
             Ok(ExitCode::SERVER_ERROR)
         }
         _ => {
-            eprintln!(
-                "Error: server '{server_id}' answered the call to '{tool}' with an unrecognized outcome"
-            );
+            report_failure(format_args!(
+                "server '{server_id}' answered the call to '{tool}' with an unrecognized outcome"
+            ));
             Ok(ExitCode::SERVER_ERROR)
         }
     }
+}
+
+/// Reports a failed call on standard error. A reader that is gone does not change the exit code.
+fn report_failure(message: fmt::Arguments<'_>) {
+    // There is nowhere left to report a closed standard error to.
+    let _ = writeln!(std::io::stderr(), "Error: {message}");
 }
 
 /// Server text as a quoted, escaped suffix that marks it as coming from the server.
@@ -236,8 +264,7 @@ fn server_message(text: Option<&ServerText>) -> String {
 async fn print_within_budget(text: &str) -> Result<()> {
     let cut = OutputBudget::stdout_default().apply(text);
     if !cut.is_truncated() {
-        println!("{text}");
-        return Ok(());
+        return write_stdout(|out| writeln!(out, "{text}"));
     }
     let spilled = Spill::new(&RuntimeDirs::resolve()?)
         .write(text.as_bytes())
@@ -248,14 +275,16 @@ async fn print_within_budget(text: &str) -> Result<()> {
     } else {
         String::new()
     };
-    println!(
-        "{}\n[output truncated: showing {} of {} bytes; full output in {}{kept}]",
-        cut.head,
-        cut.head.len(),
-        cut.total_bytes,
-        spilled.path.display()
-    );
-    Ok(())
+    write_stdout(|out| {
+        writeln!(
+            out,
+            "{}\n[output truncated: showing {} of {} bytes; full output in {}{kept}]",
+            cut.head,
+            cut.head.len(),
+            cut.total_bytes,
+            spilled.path.display()
+        )
+    })
 }
 
 #[cfg(test)]

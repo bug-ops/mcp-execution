@@ -676,10 +676,12 @@ always produces a valid value, so this validation only ever fires against extern
 
 `ConfigFingerprint` hashes the number of arguments and no value, so `npx pkg-a` and `npx pkg-b` are equal.
 `DefinitionFingerprint` covers the definition as written: command, `cwd`, argument texts, environment names and values,
-header names, URL and query. A credential contributes a marker only, so rotating it is not a change. `capture` records it
-as `GenerationProvenance::definition`; `GenerationProvenance::new` leaves it `None`. It is compared at call time and by
-`drift` ([[../cli/spec]]). The credential names, field and URL rules, digest input and domain tag
-`mcp-execution:definition-fingerprint:v1` are fixed in [[../decisions/ADR-786-claude-code-server-sources]] section 5;
+header names, URL and query. A credential contributes a marker only, so rotating it is not a change; under a credential
+name, an `http`, `https`, `ws` or `wss` URL of a host without userinfo or connection parameters, and a container image
+reference whose name does not end in a credential word, are not treated as credentials (#872). `capture` records it as `GenerationProvenance::definition`; `GenerationProvenance::new`
+leaves it `None`. It is compared at call time and by `drift` ([[../cli/spec]]). The credential names, field and URL
+rules, digest input and domain tag `mcp-execution:definition-fingerprint:v1` are fixed in
+[[../decisions/ADR-786-claude-code-server-sources]] section 5;
 changing any of them makes calls through existing packages fail until they are generated again. The masking rules live
 in the private module `masking` (`src/masking.rs`).
 

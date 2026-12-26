@@ -6,8 +6,10 @@ use anyhow::Result;
 use clap::Command;
 use clap_complete::{Shell, generate};
 use mcp_execution_core::cli::ExitCode;
-use std::io;
+use std::io::Write as _;
 use tracing::info;
+
+use crate::formatters::write_stdout;
 
 /// Generates shell completion script for the specified shell.
 ///
@@ -18,9 +20,16 @@ use tracing::info;
 ///
 /// * `shell` - Target shell (bash, zsh, fish, powershell, elvish)
 /// * `cmd` - Command to generate completions for
-pub fn generate_completions(shell: Shell, cmd: &mut Command) {
+///
+/// # Errors
+///
+/// Returns an error when standard output cannot take the script.
+pub fn generate_completions(shell: Shell, cmd: &mut Command) -> Result<()> {
     info!("Generating {} completions", shell);
-    generate(shell, cmd, cmd.get_name().to_string(), &mut io::stdout());
+    // `generate` panics on a failed write, so it fills a buffer first.
+    let mut script = Vec::new();
+    generate(shell, cmd, cmd.get_name().to_string(), &mut script);
+    write_stdout(|out| out.write_all(&script))
 }
 
 /// Runs the completions command.
@@ -38,16 +47,14 @@ pub fn generate_completions(shell: Shell, cmd: &mut Command) {
 ///
 /// # Errors
 ///
-/// This function cannot fail—it always returns `Ok(ExitCode::SUCCESS)`.
-/// Completion generation delegates to `clap_complete` which handles all error
-/// cases internally and writes to stdout regardless of format variations.
+/// Returns an error when standard output cannot take the script.
 #[expect(
     clippy::unused_async,
     reason = "every command handler is dispatched through the same async signature"
 )]
 pub async fn run(shell: Shell, cmd: &mut Command) -> Result<ExitCode> {
     info!("Completions command for shell: {shell}");
-    generate_completions(shell, cmd);
+    generate_completions(shell, cmd)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -60,25 +67,25 @@ mod tests {
     fn test_generate_completions_bash() {
         let mut cmd = Command::new("test-cli");
         // This should not panic
-        generate_completions(Shell::Bash, &mut cmd);
+        generate_completions(Shell::Bash, &mut cmd).unwrap();
     }
 
     #[test]
     fn test_generate_completions_zsh() {
         let mut cmd = Command::new("test-cli");
-        generate_completions(Shell::Zsh, &mut cmd);
+        generate_completions(Shell::Zsh, &mut cmd).unwrap();
     }
 
     #[test]
     fn test_generate_completions_fish() {
         let mut cmd = Command::new("test-cli");
-        generate_completions(Shell::Fish, &mut cmd);
+        generate_completions(Shell::Fish, &mut cmd).unwrap();
     }
 
     #[test]
     fn test_generate_completions_powershell() {
         let mut cmd = Command::new("test-cli");
-        generate_completions(Shell::PowerShell, &mut cmd);
+        generate_completions(Shell::PowerShell, &mut cmd).unwrap();
     }
 
     #[tokio::test]

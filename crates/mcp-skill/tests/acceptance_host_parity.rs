@@ -264,10 +264,12 @@ fn the_port_agrees_with_the_cases_checked_against_the_host_script() {
     );
 }
 
-#[test]
-fn a_render_holds_only_the_trusted_command_for_the_host() {
+/// Renders every `step`th text from `first` in both modes: the host runs only the trusted command
+/// of each render, and a static one holds no placeholder.
+#[track_caller]
+fn assert_renders_are_inert(first: usize, step: usize) {
     let mut failures = Vec::new();
-    for text in texts() {
+    for text in texts().into_iter().skip(first).step_by(step) {
         for (mode, expected) in [
             (CatalogInsertion::Static, &[][..]),
             (CatalogInsertion::AtLoad, &[TRUSTED][..]),
@@ -278,6 +280,10 @@ fn a_render_holds_only_the_trusted_command_for_the_host() {
                     if found != expected {
                         failures.push(format!("{mode:?} {text:?}: {found:?}"));
                     }
+                    if mode == CatalogInsertion::Static && !host_placeholders(&rendered).is_empty()
+                    {
+                        failures.push(format!("{mode:?} {text:?}: a placeholder"));
+                    }
                 }
                 Err(error) => failures.push(format!("{mode:?} {text:?}: {error}")),
             }
@@ -286,17 +292,39 @@ fn a_render_holds_only_the_trusted_command_for_the_host() {
     assert_none(&failures);
 }
 
+/// One test per shard of [`texts`], so the renders run in parallel. The shard count is the number
+/// of names listed.
+macro_rules! render_shards {
+    ($($name:ident = $shard:literal),+) => {
+        const RENDER_SHARDS: &[usize] = &[$($shard),+];
+
+        $(
+            #[test]
+            fn $name() {
+                assert_renders_are_inert($shard, RENDER_SHARDS.len());
+            }
+        )+
+    };
+}
+
+render_shards!(
+    renders_are_inert_for_the_host_0 = 0,
+    renders_are_inert_for_the_host_1 = 1,
+    renders_are_inert_for_the_host_2 = 2,
+    renders_are_inert_for_the_host_3 = 3,
+    renders_are_inert_for_the_host_4 = 4,
+    renders_are_inert_for_the_host_5 = 5,
+    renders_are_inert_for_the_host_6 = 6,
+    renders_are_inert_for_the_host_7 = 7
+);
+
+/// A shard left out or listed twice would leave texts unrendered.
 #[test]
-fn a_render_holds_no_placeholder_for_the_host() {
-    let mut failures = Vec::new();
-    for text in texts() {
-        if let Ok(rendered) = render(&text, CatalogInsertion::Static)
-            && !host_placeholders(&rendered).is_empty()
-        {
-            failures.push(format!("{text:?}"));
-        }
-    }
-    assert_none(&failures);
+fn the_render_shards_cover_every_text() {
+    assert!(
+        RENDER_SHARDS.iter().copied().eq(0..RENDER_SHARDS.len()),
+        "{RENDER_SHARDS:?}"
+    );
 }
 
 /// Placeholders are left out here: the join with a live one is the next test.

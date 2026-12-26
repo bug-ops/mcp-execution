@@ -139,8 +139,9 @@ names, URL and query. Credentials contribute only a marker (section 5), so rotat
   open session. A refused request changes nothing for other requests to the same server. The protocol version stays 1.
 - *`call --from-config`.* It reads the `_meta.json` of the package of that name and applies the same comparison, because
   the generated skill sends agents to this command. `call` gains `--servers-dir`, as `drift` has, and a skill made for
-  another servers directory carries it in the command. No package means nothing to compare. A sidecar that exists but
-  cannot be read fails the call; one of another schema version counts as having recorded nothing.
+  another servers directory carries it in the command. In the default directory no package means nothing to compare; a
+  given `--servers-dir` without it is invalid input (#874), and so is one given with a name that cannot name a package
+  directory. A sidecar that exists but cannot be read fails the call; one of another schema version counts as having recorded nothing.
 - *`drift`* uses the same comparison when `definition` is recorded, else `config_fingerprint` as today.
 - *Accepted values.* The digest of the definition as written or as expanded: a package made from flags or by the MCP
   server records literal values. The launch directory of D4 is in neither.
@@ -252,6 +253,18 @@ when
 
 Whole words are compared, so `--keyspace` and `--bypass` do not match.
 
+An **endpoint URL** is a whole value that is `http`, `https`, `ws` or `wss` (without ASCII case), then `://` and a
+non-empty host (in brackets, or without `:`), then optionally `:` and up to five digits, and then a path, query or
+fragment. It holds no white space, `;`, `,` or `|`, holds no `=` before its first `?` or `#`, and has nothing masked by
+step 1 of section 5.4. Under a credential name such a value is an endpoint, not a credential: it is not masked as a
+whole, and the URL steps still apply to it (#872). Every other URL under a credential name is masked as a whole:
+
+- other schemes, because some put the credential where a web URL has its host (`discord://<id>/<token>`,
+  `slack://T1/B2/<token>`, `tgram://<bot token>/chat`, `token://<secret>`);
+- an authority that is not a host and a port, because it is often `user:password` with the `@` missing or encoded;
+- the separators, because a connection string carries its password as a parameter after them
+  (`sqlserver://h;password=…`).
+
 ### 5.2 Fields
 
 `#` stands for the marker. It is a tagged element of the digest input, so no kept text can equal it.
@@ -259,10 +272,10 @@ Whole words are compared, so `--keyspace` and `--bypass` do not match.
 | Field | Rule |
 |-------|------|
 | `command`, `cwd`, names of `env` entries and headers | kept |
-| `env` value | the whole value is masked under a credential name, else the text rules |
-| Header value | not part of the digest. The prompt masks it under a credential name, else shows it under the text rules |
+| `env` value | the whole value is masked under a credential name unless it is an endpoint URL, else the text rules |
+| Header value | not part of the digest. The prompt masks it under a credential name unless it is an endpoint URL, else shows it under the text rules |
 | `url` | the URL steps on the whole value, as one URL |
-| Argument | the whole argument is masked when the previous argument is a **credential flag** and this one does not start with `-`, else the text rules |
+| Argument | the whole argument is masked when the previous argument is a **credential flag** and this one neither starts with `-` nor is an endpoint URL, else the text rules |
 
 A credential flag is an argument that is `-` followed by one or more of `A-Z a-z 0-9 _ . -` and nothing else, is a
 credential name, and does not start with `--no-`, `--skip-`, `--disable-` or `--without-` (without ASCII case).
@@ -273,11 +286,24 @@ The first rule that applies decides. White space is the Unicode property `White_
 
 | # | Applies when | Result | Examples |
 |---|--------------|--------|----------|
-| T1 | the text starts with one or more of `A-Z a-z 0-9 _ . -`, then `=` | the left side and `=` are kept. All after `=` is masked when the left side is a credential name, else T1 to T5 start again on it | `--api-key=#`, `--env=TOKEN=#`, `--url=https://h/p?token=#` |
-| T2 | it starts with one or more of `A-Z a-z 0-9 _ -`, then `:` and a white-space character | the name and `:` are kept, all after `:` is masked, the white space included | `Authorization:#`; `KEY: https://u:p@h` → `KEY:#` |
-| T3 | it starts with such a name that is a credential name, then `:` not followed by `//` | as T2 | `X-Pat:#`; `host:8080` goes on to T5 |
+| T1 | the text starts with one or more of `A-Z a-z 0-9 _ . -`, then `=` | the left side and `=` are kept. All after `=` is masked when the left side is a credential name and the rest is not an endpoint URL, else T1 to T5 start again on it | `--api-key=#`, `--env=TOKEN=#`, `--url=https://h/p?token=#`, `--auth-url=https://h` unchanged |
+| T2 | it starts with one or more of `A-Z a-z 0-9 _ -`, then `:` and a white-space character. Not under a credential name when the rest, white space trimmed, is an endpoint URL | the name and `:` are kept, all after `:` is masked, the white space included | `Authorization:#`; `KEY: https://u:p@h` → `KEY:#`; `Auth-Url: https://h` unchanged |
+| T3 | it starts with such a name that is a credential name, then `:` not followed by `//`, and the text is neither an **image reference** nor, after the `:`, an endpoint URL | as T2 | `X-Pat:#`; `host:8080` goes on to T5; `session-manager:v1`, `auth-mcp:1.0` unchanged |
 | T4 | it contains `://` | the URL steps on every maximal run of non-white-space characters that contains `://`; the rest is kept | `https://#@h/p?token=#&region=eu` |
 | T5 | otherwise | kept | `pkg-a` |
+
+In T1 to T3 only a web URL is an endpoint URL (section 5.1): `--auth-url=https://h` is unchanged, `DB_AUTH=postgres://h`
+becomes `DB_AUTH=#`, and `X-Auth:tgram://t/c` becomes `X-Auth:#`.
+
+**Image reference** (#872). The name before the first `:` starts with `a-z` or `0-9`, has no upper-case letter, and does
+not name its value as the credential: its last word is not a credential word, nor is the word before a last word `id`.
+So `auth-mcp`, `session-manager` and `auth-registry` can name images, while `x-api-key`, `password`, `auth-token` and
+`session-id` always mask, whatever follows. What follows the `:` is one of:
+
+- a registry port and a repository path: one to five digits, `/`, then one or more of `a-z 0-9 _ . - /` up to the
+  first `:` or `@`; what follows from there is at most 120 bytes;
+- a tag, optionally followed by `@sha256:…`. The tag is at most 48 bytes, starts with `A-Z a-z 0-9` or `_`, and holds
+  only `A-Z a-z 0-9 _ . -` (`edge`, `7`, `1.0rc1`, `2024-11-01`, `sha-<commit>`).
 
 ### 5.4 URL steps
 
@@ -309,7 +335,8 @@ The first rule that applies decides. White space is the Unicode property `White_
    The `@` itself is always kept.
 2. The fragment starts at the first `#` of *R*. If a `?` comes before it, or there is no `#`, the query is the text from
    the first `?` to the fragment or the end. It is split into segments at every `&` and every further `?`. A segment with
-   `=` is split at the first one, and its value is masked when its name is a credential name. A non-empty segment without
+   `=` is split at the first one, and its value is masked when its name is a credential name and the value is not an
+   endpoint URL. A non-empty segment without
    `=` is masked. An empty segment is kept.
 3. If there is a fragment, everything after its `#` is masked.
 
@@ -387,6 +414,7 @@ Reference values, computed with a separate script and not with the Rust code:
 | http, `https://example.com/mcp?email=a@b&token=x&region=eu`, headers `X-Pat`, `Authorization` | 178 | `ae106daad17022fdee95ec172c3eca479a07671cd137654033b1738424f9885f` |
 | stdio, `uvx`, no `cwd`, arguments `--from`, `git+https://github.com/good/repo@v1`, `srv`, no env | 183 | `2f76777f56f80490ffea83eba5bad8ce1a0502fcaf16e1dc1017098dda113343` |
 | stdio, `npx`, no `cwd`, argument `srv`, env `CONFIG` = `{"url":"https://api.good.example","from":"bot@corp.com"}` | 195 | `1e641a2d13b4f101c7c53ae6c3034db7654c84992829b891ccf6f25b32bf86f1` |
+| stdio, `docker`, no `cwd`, arguments `auth-mcp:1.0`, `--auth-url`, `https://h.example/t?token=x`, env `AUTH_URL=https://h.example` | 241 | `8adf62cfa97690b364991c4e686fa4d862b594d651fb011bf4bab173eadea37a` |
 
 `ServerConfig::build` refuses `&` in an argument, so vectors with `&` need a `url` field or an `env` value.
 
@@ -403,6 +431,22 @@ Residual cases, accepted:
   It also includes unquoted text around a URL that is itself legal userinfo or that uses other delimiters, because an `@`
   follows without a recognised end of the host: `https://h,b@c`, `(https://h),b@c`, `<https://h>,<b@c>`. As a single URL,
   the first one really names the host `c`. The approval digest is exact and is not affected.
+- An endpoint URL under a credential name enters the SHA-256, as any other URL does, and the approval prompt shows it,
+  with a secret in its path, its host name or port, or a query parameter whose name is outside the word list (`?code=`),
+  and one behind percent-encoded separators (`%3Bpassword%3D…`). A password of one to five digits with no `@`
+  (`https://admin:12345`) reads as a host and a port.
+- A URL under a credential name that is not an endpoint URL is masked as a whole, so a change of its host is not
+  detected: every other scheme (`AUTH_DB=postgres://host/db`), a URL holding `;`, `,` or `|`, or `=` before its query,
+  and a web URL whose port is not digits, as `https://h:${PORT}/t` compared as written.
+- A change between two masked values of a container image without registry or namespace is not detected when its name
+  ends in a credential word (`vault-key:1.0`, `vault-key:2.0`) or its tag is longer than 48 bytes.
+- A lower-case `name:value` secret whose name has a credential word but does not end in one (`auth-header:…`,
+  `token-value:…`) and whose value has the shape of a tag is read as an image reference: it enters the SHA-256, and the
+  prompt shows it.
+- Under a credential name a URL with userinfo is masked as a whole, so a change of its host is not detected either
+  (`AUTH_URL=https://u:pw@good` and `https://u:pw@evil`).
+- `name: value` without a credential word is masked by T2, a URL included, so `X-Base-Url: https://…` given as a header
+  argument does not report a changed endpoint, while `X-Auth-Url: https://…` does.
 - Userinfo with a raw `/`, `?` or `#` is kept, and so hashed, when what precedes that character looks like a host:
   `https://to/ken@h` or `https://u:123/w@h`. The same holds for a raw `"` in an unquoted URL (`https://to"ken@h`) and for
   a `,`, `;`, `|` or `&` followed by `name=` (`https://us,er=1:pw@h`). The first kind cannot be told from
@@ -422,8 +466,7 @@ verify on the machine that holds the key.
 - **Packages made through the MCP server.** The digest covers what the agent passed to `introspect_server`. It matches
   only when command, arguments, every environment name **and** every environment value that section 5 does not mask equal
   the registered entry; `LOG_LEVEL=info` for a registered `LOG_LEVEL=debug`, or an empty value, does not match. A value
-  under a credential name may differ. An `mcp.json` entry with `cwd` can never match, because the tool has no such
-  parameter. On a mismatch every call fails, and the message names the CLI `generate`, which records the registered
+  that section 5 masks may differ. `cwd` has to be passed as registered (#870). On a mismatch every call fails, and the message names the CLI `generate`, which records the registered
   definition; the categories chosen through the MCP server are then lost. The parameter descriptions say what to pass.
 - **One package per name.** Packages are stored by name for the whole user. Two projects that each define `db` replace
   each other's package, and the other project's calls fail. The remedy is a separate `--servers-dir` per project.

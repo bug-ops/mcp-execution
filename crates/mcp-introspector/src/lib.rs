@@ -62,7 +62,7 @@ pub use session::{CallTimeout, ServerText, Session, ToolCall, ToolCallOutcome};
 use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
 use http::{HeaderName, HeaderValue};
-use http_client::{CheckedHttpClient, HandshakeError, build_http_client};
+use http_client::{CheckedHttpClient, WithHttpCauses, build_http_client};
 use mcp_execution_core::annotations::{AnnotationTitle, Hint, ToolAnnotations};
 use mcp_execution_core::helper_protocol::MAX_RESPONSE_LINE_BYTES;
 use mcp_execution_core::provenance::ToolDigestEntry;
@@ -885,7 +885,7 @@ fn map_list_tools_bounded_error(server_id: &ServerId, error: ListToolsBoundedErr
     match error {
         ListToolsBoundedError::Service(e) => Error::ConnectionFailed {
             server: server_id.clone(),
-            source: Box::new(e),
+            source: Box::new(WithHttpCauses::from(e)),
         },
         ListToolsBoundedError::TooMany(actual) => Error::ResourceLimitExceeded {
             resource: ResourceKind::ToolCount {
@@ -1258,7 +1258,7 @@ pub(crate) async fn connect_http_client(
     // triggers `WorkerTransport`'s drop guard, cancelling the worker task; a cancelled worker
     // cannot itself issue a session-DELETE request, so no explicit disconnect happens on this path —
     // the server-side session simply expires on its own timeout instead.
-    let handshake = async { ().serve(transport).await.map_err(HandshakeError::from) };
+    let handshake = async { ().serve(transport).await.map_err(WithHttpCauses::from) };
     connect_bounded(server_id, config, handshake).await
 }
 

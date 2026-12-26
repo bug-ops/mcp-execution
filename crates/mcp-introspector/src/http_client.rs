@@ -11,10 +11,11 @@ use std::sync::Arc;
 
 use futures_util::StreamExt as _;
 use http::{HeaderName, HeaderValue};
-use mcp_execution_core::KeyExchangePolicy;
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
+use mcp_execution_core::{KeyExchangePolicy, redact_urls_in_text};
 use rmcp::model::{ClientJsonRpcMessage, ErrorCode, RequestId, ServerJsonRpcMessage};
-use rmcp::service::ClientInitializeError;
+use rmcp::service::{ClientInitializeError, ServiceError};
+use rmcp::transport::DynamicTransportError;
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
@@ -125,28 +126,41 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// A handshake that failed, with the HTTP client's causes put back into the error chain: rmcp
-/// ends the chain above them, so neither a certificate nor a key exchange failure would be named.
+/// An rmcp failure with the HTTP client's causes put back into the error chain: rmcp ends the
+/// chain above them, so neither a certificate, a key exchange nor a socket failure would be named.
 #[derive(Debug)]
-pub struct HandshakeError {
-    error: ClientInitializeError,
+pub struct WithHttpCauses<E> {
+    error: E,
     cause: Option<BuildError>,
 }
 
-impl From<ClientInitializeError> for HandshakeError {
+impl From<ClientInitializeError> for WithHttpCauses<ClientInitializeError> {
     fn from(error: ClientInitializeError) -> Self {
-        let cause = http_causes(&error).map(Into::into);
+        let cause = match &error {
+            ClientInitializeError::TransportError { error, .. } => http_causes(error),
+            _ => None,
+        };
         Self { error, cause }
     }
 }
 
-impl fmt::Display for HandshakeError {
+impl From<ServiceError> for WithHttpCauses<ServiceError> {
+    fn from(error: ServiceError) -> Self {
+        let cause = match &error {
+            ServiceError::TransportSend(error) => http_causes(error),
+            _ => None,
+        };
+        Self { error, cause }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for WithHttpCauses<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.error.fmt(f)
     }
 }
 
-impl std::error::Error for HandshakeError {
+impl<E: std::error::Error> std::error::Error for WithHttpCauses<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.cause
             .as_ref()
@@ -154,23 +168,27 @@ impl std::error::Error for HandshakeError {
     }
 }
 
-/// What lies under the HTTP client's error, as one line. It may quote the server's certificate.
-fn http_causes(error: &ClientInitializeError) -> Option<String> {
-    let ClientInitializeError::TransportError { error, .. } = error else {
-        return None;
-    };
+fn http_causes(error: &DynamicTransportError) -> Option<BuildError> {
     let StreamableHttpError::Client(error) = error
         .error
         .downcast_ref::<StreamableHttpError<reqwest::Error>>()?
     else {
         return None;
     };
-    let causes: Vec<String> =
-        std::iter::successors(std::error::Error::source(error), |cause| cause.source())
-            .map(ToString::to_string)
-            .collect();
-    (!causes.is_empty())
-        .then(|| sanitize_untrusted_text(&causes.join(": "), MAX_UNTRUSTED_FIELD_LEN))
+    cause_line(error).map(Into::into)
+}
+
+/// What lies under `error`, as one line. It may quote the server's certificate or a URL.
+fn cause_line(error: &dyn std::error::Error) -> Option<String> {
+    let causes: Vec<String> = std::iter::successors(error.source(), |cause| cause.source())
+        .map(ToString::to_string)
+        .collect();
+    if causes.is_empty() {
+        return None;
+    }
+    // Capped last: a cut URL could lose the `@` that marks its userinfo.
+    let line = redact_urls_in_text(&sanitize_untrusted_text(&causes.join(": "), usize::MAX));
+    Some(sanitize_untrusted_text(&line, MAX_UNTRUSTED_FIELD_LEN))
 }
 
 /// Which request a reply that does not decode is failed for.
@@ -427,6 +445,7 @@ impl StreamableHttpClient for CheckedHttpClient {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use axum::extract::Path;
     use axum::http::{StatusCode, header};
@@ -434,7 +453,8 @@ mod tests {
     use axum::routing::post;
     use axum::serve::Listener;
     use axum::{Json, Router};
-    use mcp_execution_core::{ServerConfig, ServerId};
+    use mcp_execution_core::helper_protocol::ResultSource;
+    use mcp_execution_core::{ServerConfig, ServerId, ToolName};
     use rmcp::ServiceExt as _;
     use rmcp::transport::StreamableHttpClientTransport;
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -442,12 +462,13 @@ mod tests {
     use rustls::crypto::SupportedKxGroup;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::TlsAcceptor;
     use tokio_rustls::server::TlsStream;
 
     use super::*;
-    use crate::Introspector;
+    use crate::{CallTimeout, Introspector, ToolCall};
 
     fn decoded(data: &str, answering: &Answering) -> Option<Value> {
         error_for_lost_reply(data, answering)
@@ -661,7 +682,7 @@ mod tests {
             client,
             StreamableHttpClientTransportConfig::with_uri(url),
         );
-        let session = ().serve(transport).await.map_err(HandshakeError::from)?;
+        let session = ().serve(transport).await.map_err(WithHttpCauses::from)?;
         session.list_tools(None).await?;
         Ok(())
     }
@@ -674,6 +695,119 @@ mod tests {
             source = cause.source();
         }
         text.to_ascii_lowercase()
+    }
+
+    /// Answers the handshake and drops the connection on `tools/list` and `tools/call`.
+    async fn server_that_drops_tool_requests() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(answer_until_a_tool_request(stream));
+            }
+        });
+        url
+    }
+
+    async fn answer_until_a_tool_request(stream: TcpStream) {
+        let mut stream = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let (status, reply) = match request["method"].as_str() {
+            Some("initialize") => {
+                let result = json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "drops", "version": "1"},
+                });
+                let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                ("200 OK", reply.to_string())
+            }
+            Some("tools/list" | "tools/call") => return,
+            _ => ("202 Accepted", String::new()),
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: close\r\n\
+             content-length: {}\r\n\r\n{reply}",
+            reply.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    /// The part of `error`'s chain below the line that names the request.
+    fn causes_below_the_request(error: &dyn std::error::Error) -> String {
+        std::iter::successors(Some(error), |cause| cause.source())
+            .map(ToString::to_string)
+            .skip_while(|line| !line.contains("error sending request"))
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_after_the_handshake_names_its_socket_cause() {
+        let url = format!(
+            "{}?token=sk-secret",
+            server_that_drops_tool_requests().await
+        );
+        let config = ServerConfig::builder().http_transport(url).build().unwrap();
+        let id = ServerId::new("drops").unwrap();
+
+        let listing = Introspector::new()
+            .discover_server(id.clone(), &config)
+            .await
+            .unwrap_err();
+        let session = Introspector::new().connect(id, &config).await.unwrap();
+        let tool = ToolName::new("echo").unwrap();
+        let call = ToolCall::new(&tool, serde_json::Map::new(), ResultSource::Content);
+        let timeout = CallTimeout::new(Duration::from_secs(30)).unwrap();
+        let calling = session.call_tool(call, timeout).await.unwrap_err();
+        session.close().await;
+
+        for error in [listing, calling] {
+            let causes = causes_below_the_request(&error);
+            assert!(causes.contains("connection"), "{error:?}");
+            assert!(!causes.contains("sk-secret"), "{causes}");
+        }
+    }
+
+    #[derive(Debug)]
+    struct Chained(&'static str, Option<Box<Self>>);
+
+    impl fmt::Display for Chained {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Chained {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|cause| cause as _)
+        }
+    }
+
+    #[test]
+    fn restored_causes_hide_url_secrets() {
+        let leaking = "proxy http://user:sk-secret@proxy.test/?key=sk-secret refused";
+        let error = Chained("top", Some(Box::new(Chained(leaking, None))));
+
+        let line = cause_line(&error).unwrap();
+
+        assert!(line.contains("proxy.test"), "{line}");
+        assert!(!line.contains("sk-secret"), "{line}");
     }
 
     #[tokio::test]

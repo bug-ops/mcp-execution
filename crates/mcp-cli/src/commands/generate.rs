@@ -9,7 +9,7 @@
 use super::common::{
     ServerSource, ServersDir, SkillsDir, derive_server_id_from_path_or_name, resolve_server_config,
 };
-use crate::formatters::escape_display;
+use crate::formatters::{escape_display, write_stdout};
 use crate::runtime::policy::open_followed_file;
 use anyhow::{Context, Result};
 use mcp_execution_codegen::GeneratedCode;
@@ -21,7 +21,7 @@ use mcp_execution_files::{ExportOptions, FilesBuilder, FilesError, ReplacePolicy
 use mcp_execution_introspector::{Introspector, ServerInfo};
 use mcp_execution_skill::stale_skill;
 use serde::Serialize;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -414,7 +414,8 @@ fn render_dry_run(
         total_size,
     };
 
-    println!("{}", format_dry_run(&result, output_format)?);
+    let text = format_dry_run(&result, output_format)?;
+    write_stdout(|out| writeln!(out, "{text}"))?;
 
     Ok(ExitCode::SUCCESS)
 }
@@ -521,7 +522,8 @@ fn render_success(
         next_step: NPM_INSTALL_HINT.to_string(),
     };
 
-    println!("{}", format_success(&result, output_format)?);
+    let text = format_success(&result, output_format)?;
+    write_stdout(|out| writeln!(out, "{text}"))?;
 
     if let Some(warning) = ServerSlug::new(server_info.id.as_str())
         .ok()

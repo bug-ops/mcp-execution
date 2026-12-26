@@ -870,7 +870,8 @@ every server directory generated before the upgrade must be regenerated.
   `windowsHide`, `MCP_EXECUTION_HELPER*` removed from its environment, the child killed on node `exit`. The bridge never
   opens fd 0; the preload owns claiming, the hello and the token. In spawn mode the bridge sends the hello; in both
   modes the first helper line is the hello reply, version-checked, and a mismatch says to regenerate the servers.
-  Requests wait for the reply.
+  Requests wait for the reply. Under `run`, each package's copy of the bridge reads its own view of the channel
+  ([[../cli/spec#`run` wiring (`runtime/{exec,preload.js,import_hook}.rs`, `commands/run.rs`)]]).
 - **ref/unref.** The channel is `unref()`d on adoption, `ref()`d while at least one call is pending and `unref()`d at
   zero; in spawn mode the child, its stdout and its stdin follow the same rule.
 - **Bounds and failure.** The read buffer is capped at `MAX_HELPER_LINE_BYTES`; overflow, EOF, a stream error, a

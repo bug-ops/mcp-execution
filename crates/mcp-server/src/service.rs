@@ -346,6 +346,7 @@ impl GeneratorService {
             params.command,
             params.args,
             params.env,
+            params.cwd,
             params.connect_timeout_secs,
             params.discover_timeout_secs,
         )
@@ -558,12 +559,16 @@ impl GeneratorService {
                 | OutputDirError::ParentTraversal { .. }
                 | OutputDirError::ServerDirIsSymlink { .. }
                 | OutputDirError::Escape { .. }
-                | OutputDirError::NotADirectory { .. } => {
-                    McpError::invalid_params(format!("Invalid output directory: {e}"), None)
-                }
+                | OutputDirError::NotADirectory { .. } => McpError::invalid_params(
+                    format!("Invalid output directory: {}", describe_with_causes(&e)),
+                    None,
+                ),
                 OutputDirError::CreateDir { .. } | OutputDirError::Io(_) => {
                     McpError::internal_error(
-                        format!("Failed to resolve output directory: {e}"),
+                        format!(
+                            "Failed to resolve output directory: {}",
+                            describe_with_causes(&e)
+                        ),
                         None,
                     )
                 }
@@ -715,9 +720,10 @@ impl GeneratorService {
         .map_err(|e| match e {
             OutputDirError::AbsolutePath { .. }
             | OutputDirError::ParentTraversal { .. }
-            | OutputDirError::Escape { .. } => {
-                McpError::invalid_params(format!("Invalid base_dir: {e}"), None)
-            }
+            | OutputDirError::Escape { .. } => McpError::invalid_params(
+                format!("Invalid base_dir: {}", describe_with_causes(&e)),
+                None,
+            ),
             // Never produced by `resolve_list_base_dir` (no `server_id` segment, no directory
             // creation), but matched exhaustively rather than via a wildcard so a future
             // `OutputDirError` variant forces a deliberate categorization here, mirroring
@@ -726,9 +732,10 @@ impl GeneratorService {
             | OutputDirError::ServerDirIsSymlink { .. }
             | OutputDirError::NotADirectory { .. }
             | OutputDirError::CreateDir { .. }
-            | OutputDirError::Io(_) => {
-                McpError::internal_error(format!("Failed to resolve base_dir: {e}"), None)
-            }
+            | OutputDirError::Io(_) => McpError::internal_error(
+                format!("Failed to resolve base_dir: {}", describe_with_causes(&e)),
+                None,
+            ),
         })?;
         tracing::Span::current().record("base_dir", tracing::field::display(base_dir.display()));
 
@@ -745,7 +752,7 @@ impl GeneratorService {
         let servers = servers_outcome
             .ok_or_else(|| cancelled("list_generated_servers"))?
             .map_err(|e| McpError::internal_error(format!("Task join error: {e}"), None))?
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(|e| McpError::internal_error(describe_with_causes(&e), None))?;
 
         let result = ListGeneratedServersResult {
             total_servers: servers.len(),
@@ -798,7 +805,8 @@ impl GeneratorService {
         // Only a missing directory reads as not generated; one that cannot be inspected is
         // named as such (#841).
         let present = server_dir.try_exists().map_err(|error| {
-            McpError::internal_error(UnreadablePath::new(&server_dir, error).to_string(), None)
+            let unreadable = UnreadablePath::new(&server_dir, error);
+            McpError::internal_error(describe_with_causes(&unreadable), None)
         })?;
         if !present {
             return Err(server_dir_not_found_error(&server_dir));
@@ -1041,7 +1049,12 @@ impl GeneratorService {
         // symlink planted at `output_path` between that check and this call (issue #496).
         write_confined_file(&output_path, params.content.as_bytes())
             .await
-            .map_err(|e| McpError::internal_error(format!("Failed to write file: {e}"), None))?;
+            .map_err(|e| {
+                McpError::internal_error(
+                    format!("Failed to write file: {}", describe_with_causes(&e)),
+                    None,
+                )
+            })?;
 
         let result = SaveSkillResult::new(output_path.display().to_string(), overwritten, metadata);
 
@@ -1086,6 +1099,7 @@ fn build_stdio_server_config(
     command: String,
     args: Vec<String>,
     env: HashMap<String, String>,
+    cwd: Option<PathBuf>,
     connect_timeout_secs: Option<u64>,
     discover_timeout_secs: Option<u64>,
 ) -> mcp_execution_core::Result<ServerConfig> {
@@ -1097,6 +1111,10 @@ fn build_stdio_server_config(
 
     for (key, value) in env {
         config_builder = config_builder.env(key, value);
+    }
+
+    if let Some(dir) = cwd {
+        config_builder = config_builder.cwd(dir);
     }
 
     if let Some(secs) = connect_timeout_secs {
@@ -1230,7 +1248,7 @@ fn export_error(mut error: FilesError) -> McpError {
         }
         _ => {}
     }
-    let message = format!("Failed to export files: {error}");
+    let message = format!("Failed to export files: {}", describe_with_causes(&error));
     if matches!(error, FilesError::NotAGeneratedPackage { .. }) {
         McpError::invalid_params(
             format!("{message}. Move or remove that directory, then call this tool again"),
@@ -1243,7 +1261,7 @@ fn export_error(mut error: FilesError) -> McpError {
 
 /// A path that exists but cannot be read or inspected, redacted for the client.
 #[derive(Debug, thiserror::Error)]
-#[error("Failed to read {path}: {source}")]
+#[error("Failed to read {path}")]
 struct UnreadablePath {
     path: String,
     #[source]
@@ -1820,6 +1838,7 @@ fn parse_keywords(raw: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use jiff::{SignedDuration, Timestamp};
+    use mcp_execution_core::provenance::DefinitionFingerprint;
     use mcp_execution_core::{ServerSlug, ToolName};
     use mcp_execution_introspector::{ServerCapabilities, ToolInfo};
     use rmcp::model::ErrorCode;
@@ -1932,6 +1951,59 @@ while (my $line = <STDIN>) {
         assert_eq!(response["tools_found"], 1);
         assert_eq!(response["expires_at"], serde_json::json!(stored.expires_at));
         assert_eq!(stored.server_info.tools.len(), 1);
+    }
+
+    /// #870: the `cwd` argument reaches the configuration the package records.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_introspect_server_keeps_the_cwd_argument_in_the_session() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let service = GeneratorService::new();
+
+        let response = introspect_fake_server(
+            &service,
+            temp_dir.path(),
+            serde_json::json!({ "cwd": temp_dir.path() }),
+        )
+        .await;
+
+        let session_id: Uuid = response["session_id"].as_str().unwrap().parse().unwrap();
+        let stored = service.state.get(session_id).await.unwrap();
+        assert_eq!(
+            stored.config.cwd().map(PathBuf::as_path),
+            Some(temp_dir.path())
+        );
+    }
+
+    /// #861: the reason an id cannot name a directory is in `source()` only, and the client
+    /// still gets it.
+    #[tokio::test]
+    async fn test_save_categorized_tools_says_why_a_server_id_cannot_name_a_directory() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let service =
+            GeneratorService::new().with_servers_base_dir_for_test(temp_dir.path().to_path_buf());
+        let pending = pending_with_server_id_and_tool_count("Not_A_Slug", 1);
+        let session_id = service.state.store(pending).await.unwrap();
+
+        let error = service
+            .save_categorized_tools(
+                Parameters(SaveCategorizedToolsParams {
+                    session_id,
+                    categorized_tools: vec![categorized_tool("tool0")],
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+
+        let reason = mcp_execution_core::ServerIdSlugError::InvalidCharacters.to_string();
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            error.message.starts_with("Invalid output directory: "),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(&reason), "{}", error.message);
     }
 
     /// Issue #799: a client still sending the removed `output_dir` gets the package where the
@@ -2091,6 +2163,22 @@ while (my $line = <STDIN>) {
         assert_eq!(wrapped.matches("<untrusted-data>").count(), 1);
         assert_eq!(wrapped.matches("</untrusted-data>").count(), 1);
         assert!(wrapped.contains("evil_tool"));
+    }
+
+    /// #861: the client gets each cause once.
+    #[test]
+    fn an_unreadable_path_reports_its_cause_once() {
+        let error = UnreadablePath::new(
+            Path::new("/srv/x"),
+            std::io::Error::other("the-underlying-cause"),
+        );
+
+        assert_eq!(
+            describe_with_causes(&error)
+                .matches("the-underlying-cause")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2379,6 +2467,7 @@ while (my $line = <STDIN>) {
             "echo".to_string(),
             vec!["hello".to_string()],
             HashMap::new(),
+            None,
             Some(10),
             Some(20),
         )
@@ -2387,6 +2476,30 @@ while (my $line = <STDIN>) {
         assert_matches!(
             config.transport(),
             mcp_execution_core::Transport::Stdio { .. }
+        );
+    }
+
+    /// #870: the recorded definition matches a registered entry that has a `cwd`.
+    #[test]
+    fn test_build_stdio_server_config_keeps_cwd_in_the_definition() {
+        let config = build_stdio_server_config(
+            "echo".to_string(),
+            vec![],
+            HashMap::new(),
+            Some(PathBuf::from("/srv/app")),
+            None,
+            None,
+        )
+        .unwrap();
+        let registered = ServerConfig::builder()
+            .command("echo".to_string())
+            .cwd(PathBuf::from("/srv/app"))
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            DefinitionFingerprint::compute(&config),
+            DefinitionFingerprint::compute(&registered)
         );
     }
 
@@ -2418,6 +2531,7 @@ while (my $line = <STDIN>) {
             command: "echo".to_string(),
             args: vec!["test".to_string()],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2464,6 +2578,7 @@ while (my $line = <STDIN>) {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2494,6 +2609,7 @@ while (my $line = <STDIN>) {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: Some(0),
             discover_timeout_secs: None,
         };
@@ -2520,6 +2636,7 @@ while (my $line = <STDIN>) {
             command: temp_dir.path().join("no-such-server").display().to_string(),
             args: vec![],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2560,6 +2677,7 @@ while (my $line = <STDIN>) {
             command: server.display().to_string(),
             args: vec![],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2605,6 +2723,7 @@ while (my $line = <STDIN>) {
             command: "echo".to_string(),
             args: vec!["run; rm -rf /".to_string()],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2637,6 +2756,7 @@ while (my $line = <STDIN>) {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -2794,6 +2914,7 @@ while (my $line = <STDIN>) {
             command: "definitely-not-a-real-mcp-server-command-xyz".to_string(),
             args: vec![],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -4171,8 +4292,12 @@ while (my $line = <STDIN>) {
         ];
 
         for error in errors {
+            let cause = std::error::Error::source(&error).map(ToString::to_string);
             let message = export_error(error).message;
 
+            if let Some(cause) = cause {
+                assert_eq!(message.matches(&cause).count(), 1, "{message}");
+            }
             assert!(message.contains('~'), "{message}");
             assert!(!message.contains(&home.display().to_string()), "{message}");
         }

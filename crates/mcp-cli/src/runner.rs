@@ -21,6 +21,7 @@ use crate::cli::{Commands, LogProfile};
 use crate::commands;
 use crate::commands::common::ServerSource;
 use crate::formatters::escape_error_text;
+use crate::log_writer::LogOutput;
 use crate::runtime::signal::{Termination, Watch};
 
 /// How long an interrupted command or write gets to finish before the process exits anyway.
@@ -103,6 +104,7 @@ fn log_filter(
 ///   `MCP_EXECUTION_LOG_FORMAT`
 /// * `profile` - default verbosity of the running command; `Quiet` logs at `warn` unless
 ///   `--verbose` or `RUST_LOG` is given
+/// * `output` - which thread writes the lines to stderr
 ///
 /// # Errors
 ///
@@ -111,6 +113,7 @@ pub fn init_logging(
     verbose: bool,
     log_format: Option<LogFormat>,
     profile: LogProfile,
+    output: LogOutput,
 ) -> Result<()> {
     let (filter, rmcp_cap) = log_filter(verbose, profile, EnvFilter::try_from_default_env().ok())?;
 
@@ -121,7 +124,7 @@ pub fn init_logging(
     } = LogFormat::from_flag_and_env(log_format);
 
     let mut fmt_layer =
-        tracing_subscriber::fmt::layer().with_writer(|| RedactingWriter(io::stderr()));
+        tracing_subscriber::fmt::layer().with_writer(move || RedactingWriter(output.clone()));
     // Only ever turned off: the default already honours `NO_COLOR`, which `true` would override.
     if !io::stderr().is_terminal() {
         fmt_layer = fmt_layer.with_ansi(false);
@@ -332,7 +335,8 @@ async fn run_completions(shell: clap_complete::Shell) -> Result<ExitCode> {
 /// `sanitized_error_report` before printing.
 #[must_use]
 pub fn report_and_classify(err: &anyhow::Error) -> ExitCode {
-    eprintln!("Error: {}", sanitized_error_report(err));
+    // `eprintln!` panics when standard error is closed too (`2>&1 | head`); the code still counts.
+    let _ = writeln!(io::stderr(), "Error: {}", sanitized_error_report(err));
     classify_exit_code(err)
 }
 

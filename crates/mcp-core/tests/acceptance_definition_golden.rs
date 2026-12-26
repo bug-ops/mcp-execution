@@ -146,3 +146,16 @@ fn definition_fingerprint_golden_url_inside_json() {
         "1e641a2d13b4f101c7c53ae6c3034db7654c84992829b891ccf6f25b32bf86f1"
     );
 }
+
+/// #872: an endpoint URL and an image reference under a credential name enter the digest.
+#[test]
+fn definition_fingerprint_golden_endpoint_and_image_under_a_credential_name() {
+    assert_eq!(
+        digest(&stdio(
+            "docker",
+            &["auth-mcp:1.0", "--auth-url", "https://h.example/t?token=x"],
+            &[("AUTH_URL", "https://h.example")]
+        )),
+        "8adf62cfa97690b364991c4e686fa4d862b594d651fb011bf4bab173eadea37a"
+    );
+}
