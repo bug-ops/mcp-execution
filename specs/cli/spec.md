@@ -121,7 +121,10 @@ pub(crate) fn resolve_server_config(source: ServerSource) -> Result<ResolvedServ
 gives the first two. `check_definition(recorded, PackageDirectory::{Default, Given(dir), Unknown})` accepts `None` and
 an equal fingerprint, and otherwise returns `Error::InvalidArgument` (exit 2) that names the server and the command
 `mcp-execution-cli generate --from-config <name>` (with `--servers-dir` for a given directory, or a hint to add it when
-the directory is unknown). It prints no part of either definition.
+the directory is unknown). It prints no part of either definition. The words of that command are quoted for the platform
+(#875): single quotes for a POSIX shell; on Windows double quotes, which `cmd.exe` and `PowerShell` both read; a word
+with `\` is quoted too, because Git Bash drops an unquoted one. A Windows directory that holds `%`, `$`, a backtick, `"` or a typographic double quote is not
+printed, because one of the shells would change it; the message then says to add `--servers-dir` by hand.
 
 `ServerSource` is the output of `TryFrom<ServerFlags> for ServerSource`
 (`cli.rs`, needs `ServerFlags`'s private fields). Every value of this type
@@ -298,7 +301,7 @@ future.
 
 ```rust
 // crate-private module; only `run` (section 1) is public
-pub fn init_logging(verbose: bool, log_format: Option<LogFormat>, profile: LogProfile) -> Result<()>; // `try_init`: Err if a subscriber exists
+pub fn init_logging(verbose: bool, log_format: Option<LogFormat>, profile: LogProfile, output: LogOutput) -> Result<()>; // `try_init`: Err if a subscriber exists
 pub async fn execute_command(command: Commands, output_format: OutputFormat) -> Result<ExitCode>;
 pub fn report_and_classify(err: &anyhow::Error) -> ExitCode;
 ```
@@ -890,13 +893,14 @@ the skip-and-warn open — for every recursive (non-root) directory.
 ## 11. `completions` Command (`commands/completions.rs`)
 
 `generate_completions(shell, cmd)` — thin wrapper over `clap_complete::generate`,
-writing the script to stdout. Cannot fail (always returns
-`ExitCode::SUCCESS`); all error handling is internal to `clap_complete`.
+into a buffer that is then written to stdout. Fails only when stdout cannot take
+the script (section 12).
 
 ## 12. Output Formatting (`formatters.rs`)
 
 ```rust
 pub fn format_output<T: Serialize>(data: &T, format: OutputFormat) -> Result<String>;
+pub fn write_stdout(write: impl FnOnce(&mut StdoutLock<'_>) -> io::Result<()>) -> Result<()>;
 pub fn emit<T: Serialize>(data: &T, format: OutputFormat, exit_code: ExitCode) -> Result<ExitCode>;
 pub fn escape_display(s: &str) -> String; // wraps s as a JSON string literal (quotes + backslash-escapes, including control chars)
 pub mod json; pub mod text; pub mod pretty;
@@ -916,6 +920,12 @@ the caller-supplied `exit_code` unchanged (issue #368/#375). `generate`
 does not use it, since its `--dry-run`/success paths build freeform
 `Text`/`Pretty` lines via `escape_display` rather than serializing one
 struct through `format_output`.
+
+**Closed stdout (#866).** `setup`, `server`, `introspect`, `generate`, `skill`,
+`completions`, `scripts`, `stats`, `drift` and `call` write through `write_stdout`: a
+failed write (for example a pipe whose reader is gone) is reported as "failed to
+write to standard output" and exits 1, never a panic. `catalog` ignores it and
+still exits 0. A stderr that is closed as well does not change the exit code.
 
 ## 13. Error Conditions
 
@@ -969,9 +979,10 @@ itself.
   `runtime/helper.rs` and is shared by `call`, `helper` and `run`. The wave-1 raw-string form was rejected by the architect.
 - Definition check (#786, [[../decisions/ADR-786-claude-code-server-sources]] D7): with `--from-config`, `call` reads
   `provenance.definition` from `_meta.json` of the package of that name (`--servers-dir`, default `~/.claude/servers`)
-  and refuses a different definition before anything starts (exit 2). No package, a sidecar of another schema version
-  or one without the field passes; a name that is not a valid server slug has no package; a sidecar that exists but
-  cannot be read fails the call (exit 2). `--servers-dir` without `--from-config` is exit 2, checked in the command
+  and refuses a different definition before anything starts (exit 2). A sidecar of another schema version or one
+  without the field passes; a sidecar that exists but cannot be read fails the call (exit 2). No package passes only in
+  the default directory: a given `--servers-dir` that holds no `_meta.json` for the server is exit 2 (#874). A name that
+  is not a valid server slug has no package, so `--servers-dir` with it is exit 2 too. `--servers-dir` without `--from-config` is exit 2, checked in the command
   because clap drops `requires` against a conflicting flag. `call` with `--http`, `--sse` or a command is not checked.
 
 ### `run` (#571, `commands/run.rs`, `runtime/{exec,notice,import_hook}.rs`)
@@ -1166,10 +1177,18 @@ itself.
 
 `Commands::log_profile()` returns `LogProfile::{Standard, Quiet}`. `call`, `run`, `catalog` and the hidden `helper` use `Quiet`:
 the default level is `warn` and rmcp is capped at `warn`. `--verbose` or `RUST_LOG` restores the standard behaviour
-(rmcp capped at `info`). `runner.rs`: `init_logging(verbose, log_format, profile)`,
+(rmcp capped at `info`). `runner.rs`: `init_logging(verbose, log_format, profile, output)`,
 `log_filter(verbose, profile, env)` (returns the base filter and the `RmcpLogCap` filter, section 4); `run` passes
 `cli.command.log_profile()`. Reason: a script or a model reads the process output, so tracing lines must not mix into
 it.
+
+**Log writer of `run` (#868, #863, `log_writer.rs`).** `run` writes its log lines from a thread of its own
+(`LogOutput::Background`); every other command writes them on the logging thread (`LogOutput::Stderr`). The thread
+keeps `SIGTTOU` blocked, so a line logged while the script holds a `stty tostop` terminal is written instead of
+stopping the runner. A logging call waits for its line at most 200 ms; once a line is overdue no call waits until the
+thread has caught up, so a standard error that nobody reads cannot keep a stop signal from ending the run. At most
+1024 lines are queued, further ones are dropped and their number is written once standard error takes output again.
+Before the process exits, queued lines and the dropped count get up to `CANCEL_GRACE` (500 ms), a full queue included.
 
 ## 17. Helper, Saved Scripts, Typecheck and Restrict (as built)
 
@@ -1199,8 +1218,9 @@ it.
 - Pool (`pool.rs`): `ServerId` to `Arc<Entry>`, two `OnceCell`s (the `ResolvedServer`, then the `Session`); the lock is
   released before any await; `check_definition` runs on every request, before connecting and before reusing a session
   (#786), and a refusal neither starts a server nor closes an open session. A failed resolution or connection evicts
-  only when `Arc::ptr_eq` matches; `MAX_POOLED_SERVERS` 16, and at the cap an entry with no session and no request
-  holding it (a refused one) is dropped, so a refusal keeps no slot. The request field `definition` is optional and omitted when absent; a request
+  only when `Arc::ptr_eq` matches. A refusal also removes the entry when no session is open and no other request holds
+  it (#873), so the next request reads `mcp.json` again and a refusal keeps no slot; `MAX_POOLED_SERVERS` 16, and at
+  the cap an entry with no session and no request holding it is dropped. The request field `definition` is optional and omitted when absent; a request
   without it is not checked. Servers resolve through
   `resolve_server_config(ServerSource::Config)`, so the helper reads `mcp.json` (`HelperConfig::servers_dir` also
   feeds the dry-run suggestions, see section 18). Every outcome maps to a `ResponseBody`; runner text goes in `message` and server text only in
@@ -1224,10 +1244,16 @@ it.
   `dry_run_report` notices when present. `run_script_process(spec, helper: Option<&mut HelperEndpoint>)`;
   `ScriptProcess::node_args`.
 - Preload: always registers the `mcp:<id>` and `mcp:helpers` hooks. Only when `MCP_EXECUTION_HELPER` is set it opens
-  `fd:0` or `pipe:<name>`, writes `{"v":1[,"token"]}\n`, `unref()`s the socket, stores it at
+  `fd:0` or `pipe:<name>`, writes `{"v":1[,"token"]}\n`, `unref()`s the socket, defines a getter at
   `globalThis[Symbol.for("mcp-execution.helper-channel")]` (core constant `HELPER_CHANNEL_KEY`), replaces
   `process.stdin` with a lazily created empty Readable (`isTTY` false), and deletes `MCP_EXECUTION_HELPER` and
   `MCP_EXECUTION_HELPER_TOKEN` from `process.env`. The bridge only `ref()`s the channel while calls are pending.
+- Shared channel (#869): each package has its own copy of the bridge, which numbers requests from 1 and reads the hello
+  reply first. Every read of the getter therefore returns a new `Duplex` view of the one socket. A request id already
+  in flight is replaced by a free one on the wire and restored in the response, the hello reply and an id 0 rejection
+  reach every view, the socket is `ref()`d while any view is, and `destroy()` on a view destroys the socket. The bridge
+  and the protocol are unchanged, so packages generated earlier need no regeneration, and each package still sends its
+  own `definition`.
 - Tokio feature `io-std` added to mcp-cli.
 
 ### `--typecheck` (#577, `runtime/typecheck.rs`)
@@ -1567,7 +1593,8 @@ drift check (FR-045, #580), not to this component. FR-038.4 is satisfied by neve
 | FR-039.10 | WHEN the call ends THE SYSTEM SHALL terminate any server process it started | must |
 | FR-039.11 | THE SYSTEM SHALL map failures to the CLI's exit codes; the classification of a tool-reported error is stated, not implied | must |
 | FR-039.12 | WHEN a call by name, from `call --from-config` or from generated code, finds a definition that differs from the one the package recorded THE SYSTEM SHALL fail it before any process starts or request is sent, name the command that generates the package again, and print no part of either definition | must |
-| FR-039.13 | WHERE the package recorded no definition, or no package of that name exists, THE SYSTEM SHALL make the call | must |
+| FR-039.13 | WHERE the package recorded no definition, or no package of that name exists in the default servers directory, THE SYSTEM SHALL make the call | must |
+| FR-039.14 | WHEN `call` is given `--servers-dir` and that directory holds no `_meta.json` for the server, or the server's name cannot name a package directory, THE SYSTEM SHALL fail the call with invalid input before any process starts | must |
 
 **Constraints.**
 

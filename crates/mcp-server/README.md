@@ -96,11 +96,12 @@ Connect to an MCP server and discover its tools.
   "server_id": "github",
   "command": "npx",
   "args": ["-y", "@modelcontextprotocol/server-github"],
-  "env": { "GITHUB_TOKEN": "..." }
+  "env": { "GITHUB_TOKEN": "..." },
+  "cwd": "/srv/app"
 }
 ```
 
-For a server registered in `~/.claude/mcp.json`, pass its command, arguments and every environment entry unchanged; only a value under a credential name (token, key, password) may differ. The generated server records this definition, and a later call by name is refused when it differs from the registered entry. There is no `cwd` parameter, so generate a server that needs one with `mcp-execution-cli generate --from-config`.
+`cwd` is optional. For a server registered in `~/.claude/mcp.json`, pass its command, arguments, `cwd` and every environment entry unchanged; only a credential value (under a name such as token, key or password, and not an `http(s)` or `ws(s)` URL without userinfo or connection parameters) may differ. The generated server records this definition, and a later call by name is refused when it differs from the registered entry.
 
 ### `save_categorized_tools`
 

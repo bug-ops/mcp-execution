@@ -18,8 +18,8 @@ use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult};
 use rmcp::service::{RunningService, ServiceError};
 
 use crate::{
-    Introspector, LostReply, ProcessTree, ReplyWatch, connect_bounded, connect_http_client,
-    spawn_introspection_child, stdio_halves, take_child_stdio,
+    Introspector, LostReply, ProcessTree, ReplyWatch, WithHttpCauses, connect_bounded,
+    connect_http_client, spawn_introspection_child, stdio_halves, take_child_stdio,
 };
 
 /// Longest wait for the protocol layer to wind down in [`Session::close`].
@@ -334,7 +334,7 @@ impl Session {
                 server_text: Some(bound_server_text(&error.message)),
             }),
             Err(other) => Err(self.lost_reply().map_or_else(
-                || self.connection_failed(other),
+                || self.connection_failed(WithHttpCauses::from(other)),
                 |lost| lost.to_error(&self.server_id),
             )),
         }

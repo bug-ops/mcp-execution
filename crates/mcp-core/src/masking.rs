@@ -49,9 +49,13 @@ pub enum Piece<'a> {
     Marker,
 }
 
-/// Masks an argument, which is a credential as a whole after a credential flag.
+/// Masks an argument, which is a credential as a whole after a credential flag, unless it is a
+/// web URL of a host without userinfo or connection parameters.
 pub fn mask_argument<'a>(previous: Option<&str>, argument: &'a str) -> Vec<Piece<'a>> {
-    if !argument.starts_with('-') && previous.is_some_and(is_credential_flag) {
+    if !argument.starts_with('-')
+        && previous.is_some_and(is_credential_flag)
+        && !is_endpoint_url(argument)
+    {
         vec![Piece::Marker]
     } else {
         text(argument)
@@ -60,7 +64,7 @@ pub fn mask_argument<'a>(previous: Option<&str>, argument: &'a str) -> Vec<Piece
 
 /// Masks the value of an environment variable.
 pub fn mask_env_value<'a>(name: &str, value: &'a str) -> Vec<Piece<'a>> {
-    if is_credential_name(name) {
+    if is_credential_name(name) && !is_endpoint_url(value) {
         vec![Piece::Marker]
     } else {
         text(value)
@@ -80,22 +84,41 @@ fn text(value: &str) -> Vec<Piece<'_>> {
     pieces(value, ranges)
 }
 
-fn is_credential_name(name: &str) -> bool {
+/// The words of a name, as section 5.1 splits it.
+fn name_words(name: &str) -> impl DoubleEndedIterator<Item = &[u8]> {
     name.split(|c: char| !c.is_ascii_alphanumeric())
         .flat_map(|part| {
             part.as_bytes()
                 .chunk_by(|a, b| !(a.is_ascii_lowercase() && b.is_ascii_uppercase()))
         })
-        .any(|word| {
-            CREDENTIAL_WORDS
-                .iter()
-                .any(|known| word.eq_ignore_ascii_case(known.as_bytes()))
-                || CREDENTIAL_SUFFIXES.iter().any(|suffix| {
-                    word.len()
-                        .checked_sub(suffix.len())
-                        .is_some_and(|at| word[at..].eq_ignore_ascii_case(suffix.as_bytes()))
-                })
+}
+
+fn is_credential_word(word: &[u8]) -> bool {
+    CREDENTIAL_WORDS
+        .iter()
+        .any(|known| word.eq_ignore_ascii_case(known.as_bytes()))
+        || CREDENTIAL_SUFFIXES.iter().any(|suffix| {
+            word.len()
+                .checked_sub(suffix.len())
+                .is_some_and(|at| word[at..].eq_ignore_ascii_case(suffix.as_bytes()))
         })
+}
+
+fn is_credential_name(name: &str) -> bool {
+    name_words(name).any(is_credential_word)
+}
+
+/// Whether the name says its value is the credential itself, as `x-api-key` and `session-id` do
+/// and `auth-mcp` does not: it ends in a credential word, or in one followed by `id`.
+fn names_a_credential_value(name: &str) -> bool {
+    let mut words = name_words(name).rev();
+    let last = words.next();
+    let named = if last.is_some_and(|word| word.eq_ignore_ascii_case(b"id")) {
+        words.next()
+    } else {
+        last
+    };
+    named.is_some_and(is_credential_word)
 }
 
 fn is_credential_flag(argument: &str) -> bool {
@@ -118,6 +141,64 @@ const fn is_header_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
+/// Schemes whose authority names a server; others, as `discord` and `tgram`, put a token there.
+const WEB_SCHEMES: [&str; 4] = ["http", "https", "ws", "wss"];
+
+/// Whether `value` is one web URL of a host and an optional port, with no white space, userinfo or
+/// connection-string parameters. Under a credential name such a value is an endpoint and not a
+/// credential.
+fn is_endpoint_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let before_query = value.split(['?', '#']).next().unwrap_or_default();
+    let server = authority(rest, true);
+    WEB_SCHEMES
+        .iter()
+        .any(|web| scheme.eq_ignore_ascii_case(web))
+        && !server.is_empty()
+        && !server.starts_with(':')
+        && is_host_and_port(server)
+        && !value.contains(char::is_whitespace)
+        && !value.contains([';', ',', '|'])
+        && !before_query.contains('=')
+        && userinfo_ranges(value).next().is_none()
+}
+
+/// Longest text read as an image tag: enough for `sha-` and a full commit hash.
+const MAX_IMAGE_TAG_LEN: usize = 48;
+
+/// Whether `name:tail` names a container image: a lower-case repository whose name does not end in
+/// a credential word, followed by a tag, or by a port and a lower-case path for a registry.
+///
+/// The name decides first, because an API key can have the shape of any tag.
+fn is_image_reference(name: &str, tail: &str) -> bool {
+    if !name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        || name.bytes().any(|byte| byte.is_ascii_uppercase())
+        || names_a_credential_value(name)
+    {
+        return false;
+    }
+    if let Some((port, path)) = tail.split_once('/') {
+        let repository = &path[..path.find([':', '@']).unwrap_or(path.len())];
+        return (1..=5).contains(&port.len())
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && !repository.is_empty()
+            && repository
+                .bytes()
+                .all(|b| is_assignment_name_byte(b) && !b.is_ascii_uppercase() || b == b'/')
+            && path[repository.len()..].len() <= MAX_IMAGE_TAG_LEN + "@sha256:".len() + 64;
+    }
+    let tag = match tail.split_once('@') {
+        Some((tag, digest)) if digest.starts_with("sha256:") => tag,
+        Some(_) => return false,
+        None => tail,
+    };
+    tag.len() <= MAX_IMAGE_TAG_LEN
+        && tag.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && tag.bytes().all(is_assignment_name_byte)
+}
+
 /// Splits `text` into a non-empty leading name of `is_name` bytes and what follows it.
 fn split_name(text: &str, is_name: fn(u8) -> bool) -> Option<(&str, &str)> {
     let end = text
@@ -136,18 +217,22 @@ fn text_ranges(value: &str, ranges: &mut Vec<Range<usize>>) {
     while let Some((name, tail)) = split_name(rest, is_assignment_name_byte)
         && let Some(assigned) = tail.strip_prefix('=')
     {
-        if is_credential_name(name) {
+        if is_credential_name(name) && !is_endpoint_url(assigned) {
             ranges.push(end - assigned.len()..end);
             return;
         }
         rest = assigned;
     }
 
-    // T2 and T3: `name: value`, or `name:value` under a credential name.
+    // T2 and T3: `name: value`, or `name:value` under a credential name. Under a credential name
+    // neither applies to an endpoint URL, and T3 not to an image reference.
     if let Some((name, tail)) = split_name(rest, is_header_name_byte)
         && let Some(after) = tail.strip_prefix(':')
+        && !(is_credential_name(name) && is_endpoint_url(after.trim()))
         && (after.starts_with(char::is_whitespace)
-            || (is_credential_name(name) && !after.starts_with("//")))
+            || (is_credential_name(name)
+                && !after.starts_with("//")
+                && !is_image_reference(name, after)))
     {
         ranges.push(end - after.len()..end);
         return;
@@ -170,26 +255,7 @@ fn url_ranges(url: &str, base: usize, ranges: &mut Vec<Range<usize>>) {
     let start = url.find("://").map_or(0, |at| at + "://".len());
     let rest = &url[start..];
 
-    // Userinfo, after every `://`. An authority that is not a host and a port was cut short by a raw
-    // `/`, `?` or `#` in a password, so everything up to the extent's last `@` is masked.
-    // Every unquoted extent reaches the end of `url`, so their last `@` is found once.
-    let last_at = url.rfind('@');
-    for (scheme_end, separator) in url.match_indices("://") {
-        let from = scheme_end + separator.len();
-        let (extent, quoted) = url_extent(url, scheme_end, from);
-        let authority = authority(extent, quoted);
-        let at = authority.rfind('@');
-        let end = if is_host_and_port(&authority[at.map_or(0, |at| at + 1)..]) {
-            at
-        } else if quoted {
-            extent.rfind('@')
-        } else {
-            last_at.and_then(|at| at.checked_sub(from))
-        };
-        if let Some(end) = end {
-            ranges.push(base + from..base + from + end);
-        }
-    }
+    ranges.extend(userinfo_ranges(url).map(|range| base + range.start..base + range.end));
 
     let fragment = rest.find('#');
     let before_fragment = &rest[..fragment.unwrap_or(rest.len())];
@@ -198,7 +264,7 @@ fn url_ranges(url: &str, base: usize, ranges: &mut Vec<Range<usize>>) {
         for segment in query.split(['&', '?']) {
             let end = offset + segment.len();
             match segment.split_once('=') {
-                Some((name, value)) if is_credential_name(name) => {
+                Some((name, value)) if is_credential_name(name) && !is_endpoint_url(value) => {
                     ranges.push(end - value.len()..end);
                 }
                 None if !segment.is_empty() => ranges.push(offset..end),
@@ -211,6 +277,30 @@ fn url_ranges(url: &str, base: usize, ranges: &mut Vec<Range<usize>>) {
     if let Some(hash) = fragment {
         ranges.push(base + start + hash + 1..base + url.len());
     }
+}
+
+/// Step 1 of the URL steps: the userinfo after every `://`.
+///
+/// An authority that is not a host and a port was cut short by a raw `/`, `?` or `#` in a
+/// password, so everything up to the extent's last `@` is masked.
+fn userinfo_ranges(url: &str) -> impl Iterator<Item = Range<usize>> {
+    // Every unquoted extent reaches the end of `url`, so their last `@` is found once.
+    let last_at = url.rfind('@');
+    url.match_indices("://")
+        .filter_map(move |(scheme_end, separator)| {
+            let from = scheme_end + separator.len();
+            let (extent, quoted) = url_extent(url, scheme_end, from);
+            let authority = authority(extent, quoted);
+            let at = authority.rfind('@');
+            let end = if is_host_and_port(&authority[at.map_or(0, |at| at + 1)..]) {
+                at
+            } else if quoted {
+                extent.rfind('@')
+            } else {
+                last_at.and_then(|at| at.checked_sub(from))
+            };
+            end.map(|end| from..from + end)
+        })
 }
 
 const fn is_scheme_char(c: char) -> bool {
@@ -415,6 +505,165 @@ mod tests {
                 expected,
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    fn an_endpoint_url_and_an_image_reference_are_kept_under_a_credential_name() {
+        for (input, expected) in [
+            ("AUTH_URL=https://h/t", "AUTH_URL=https://h/t"),
+            (
+                "--auth-url=https://h?token=v",
+                "--auth-url=https://h?token=#",
+            ),
+            ("Auth-Url: https://h", "Auth-Url: https://h"),
+            ("X-Auth:https://h", "X-Auth:https://h"),
+            ("AUTH_URL=https://u:p@h", "AUTH_URL=#"),
+            ("AUTH_URL=h.example", "AUTH_URL=#"),
+            ("KEY: https://h and more", "KEY:#"),
+            ("session-manager:v1", "session-manager:v1"),
+            ("auth-mcp:1.0-alpine", "auth-mcp:1.0-alpine"),
+            ("auth-mcp:latest", "auth-mcp:latest"),
+            ("auth-mcp:1.0@sha256:ab12", "auth-mcp:1.0@sha256:ab12"),
+            ("auth-registry:5000/a/b:1", "auth-registry:5000/a/b:1"),
+            ("auth-mcp:7", "auth-mcp:7"),
+            ("auth-mcp:edge", "auth-mcp:edge"),
+            ("auth-mcp:stable", "auth-mcp:stable"),
+            ("auth-mcp:1.0rc1", "auth-mcp:1.0rc1"),
+            ("auth-mcp:2024-11-01", "auth-mcp:2024-11-01"),
+            (
+                "auth-mcp:sha-0123456789abcdef0123456789abcdef01234567",
+                "auth-mcp:sha-0123456789abcdef0123456789abcdef01234567",
+            ),
+            (
+                "auth-mcp:sk-0123456789abcdef0123456789abcdef0123456789abcdef",
+                "auth-mcp:#",
+            ),
+            ("auth-mcp:a+b/c", "auth-mcp:#"),
+            ("password:12.34", "password:#"),
+            ("session-id:1700000000.12345678", "session-id:#"),
+            (
+                "auth-token:v1-0123456789abcdef0123456789abc",
+                "auth-token:#",
+            ),
+            ("x-api-key:v2-abc123", "x-api-key:#"),
+            (
+                "x-api-key:12345/0123456789abcdef0123456789abcdef0123456789abcdef",
+                "x-api-key:#",
+            ),
+            ("vault-key:1.0", "vault-key:#"),
+            ("mypassword:latest", "mypassword:#"),
+            ("Auth-Mcp:1.0", "Auth-Mcp:#"),
+            ("password:v1.public.x", "password:#"),
+            ("token:123456/x y", "token:#"),
+            ("x-api-key:value", "x-api-key:#"),
+            ("X-Api-Key:value", "X-Api-Key:#"),
+            (
+                "x-api-key:v1.0-0123456789abcdef01234567-0123456789abcdef",
+                "x-api-key:#",
+            ),
+            ("x-api-key:12345/AbCd+secret", "x-api-key:#"),
+            ("x-api-key:12345/AbCd", "x-api-key:#"),
+        ] {
+            assert_eq!(rendered(&text(input)), expected, "{input}");
+        }
+        assert_eq!(
+            rendered(&mask_env_value("TOKEN_URL", "https://h/p?sig=v&r=eu")),
+            "https://h/p?sig=#&r=eu"
+        );
+        assert_eq!(
+            mask_argument(Some("--token"), "https://u:p@h"),
+            [Piece::Marker]
+        );
+    }
+
+    #[test]
+    fn a_url_with_connection_parameters_stays_masked_under_a_credential_name() {
+        for url in [
+            "sqlserver://db.local;user=sa;password=hunter2",
+            "redis://db.local:6379,password=hunter2",
+            "amqp://db.local|password=hunter2",
+            "https://h/p&password=hunter2",
+            "https://h/p?r=eu;password=hunter2",
+        ] {
+            assert_eq!(rendered(&mask_env_value("DB_DSN", url)), "#", "{url}");
+            for (input, expected) in [
+                (format!("DB_DSN={url}"), "DB_DSN=#"),
+                (format!("Db-Dsn: {url}"), "Db-Dsn:#"),
+                (format!("db-dsn:{url}"), "db-dsn:#"),
+            ] {
+                assert_eq!(rendered(&text(&input)), expected, "{input}");
+            }
+            assert_eq!(mask_argument(Some("--dsn"), url), [Piece::Marker], "{url}");
+        }
+        assert_eq!(
+            rendered(&mask_url("https://h?auth=sqlserver://h;password=hunter2")),
+            "https://h?auth=#"
+        );
+        let endpoint = "https://h/p?a=1&region=eu";
+        assert_eq!(rendered(&mask_env_value("AUTH_URL", endpoint)), endpoint);
+    }
+
+    #[test]
+    fn only_a_web_url_of_a_host_is_kept_under_a_credential_name() {
+        for url in [
+            "postgres://admin:hunter2",
+            "postgres://admin:hunter2/app",
+            "redis://:hunter2",
+            "postgres://admin:hunter2%40db/app",
+            "tgram://123456789:AAExample/chat",
+            "x://[::1]hunter2",
+            "discord://123456/hunter2",
+            "slack://T1/B2/hunter2",
+            "ss://aHVudGVyMg",
+            "token://hunter2",
+            "https://admin:hunter2",
+            "https://[::1]hunter2",
+            "https:///hunter2",
+            "https://:443",
+            "https://h:${PORT}/t",
+        ] {
+            assert_eq!(rendered(&mask_env_value("DB_PASSWORD", url)), "#", "{url}");
+        }
+        for url in [
+            "http://h",
+            "HTTPS://h/t",
+            "ws://h:8080/t",
+            "wss://[::1]:443/t",
+        ] {
+            assert_eq!(rendered(&mask_env_value("DB_PASSWORD", url)), url, "{url}");
+        }
+    }
+
+    #[test]
+    fn only_a_scheme_makes_a_value_under_a_credential_name_a_url() {
+        for input in ["TOKEN=s3cr!t://x", "TOKEN=1abc://x", "TOKEN=://x"] {
+            assert_eq!(rendered(&text(input)), "TOKEN=#", "{input}");
+        }
+    }
+
+    #[test]
+    fn an_image_reference_ends_at_its_limits() {
+        for kept in [
+            "auth-mcp:_edge".to_string(),
+            format!("auth-mcp:{}", "1".repeat(48)),
+            format!("auth-registry:65535/img:{}", "1".repeat(119)),
+        ] {
+            assert_eq!(rendered(&text(&kept)), kept, "{kept}");
+        }
+        for masked in [
+            "auth-Mcp:1.0".to_string(),
+            "auth-mcp:-edge".to_string(),
+            format!("auth-mcp:{}", "1".repeat(49)),
+            format!("auth-registry:5000/img:{}", "1".repeat(120)),
+            "auth-registry:123456/img".to_string(),
+            "auth-registry:port/img".to_string(),
+            "auth-registry:5000/".to_string(),
+            "auth-registry:5000/Img:1".to_string(),
+            "auth-registry:5000/a+b".to_string(),
+        ] {
+            let name = masked.split(':').next().unwrap_or_default();
+            assert_eq!(rendered(&text(&masked)), format!("{name}:#"), "{masked}");
         }
     }
 

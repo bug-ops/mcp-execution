@@ -623,6 +623,16 @@ pub fn node_only_dir(root: &Path) -> PathBuf {
     dir
 }
 
+/// A script that calls the `echo` tool of the generated [`SERVER`] package once.
+pub fn echo_call_script(sb: &Sandbox) -> String {
+    let bridge = sb.servers.join(SERVER).join("_runtime/mcp-bridge.ts");
+    format!(
+        "import {{ callMCPTool }} from {bridge:?};\n\
+         await callMCPTool({SERVER:?}, 'echo', {{}}, 'content');\n",
+        bridge = bridge.display().to_string(),
+    )
+}
+
 /// Sends `signal` (for example `INT`) to `target` (a pid, or `-pgid` for a group) through the
 /// shell builtin; a target that is already gone is ignored.
 #[cfg(unix)]
@@ -678,7 +688,6 @@ pub fn assert_gone(pid: u32, within: Duration, what: &str) {
 }
 
 /// Waits for `child` to exit and returns its exit code, failing with `what` after `within`.
-#[cfg(unix)]
 pub fn wait_for_exit(child: &mut Child, within: Duration, what: &str) -> Option<i32> {
     let started = Instant::now();
     loop {

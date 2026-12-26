@@ -2,7 +2,9 @@
 //!
 //! Provides consistent formatting across all CLI commands for JSON, text, and pretty output modes.
 
-use anyhow::Result;
+use std::io::{self, StdoutLock, Write as _};
+
+use anyhow::{Context as _, Result};
 use colored::Colorize;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use serde::Serialize;
@@ -25,6 +27,21 @@ pub fn format_output<T: Serialize>(data: &T, format: OutputFormat) -> Result<Str
     }
 }
 
+/// Runs `write` against a locked standard output and flushes it.
+///
+/// Commands write through this instead of `println!`, which panics when the reader of the pipe is
+/// gone.
+///
+/// # Errors
+///
+/// Returns an error when standard output cannot take the bytes.
+pub fn write_stdout(write: impl FnOnce(&mut StdoutLock<'_>) -> io::Result<()>) -> Result<()> {
+    let mut out = io::stdout().lock();
+    write(&mut out)
+        .and_then(|()| out.flush())
+        .context("failed to write to standard output")
+}
+
 /// Formats `data` per `format`, prints it to stdout, and returns `exit_code`.
 ///
 /// Collapses the format/print/return-exit-code sequence repeated across every CLI command
@@ -33,10 +50,11 @@ pub fn format_output<T: Serialize>(data: &T, format: OutputFormat) -> Result<Str
 ///
 /// # Errors
 ///
-/// Returns an error if formatting `data` fails (see [`format_output`]).
+/// Returns an error if formatting `data` fails (see [`format_output`]) or standard output
+/// cannot take it.
 pub fn emit<T: Serialize>(data: &T, format: OutputFormat, exit_code: ExitCode) -> Result<ExitCode> {
     let formatted = format_output(data, format)?;
-    println!("{formatted}");
+    write_stdout(|out| writeln!(out, "{formatted}"))?;
     Ok(exit_code)
 }
 

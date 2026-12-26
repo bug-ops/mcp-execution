@@ -5,6 +5,7 @@
 //! nothing and prints no text taken from the generated files.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -15,6 +16,7 @@ use mcp_execution_core::{ServerId, counted};
 
 use super::common::{ServersDir, read_generated_metadata};
 use crate::cli::parse_server_id;
+use crate::formatters::write_stdout;
 
 /// Divisor of the token estimator: one token per four bytes (ADR-562, option A).
 pub(super) const BYTES_PER_TOKEN_ESTIMATE: u64 = 4;
@@ -206,7 +208,7 @@ pub async fn run(args: StatsArgs, _format: OutputFormat) -> Result<ExitCode> {
     let report = tokio::task::spawn_blocking(move || measure(&servers_dir, args.server))
         .await
         .context("stats task failed")??;
-    print!("{}", report.render());
+    write_stdout(|out| write!(out, "{}", report.render()))?;
     Ok(ExitCode::SUCCESS)
 }
 

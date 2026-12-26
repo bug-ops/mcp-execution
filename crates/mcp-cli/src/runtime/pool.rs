@@ -7,7 +7,8 @@
 //!
 //! An entry has two cells, the resolved definition and then the session. A request that carries
 //! the digest of another definition is refused between them: it starts no server, and it leaves
-//! an open session serving the calls that match.
+//! an open session serving the calls that match. With no session open the refusal also removes
+//! the entry, so a restored `mcp.json` is read again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -113,7 +114,12 @@ impl SessionPool {
         let result = async {
             let cell = self.cell_for(&server)?;
             let resolved = self.resolve(&cell, &server).await?;
-            resolved.check_definition(definition.as_ref(), PackageDirectory::Unknown)?;
+            if let Err(error) =
+                resolved.check_definition(definition.as_ref(), PackageDirectory::Unknown)
+            {
+                self.release_refused(&server, cell);
+                return Err(error);
+            }
             let session = self.open(&cell, resolved).await?;
             let outcome = session
                 .call_tool(
@@ -229,6 +235,20 @@ impl SessionPool {
     fn evict_if_current(&self, id: &ServerId, cell: &Cell) {
         let mut cells = self.lock();
         if cells.get(id).is_some_and(|c| Arc::ptr_eq(c, cell)) {
+            cells.remove(id);
+        }
+    }
+
+    /// Gives up `cell` after a refusal and, when no session is open and nothing else holds it,
+    /// removes the entry so the next request reads `mcp.json` again.
+    fn release_refused(&self, id: &ServerId, cell: Cell) {
+        let mut cells = self.lock();
+        // Dropped under the lock, so of several refused requests the last one sees the map alone.
+        drop(cell);
+        if cells
+            .get(id)
+            .is_some_and(|c| !c.session.initialized() && Arc::strong_count(c) == 1)
+        {
             cells.remove(id);
         }
     }

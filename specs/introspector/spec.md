@@ -198,10 +198,10 @@ results of a `Session` as well.
   handshake with `ConnectionFailed`; there is no second attempt. It covers the
   key exchange only: the certificate chain and the handshake signature stay
   classical.
-- `rmcp` ends the error chain of a failed handshake above the HTTP client's own
-  causes, so the crate appends them, sanitized and capped, as one more source of
-  the `ConnectionFailed` cause. They name the certificate or TLS alert that
-  failed.
+- `rmcp` ends the error chain of a failed handshake, tool listing or tool call
+  above the HTTP client's own causes, so the crate appends them, sanitized, with
+  URL secrets redacted and capped, as one more source of the `ConnectionFailed`
+  cause (#865). They name the certificate, TLS alert or socket failure.
 - The HTTP client is `reqwest` over `rustls` with `aws-lc-rs`. The crate
   requires `rustls` 0.23.49 or later with `prefer-post-quantum`, so the first
   key share is `X25519MLKEM768` (#781); downstream users of the library get the

@@ -556,7 +556,6 @@ async fn write_or_stop(
     tokio::select! {
         biased;
         _ = termination.recv() => {}
-        // Nothing is logged on the timeout: the blocked write may hold the lock of stderr.
         finished = tokio::time::timeout(grace, writing) => {
             if let Ok(Err(error)) = finished {
                 tracing::debug!("could not write the cancelled run's output: {error:#}");

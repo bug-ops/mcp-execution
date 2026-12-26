@@ -9,6 +9,7 @@
 //! a sidecar that recorded none.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -29,6 +30,7 @@ use super::common::{
 };
 use super::generate::{ServerIdOrigin, generated_location, name_override};
 use crate::cli::ServerFlags;
+use crate::formatters::write_stdout;
 
 /// Largest number of tool names printed per list; the rest is reported as "and N more".
 const MAX_PRINTED_NAMES: usize = 20;
@@ -350,7 +352,7 @@ pub async fn run(args: DriftArgs, format: OutputFormat) -> Result<ExitCode> {
     if format == OutputFormat::Json {
         crate::formatters::emit(&report, format, exit)
     } else {
-        println!("{}", report.text());
+        write_stdout(|out| writeln!(out, "{}", report.text()))?;
         Ok(exit)
     }
 }

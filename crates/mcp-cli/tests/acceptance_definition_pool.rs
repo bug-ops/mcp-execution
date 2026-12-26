@@ -47,6 +47,26 @@ fn a_refused_first_request_starts_no_server() {
     assert!(sb.fixture_log().is_empty(), "{:?}", sb.fixture_log());
 }
 
+/// The refusals of one run must not pin the definition they were compared with (#873).
+#[test]
+fn a_restored_mcp_json_is_read_again_after_refused_requests() {
+    let (sb, digest) = generated();
+    let mut changed = sb.fixture_entry();
+    changed["args"] = serde_json::json!([sb.marker(), "changed"]);
+    sb.write_mcp_json(&serde_json::json!({ common::SERVER: changed }));
+    let mut client = Client::start(&sb);
+    client.send(&[request(1, &digest), request(2, &digest)]);
+    for refused in [client.next(), client.next()] {
+        assert_eq!(refused["error"]["kind"], "call_failed", "{refused}");
+    }
+    assert_eq!(inits(&sb), 0, "{:?}", sb.fixture_log());
+
+    sb.write_mcp_json(&serde_json::json!({ common::SERVER: sb.fixture_entry() }));
+
+    let answer = client.ask(&request(3, &digest));
+    assert_eq!(answer["value"]["n"], 3, "{answer}");
+}
+
 #[test]
 fn concurrent_wrong_then_correct_requests_start_one_server() {
     let (sb, digest) = generated();

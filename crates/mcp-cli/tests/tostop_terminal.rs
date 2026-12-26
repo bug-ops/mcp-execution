@@ -11,8 +11,8 @@
 mod common;
 
 use common::{
-    CLI_BIN, FIXTURE_BIN, SERVER, Sandbox, WATCHDOG, require_node, require_python,
-    run_with_watchdog,
+    CLI_BIN, FIXTURE_BIN, SERVER, Sandbox, WATCHDOG, echo_call_script, require_node,
+    require_python, run_with_watchdog,
 };
 use serde_json::json;
 
@@ -33,6 +33,16 @@ fn sandbox(test: &str) -> Option<Sandbox> {
         }}));
         sb
     })
+}
+
+/// The arguments of a `run` of a script that calls one tool of [`SERVER`].
+fn run_echo_call(sb: &Sandbox) -> String {
+    let script = sb.script("call.mts", &echo_call_script(sb));
+    format!(
+        "run '{}' --servers-dir '{}' --timeout 30",
+        script.display(),
+        sb.servers.display()
+    )
 }
 
 /// Runs the CLI with `args` as the foreground job of a shell on a new terminal, after `setup`,
@@ -70,24 +80,29 @@ fn a_script_calls_a_logging_server_on_a_tostop_terminal() {
         return;
     };
     sb.generate();
-    let bridge = sb.servers.join(SERVER).join("_runtime/mcp-bridge.ts");
-    let script = sb.script(
-        "call.mts",
-        &format!(
-            "import {{ callMCPTool }} from {bridge:?};\n\
-             await callMCPTool({SERVER:?}, 'echo', {{}}, 'content');\n",
-            bridge = bridge.display().to_string(),
-        ),
-    );
-    let args = format!(
-        "run '{}' --servers-dir '{}' --timeout 30",
-        script.display(),
-        sb.servers.display()
-    );
 
-    let shown = on_terminal(&sb, "stty tostop", &args);
+    let shown = on_terminal(&sb, "stty tostop", &run_echo_call(&sb));
 
     assert!(shown.contains("log-to-a-pipe"), "{shown}");
+}
+
+/// The unrecognized field makes the runner itself log a warning while the script holds the
+/// terminal (#868).
+#[test]
+fn a_runner_that_logs_while_the_script_holds_a_tostop_terminal_is_not_stopped() {
+    let test = "a_runner_that_logs_on_a_tostop_terminal";
+    if !require_python(test) || !require_node(test) {
+        return;
+    }
+    let sb = Sandbox::new();
+    sb.generate();
+    let mut entry = sb.fixture_entry();
+    entry["unknownField"] = 1.into();
+    sb.write_mcp_json(&json!({ SERVER: entry }));
+
+    let shown = on_terminal(&sb, "stty tostop", &run_echo_call(&sb));
+
+    assert!(shown.contains("unknownField"), "{shown}");
 }
 
 #[test]

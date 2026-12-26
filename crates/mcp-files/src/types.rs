@@ -121,7 +121,7 @@ pub enum FilesError {
     },
 
     /// I/O operation failed during filesystem export
-    #[error("I/O error at {path}: {source}")]
+    #[error("I/O error at {path}")]
     IoError {
         /// The path where the I/O error occurred
         path: String,
@@ -133,9 +133,8 @@ pub enum FilesError {
     /// be moved back, so the export target is missing and the previous content
     /// sits at `displaced`.
     #[error(
-        "I/O error at {path}: {source}; the previous directory could not be restored \
-         ({rollback}) and remains at {displaced}: move it back before the next export, \
-         which may delete it"
+        "I/O error at {path}; the previous directory could not be restored ({rollback}) and \
+         remains at {displaced}: move it back before the next export, which may delete it"
     )]
     RollbackFailed {
         /// The export target that is now missing.
@@ -505,6 +504,30 @@ pub type Result<T> = std::result::Result<T, FilesError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #861: a cause is in `source()` only, so walking the chain prints it once.
+    #[test]
+    fn io_causes_are_not_repeated_in_display() {
+        use std::error::Error as _;
+
+        const CAUSE: &str = "the-underlying-cause";
+        let io = || std::io::Error::other(CAUSE);
+        for error in [
+            FilesError::IoError {
+                path: "p".to_string(),
+                source: io(),
+            },
+            FilesError::RollbackFailed {
+                path: "p".to_string(),
+                displaced: "d".to_string(),
+                source: io(),
+                rollback: std::io::Error::other("rollback-cause"),
+            },
+        ] {
+            assert!(!error.to_string().contains(CAUSE), "{error}");
+            assert_eq!(error.source().unwrap().to_string(), CAUSE);
+        }
+    }
     use std::assert_matches;
 
     #[test]

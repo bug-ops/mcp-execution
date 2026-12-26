@@ -44,6 +44,8 @@ pub const fn terminal_cancellation(status: ScriptStatus) -> ScriptStatus {
 
 #[cfg(unix)]
 pub use unix::ForegroundGroup;
+#[cfg(unix)]
+pub use unix::with_sigttou_blocked;
 
 #[cfg(not(unix))]
 pub use other::ForegroundGroup;
@@ -263,11 +265,14 @@ mod unix {
         with_sigttou_blocked(|| Ok(tcsetpgrp(tty, group)?))
     }
 
-    /// Runs a terminal change with SIGTTOU blocked on this thread.
+    /// Runs `change` with SIGTTOU blocked on this thread; a thread it starts keeps it blocked.
     ///
-    /// Changing the terminal from a background group raises SIGTTOU unless the caller ignores or
-    /// blocks it, and the runner is a background group once the script owns the terminal.
-    fn with_sigttou_blocked(change: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    /// Changing the terminal from a background group, or writing to one with `stty tostop`, raises
+    /// SIGTTOU unless the calling thread ignores or blocks it, and the runner is a background
+    /// group once the script owns the terminal.
+    pub fn with_sigttou_blocked(
+        change: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let mut blocked = SigSet::empty();
         blocked.add(Signal::SIGTTOU);
         let mut previous = SigSet::empty();

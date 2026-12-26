@@ -3,6 +3,7 @@
 //! Neither subcommand executes a script or connects to a server: `list` reads headers only, and
 //! `check` compares them with the `_meta.json` recorded at generation.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -15,6 +16,7 @@ use serde::Serialize;
 
 use super::common::{ServersDir, SkillsDir, read_generated_metadata_async};
 use crate::cli::parse_server_id;
+use crate::formatters::write_stdout;
 
 /// Options shared by the `scripts` subcommands.
 #[derive(Debug, Clone, Args)]
@@ -115,17 +117,20 @@ async fn list(args: &ScriptsArgs, format: OutputFormat) -> Result<ExitCode> {
         return crate::formatters::emit(&output, format, ExitCode::SUCCESS);
     }
     if output.scripts.is_empty() {
-        println!("No saved scripts for '{}'", args.server);
+        write_stdout(|out| writeln!(out, "No saved scripts for '{}'", args.server))?;
     }
-    for script in &output.scripts {
-        println!(
-            "{} [{}]: {} ({})",
-            script.name,
-            script.writes,
-            script.description,
-            script.tools.join(", ")
-        );
-    }
+    write_stdout(|out| {
+        output.scripts.iter().try_for_each(|script| {
+            writeln!(
+                out,
+                "{} [{}]: {} ({})",
+                script.name,
+                script.writes,
+                script.description,
+                script.tools.join(", ")
+            )
+        })
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -185,14 +190,17 @@ async fn check(check_args: &CheckArgs, format: OutputFormat) -> Result<ExitCode>
     if matches!(format, OutputFormat::Json) {
         return crate::formatters::emit(&output, format, exit);
     }
-    for missing in &output.missing_tools {
-        println!("{}: missing tool {}", missing.script, missing.tool);
-    }
-    for (shown, invalid) in output.invalid_scripts.iter().zip(&report.invalid_scripts) {
-        println!("{}: {}", shown.file, invalid.reason);
-    }
-    if report.is_clean() {
-        println!("All saved scripts of '{}' are sound", args.server);
-    }
+    write_stdout(|out| {
+        for missing in &output.missing_tools {
+            writeln!(out, "{}: missing tool {}", missing.script, missing.tool)?;
+        }
+        for (shown, invalid) in output.invalid_scripts.iter().zip(&report.invalid_scripts) {
+            writeln!(out, "{}: {}", shown.file, invalid.reason)?;
+        }
+        if report.is_clean() {
+            writeln!(out, "All saved scripts of '{}' are sound", args.server)?;
+        }
+        Ok(())
+    })?;
     Ok(exit)
 }

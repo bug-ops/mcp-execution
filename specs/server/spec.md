@@ -136,7 +136,7 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
 
 ### `introspect_server`
 
-`IntrospectServerParams { server_id, command, args, env, connect_timeout_secs: Option<u64>, discover_timeout_secs: Option<u64> }`
+`IntrospectServerParams { server_id, command, args, env, cwd: Option<PathBuf>, connect_timeout_secs: Option<u64>, discover_timeout_secs: Option<u64> }`
 → `IntrospectServerResult { server_id, server_name, tools_found, tools: Vec<IntrospectedToolSummary>, session_id: Uuid, expires_at: jiff::Timestamp }`.
 
 - `expires_at` is required, with schema `{type: string, format: date-time}`, and is serialized as RFC 3339 UTC with
@@ -153,10 +153,13 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
   guard against reintroducing SSRF risk, since `ServerConfig`'s own docs
   note this crate is exactly the kind of server-context embedder expected
   to add SSRF allowlisting before ever setting Http/Sse transport.
-- The `command`, `args` and `env` descriptions ask for the registered command, arguments and every environment entry
-  unchanged; only a value under a credential name may differ (#786). The package records a definition fingerprint, and
-  a later call by name is refused when the `~/.claude/mcp.json` entry differs ([[../cli/spec]]). There is no `cwd`
-  parameter, so a server registered with `cwd` has to be generated with the CLI.
+- The `command`, `args`, `env` and `cwd` descriptions ask for the registered command, arguments, working directory and
+  every environment entry unchanged; only a credential value may differ, that is one under a credential name that is not
+  an endpoint URL, an `http`, `https`, `ws` or `wss` URL of a host without userinfo or connection parameters (#786, #872). The package records a definition fingerprint, and a later call by name is refused
+  when the `~/.claude/mcp.json` entry differs ([[../cli/spec]]).
+- `cwd` (#870) is optional and passed to `ServerConfigBuilder::cwd` as written, so it enters the fingerprint as the
+  registered entry has it. It gets the validation the CLI's `--cwd` and an `mcp.json` `cwd` get, from
+  `ServerConfigBuilder::build`; a directory that does not exist fails the connection.
 - `server_id` is a `mcp_execution_core::ServerSlug` in the parameter type (#677), so an invalid id never reaches
   a handler: argument deserialization fails and the call returns a **tool result with `isError: true`** naming
   `server_id` and the rule, not a JSON-RPC error (no `-32602`), and without echoing markup from the rejected value.

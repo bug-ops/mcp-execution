@@ -267,3 +267,112 @@ fn definition_fingerprint_masks_a_password_holding_quotes_and_separators() {
         );
     }
 }
+
+/// #872: under a credential name an endpoint URL and an image reference are not credentials.
+#[test]
+fn definition_fingerprint_changing_an_endpoint_or_an_image_under_a_credential_name_changes_it() {
+    let pairs = [
+        (
+            env("AUTH_URL", "https://good.example"),
+            env("AUTH_URL", "https://evil.example"),
+        ),
+        (
+            env("TOKEN_ENDPOINT", "https://good.example/t"),
+            env("TOKEN_ENDPOINT", "https://evil.example/t"),
+        ),
+        (
+            args(&["--auth-url", "https://good.example"]),
+            args(&["--auth-url", "https://evil.example"]),
+        ),
+        (
+            args(&["--auth-url=https://good.example"]),
+            args(&["--auth-url=https://evil.example"]),
+        ),
+        (
+            args(&["X-Auth-Url:https://good.example"]),
+            args(&["X-Auth-Url:https://evil.example"]),
+        ),
+        (
+            args(&["Auth-Url: https://good.example"]),
+            args(&["Auth-Url: https://evil.example"]),
+        ),
+        (
+            url("https://h/p?auth_url=https://good.example"),
+            url("https://h/p?auth_url=https://evil.example"),
+        ),
+        (args(&["session-manager:v1"]), args(&["session-manager:v2"])),
+        (args(&["auth-mcp:1.0"]), args(&["auth-mcp:6.6.6"])),
+        (args(&["auth-mcp:latest"]), args(&["auth-mcp:1.0-alpine"])),
+        (args(&["auth-mcp:edge"]), args(&["auth-mcp:stable"])),
+        (args(&["auth-mcp:7"]), args(&["auth-mcp:8"])),
+        (args(&["auth-mcp:1.0rc1"]), args(&["auth-mcp:1.0rc2"])),
+        (
+            args(&["auth-mcp:2024-11-01"]),
+            args(&["auth-mcp:2024-11-02"]),
+        ),
+        (
+            args(&["auth-mcp:sha-abc123"]),
+            args(&["auth-mcp:sha-def456"]),
+        ),
+        (
+            args(&["auth-registry:5000/good:1"]),
+            args(&["auth-registry:5000/evil:1"]),
+        ),
+    ];
+
+    for (left, right) in pairs {
+        assert_ne!(digest(&left), digest(&right), "{left:?} / {right:?}");
+    }
+}
+
+/// #872: what is not an endpoint URL, or not an image reference, stays masked.
+#[test]
+fn definition_fingerprint_keeps_masking_secrets_under_a_credential_name() {
+    let pairs = [
+        (
+            env("AUTH_URL", "https://u:v1@h"),
+            env("AUTH_URL", "https://u:v2@h"),
+        ),
+        (
+            env("AUTH_URL", "https://u:p/v1@h"),
+            env("AUTH_URL", "https://u:p/v2@h"),
+        ),
+        (
+            env("AUTH_URL", "https://h/p?token=v1"),
+            env("AUTH_URL", "https://h/p?token=v2"),
+        ),
+        (env("TOKEN", "v1 https://h"), env("TOKEN", "v2 https://h")),
+        (args(&["x-api-key:sk-v1"]), args(&["x-api-key:sk-v2"])),
+        (
+            args(&["x-api-key:12345678-abcd"]),
+            args(&["x-api-key:87654321-dcba"]),
+        ),
+        (args(&["password:123456"]), args(&["password:654321"])),
+        (args(&["password:12.34"]), args(&["password:56.78"])),
+        (
+            args(&["x-api-key:v2-abc123"]),
+            args(&["x-api-key:v2-def456"]),
+        ),
+        (
+            args(&["x-api-key:12345/0123abcd"]),
+            args(&["x-api-key:12345/4567ef01"]),
+        ),
+        (
+            args(&["session-id:1700000000.12345678"]),
+            args(&["session-id:1700000001.87654321"]),
+        ),
+        (
+            args(&["auth-token:v1-0123456789abcdef"]),
+            args(&["auth-token:v1-fedcba9876543210"]),
+        ),
+        (args(&["X-Pat:1.0"]), args(&["X-Pat:2.0"])),
+        (
+            args(&["auth-token:v4.public.one"]),
+            args(&["auth-token:v4.public.two"]),
+        ),
+    ];
+
+    for (left, right) in pairs {
+        assert_eq!(digest(&left), digest(&right), "{left:?} / {right:?}");
+    }
+}

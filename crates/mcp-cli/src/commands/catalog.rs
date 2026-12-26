@@ -5,6 +5,7 @@
 //! holds the server's text as escaped data only, and the command succeeds even when there is no
 //! catalog to show: a failing command would abort the skill invocation.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
@@ -81,7 +82,8 @@ pub fn run(args: CatalogArgs) -> ExitCode {
         },
         |dir| load_time_catalog(&dir.server(&server).join(CATALOG_FILE_NAME)),
     );
-    println!("{output}");
+    // The command always succeeds, and a reader that is gone needs no catalog.
+    let _ = writeln!(std::io::stdout(), "{output}");
     ExitCode::SUCCESS
 }
 

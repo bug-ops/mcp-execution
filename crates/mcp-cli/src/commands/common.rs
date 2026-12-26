@@ -1095,11 +1095,20 @@ impl ResolvedServer {
         if recorded.is_none_or(|recorded| *recorded == self.definition) {
             return Ok(());
         }
-        let name = shell_word(self.id.as_str());
+        // A server id holds none of the characters `shell_word` refuses.
+        let name =
+            shell_word(self.id.as_str(), ShellSyntax::HOST).unwrap_or(Cow::Borrowed("<name>"));
         let directory = match package {
             PackageDirectory::Default => String::new(),
             PackageDirectory::Given(dir) => {
-                format!(" --servers-dir {}", shell_word(&dir.to_string_lossy()))
+                shell_word(&dir.to_string_lossy(), ShellSyntax::HOST).map_or_else(
+                    || {
+                        " (add --servers-dir with the directory given to this command; it cannot be \
+                         quoted for both cmd.exe and PowerShell)"
+                            .to_string()
+                    },
+                    |dir| format!(" --servers-dir {dir}"),
+                )
             }
             PackageDirectory::Unknown => {
                 " (add --servers-dir <directory> for a package outside the default directory)"
@@ -1115,17 +1124,50 @@ impl ResolvedServer {
     }
 }
 
-/// `text` as one word of a POSIX shell command, quoted only when it has to be.
-fn shell_word(text: &str) -> Cow<'_, str> {
-    let plain = !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
-    if plain {
-        Cow::Borrowed(text)
+/// The quoting rules of the shell a printed command is pasted into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellSyntax {
+    Posix,
+    /// `cmd.exe` and `PowerShell`: only double quotes mean the same in both.
+    Windows,
+}
+
+impl ShellSyntax {
+    const HOST: Self = if cfg!(windows) {
+        Self::Windows
     } else {
-        Cow::Owned(format!("'{}'", text.replace('\'', r"'\''")))
+        Self::Posix
+    };
+}
+
+/// `text` as one word of a command for `syntax`, quoted only when it has to be.
+///
+/// `None` when no Windows form suits both shells: `cmd.exe` expands `%` inside double quotes, and
+/// `PowerShell` expands `$` and a backtick there and also ends the string at a typographic quote.
+fn shell_word(text: &str, syntax: ShellSyntax) -> Option<Cow<'_, str>> {
+    // `\` is not plain: Git Bash drops it from an unquoted word.
+    let plain = !text.is_empty()
+        && text.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/')
+                || syntax == ShellSyntax::Windows && c == ':'
+        });
+    if plain {
+        return Some(Cow::Borrowed(text));
     }
+    Some(Cow::Owned(match syntax {
+        ShellSyntax::Posix => format!("'{}'", text.replace('\'', r"'\''")),
+        ShellSyntax::Windows
+            if text.contains(['%', '$', '`', '"', '\u{201c}', '\u{201d}', '\u{201e}']) =>
+        {
+            return None;
+        }
+        ShellSyntax::Windows => {
+            // Backslashes before the closing quote would escape it, so they are doubled.
+            let trailing = &text[text.trim_end_matches('\\').len()..];
+            format!("\"{text}{trailing}\"")
+        }
+    }))
 }
 
 /// Resolves a server's [`ServerId`] and [`ServerConfig`] from an
@@ -1502,17 +1544,67 @@ mod tests {
             other => panic!("expected a refusal, got {other:?}"),
         };
 
+        let (name, dir) = if cfg!(windows) {
+            (r#""it's""#, r#""/tmp/a b""#)
+        } else {
+            (r"'it'\''s'", "'/tmp/a b'")
+        };
         let default = message(PackageDirectory::Default);
         assert!(
-            default.ends_with(r"mcp-execution-cli generate --from-config 'it'\''s'"),
+            default.ends_with(&format!("mcp-execution-cli generate --from-config {name}")),
             "{default}"
         );
         assert!(!default.contains("pkg-"), "{default}");
         assert!(
             message(PackageDirectory::Given(Path::new("/tmp/a b")))
-                .ends_with("--servers-dir '/tmp/a b'")
+                .ends_with(&format!("--servers-dir {dir}"))
         );
         assert!(message(PackageDirectory::Unknown).contains("--servers-dir"));
+    }
+
+    #[test]
+    fn shell_word_quotes_for_cmd_and_powershell_on_windows() {
+        for (text, expected) in [
+            ("demo", "demo"),
+            (r"C:\tmp\servers", r#""C:\tmp\servers""#),
+            ("C:/tmp/servers", "C:/tmp/servers"),
+            (r"C:\tmp\a b", r#""C:\tmp\a b""#),
+            (r"C:\a b\", r#""C:\a b\\""#),
+            (r"C:\a&b", r#""C:\a&b""#),
+            ("it's", r#""it's""#),
+            ("", r#""""#),
+        ] {
+            assert_eq!(
+                shell_word(text, ShellSyntax::Windows).as_deref(),
+                Some(expected),
+                "{text}"
+            );
+        }
+        for text in [
+            r"C:\%TEMP%",
+            r"C:\a$(calc)",
+            r"C:\a`n",
+            r#"a"b"#,
+            "a\u{201d}b",
+        ] {
+            assert_eq!(shell_word(text, ShellSyntax::Windows), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn shell_word_quotes_for_a_posix_shell() {
+        for (text, expected) in [
+            ("/tmp/servers", "/tmp/servers"),
+            (r"C:\tmp", r"'C:\tmp'"),
+            ("it's", r"'it'\''s'"),
+            ("", "''"),
+        ] {
+            assert_eq!(
+                shell_word(text, ShellSyntax::Posix).as_deref(),
+                Some(expected),
+                "{text}"
+            );
+        }
     }
 
     #[test]

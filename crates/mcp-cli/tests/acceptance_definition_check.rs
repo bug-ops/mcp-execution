@@ -144,8 +144,59 @@ fn call_with_servers_dir_checks_the_package_there_and_names_it() {
 }
 
 #[test]
+fn call_refuses_a_given_servers_dir_without_the_package() {
+    let sb = Sandbox::new();
+    register(&sb, &started_entry(&sb, "pkg-a"));
+    sb.generate();
+    register(&sb, &started_entry(&sb, "pkg-b"));
+    let _ = std::fs::remove_file(definition::started_file(&sb));
+    sb.clear_fixture_log();
+    let empty = sb.root.join("empty");
+    std::fs::create_dir_all(empty.join("fixture")).unwrap();
+
+    for dir in [sb.root.join("servrs"), empty] {
+        let out = call_echo(&sb, &["--servers-dir", &dir.display().to_string()]);
+
+        assert_eq!(out.code, Some(2), "stderr: {}", out.stderr);
+        assert!(out.stderr.contains("_meta.json"), "{}", out.stderr);
+        assert_eq!(starts(&sb), 0, "no process may start");
+    }
+}
+
+#[test]
+fn call_says_that_no_package_can_exist_under_a_name_that_is_not_a_slug() {
+    let sb = Sandbox::new();
+    sb.write_mcp_json(&serde_json::json!({ "Not_A_Slug": started_entry(&sb, "pkg-a") }));
+    let dir = sb.servers.display().to_string();
+
+    let out = sb.cli(&[
+        "call",
+        "--from-config",
+        "Not_A_Slug",
+        "--servers-dir",
+        &dir,
+        "--",
+        "echo",
+    ]);
+
+    assert_eq!(out.code, Some(2), "stderr: {}", out.stderr);
+    assert!(
+        out.stderr.contains("no package can exist"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("generate the package"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(starts(&sb), 0, "no process may start");
+}
+
+#[test]
 fn call_refuses_servers_dir_together_with_transport_flags() {
     let sb = Sandbox::new();
+    sb.generate();
     let dir = sb.servers.display().to_string();
     let accepted = call_echo(&sb, &["--servers-dir", &dir]);
     assert_eq!(accepted.code, Some(0), "stderr: {}", accepted.stderr);

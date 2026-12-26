@@ -12,6 +12,7 @@ use mcp_execution_introspector::ServerInfo;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use uuid::Uuid;
 
 // ============================================================================
@@ -54,10 +55,10 @@ pub struct IntrospectServerParams {
 
     /// Command to start the server (e.g., "npx", "docker").
     ///
-    /// For a server registered in `~/.claude/mcp.json`, pass the command, the arguments and every
-    /// environment entry exactly as registered. The generated package records them, and a later
-    /// call of the server by name is refused when they differ from the registration; only a value
-    /// under a credential name (such as a token, key or password) may differ.
+    /// For a server registered in `~/.claude/mcp.json`, pass the command, the arguments, the
+    /// working directory and every environment entry exactly as registered. The generated package
+    /// records them, and a later call of the server by name is refused when they differ from the
+    /// registration; only a credential value (such as a token, key or password) may differ.
     ///
     /// Capped at `mcp_execution_core::MAX_ARG_LEN` (4096 bytes) at runtime; mirrored here as a
     /// literal since schemars attributes cannot reference a `const`.
@@ -74,7 +75,8 @@ pub struct IntrospectServerParams {
     pub args: Vec<String>,
 
     /// Environment variables for the server process: every entry of the registered definition,
-    /// with its value unchanged unless the name is a credential name.
+    /// with its value unchanged unless it is a credential: a value under a credential name that is
+    /// not an `http(s)` or `ws(s)` URL without userinfo or connection parameters.
     ///
     /// Capped at `mcp_execution_core::MAX_ENV_COUNT` (256) entries and
     /// `mcp_execution_core::MAX_ENV_VALUE_LEN` (32KB) per value at runtime. No schemars
@@ -83,6 +85,12 @@ pub struct IntrospectServerParams {
     /// support for derived struct fields, so a map-size constraint would be a silent no-op.
     #[serde(default)]
     pub env: HashMap<String, String>,
+
+    /// Working directory of the server process, exactly as the registered definition has it;
+    /// omit it when the definition has none.
+    // ASSUMPTION: validated as the CLI's `--cwd` is; stricter would refuse a registered directory.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
 
     /// Connection (handshake) timeout in seconds, overriding the 30-second
     /// default when set.
@@ -568,6 +576,7 @@ mod tests {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
+            cwd: None,
             connect_timeout_secs: None,
             discover_timeout_secs: None,
         };
@@ -579,6 +588,7 @@ mod tests {
             command: _,
             args: _,
             env: _,
+            cwd: _,
             connect_timeout_secs: _,
             discover_timeout_secs: _,
         } = params;
@@ -634,6 +644,17 @@ mod tests {
             props["command"]["maxLength"],
             mcp_execution_core::MAX_ARG_LEN
         );
+    }
+
+    /// #870: without `cwd` a package could never match a registered entry that has one.
+    #[test]
+    fn test_introspect_server_params_schema_declares_an_optional_cwd() {
+        let schema = schemars::schema_for!(IntrospectServerParams);
+        let props = schema.get("properties").unwrap().as_object().unwrap();
+        let required = schema.get("required").unwrap().as_array().unwrap();
+
+        assert!(props.contains_key("cwd"), "{props:?}");
+        assert!(!required.iter().any(|name| name == "cwd"), "{required:?}");
     }
 
     /// Issue #799: a package outside the server's own directory is invisible to the other tools,

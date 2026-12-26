@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **`mcp-execution-cli`**: `call` with a `--servers-dir` that holds no package for the server exits 2 instead of calling unchecked; issue #874 (#890)
+- **`mcp-execution-core`, `-files`, `-server`**: confinement, output directory and export error messages no longer repeat their cause, which stays in `source()`; issue #861 (#890)
+- **`mcp-execution-server`**: `IntrospectServerParams` gains a `cwd` field; issue #870 (#890)
 - **`mcp-execution-cli`, `-server`**: calls of a generated server fail after its `mcp.json` definition changes, or differs from what the MCP server was given (arguments, environment names, non-credential values), until `generate` runs again, and `drift` exits 5 for a new package when an argument or environment value changed; issue #786 (#876)
 - **`mcp-execution-codegen`**: `BridgeContext::default` is removed in favor of `BridgeContext::new`; issue #786 (#876)
 - **`mcp-execution-introspector`, `-cli`, `-server`**: stdio servers run in their own process group (job on Windows), so terminal prompts no longer work and a SIGKILL of the CLI's group no longer stops a server that ignores end of input; issue #853 (#877)
@@ -32,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`mcp-execution-server`**: `introspect_server` accepts `cwd`; issue #870 (#890)
 - **`mcp-execution-cli`**: `call --servers-dir` checks a call against a package in another servers directory; issue #786 (#876)
 - **`mcp-execution-cli`**: opt-in `--require-post-quantum` and `requirePostQuantum` allow only hybrid post-quantum key exchange; issue #837 (#877)
 - **`mcp-execution-server`**: `save_categorized_tools` reports a stale `SKILL.md` in `warnings`; issue #851 (#877)
@@ -53,6 +57,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mcp-execution-cli`**: a `run` script using several generated packages no longer hangs or receives another server's result; issue #869 (#890)
+- **`mcp-execution-core`**: the definition check detects a changed web endpoint or image tag under a credential name; issue #872 (#890)
+- **`mcp-execution-cli`**: the `run` helper reads `mcp.json` again after refusing a changed definition; issue #873 (#890)
+- **`mcp-execution-cli`**: the printed `generate` command is quoted for the platform; issue #875 (#890)
+- **`mcp-execution-cli`**: `run` no longer hangs on a `tostop` terminal or ignores SIGTERM while a log line is blocked, and drops log lines beyond 1024 queued ones; issues #868, #863 (#890)
+- **`mcp-execution-cli`**: a closed standard output is an error instead of a panic; issue #866 (#890)
+- **`mcp-execution-introspector`**: HTTP failures after the handshake name their TLS or socket cause; issue #865 (#890)
+- **CI and tests**: the label the Dependabot job adds now exists and the slowest skill parity test is split; issues #862, #867 (#890)
 - **Tests**: resolve CodeQL alerts raised in test code (#878)
 - **`mcp-execution-cli`**: `setup` suggests `generate --from-config`; issue #857 (#877)
 - **`mcp-execution-cli`**: SIGTERM and SIGINT end `run` and `setup` while output is blocked; issue #854 (#877)

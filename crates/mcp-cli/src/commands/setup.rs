@@ -15,12 +15,14 @@ use mcp_execution_core::counted;
 #[cfg(unix)]
 use mcp_execution_core::sanitize_path_for_error;
 use serde::Serialize;
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::path::Path;
 
 #[cfg(unix)]
 use crate::commands::common::ServersDir;
 use crate::commands::common::{mcp_config_exists, mcp_config_path};
+use crate::formatters::write_stdout;
 use crate::runtime::helper::{CliBinary, discover_cli_binary};
 use crate::runtime::node::{NodeVersion, check_node_version};
 use crate::runtime::probe::{DetectedRuntime, RuntimeName, detect_alternative_runtime};
@@ -104,9 +106,10 @@ pub struct SetupResult {
 ///   Bun nor Deno passes the probe
 /// - Home directory cannot be determined
 /// - Output formatting fails (serialization error)
+/// - Standard output cannot take the result
 pub async fn run(output_format: OutputFormat) -> Result<ExitCode> {
     if output_format == OutputFormat::Pretty {
-        println!("Checking runtime environment...\n");
+        write_stdout(|out| writeln!(out, "Checking runtime environment...\n"))?;
     }
 
     let runtime = detect_runtime().await?;
@@ -129,7 +132,7 @@ pub async fn run(output_format: OutputFormat) -> Result<ExitCode> {
     };
 
     if output_format == OutputFormat::Pretty {
-        print_pretty_summary(&result);
+        write_stdout(|out| write_pretty_summary(out, &result))?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -164,97 +167,123 @@ fn caveat_for(runtime: RuntimeName) -> Option<String> {
     }
 }
 
-/// Prints the human-readable setup summary (the `Pretty` format rendering).
-fn print_pretty_summary(result: &SetupResult) {
+/// Writes the human-readable setup summary (the `Pretty` format rendering).
+fn write_pretty_summary(out: &mut impl Write, result: &SetupResult) -> io::Result<()> {
     let DetectedRuntime { name, version } = &result.runtime;
-    println!("✓ {} v{version} detected", name.label());
+    writeln!(out, "✓ {} v{version} detected", name.label())?;
     if let Some(caveat) = &result.caveat {
-        println!("⚠ {caveat}");
+        writeln!(out, "⚠ {caveat}")?;
     }
 
     if result.mcp_config_found {
-        println!("✓ MCP configuration found: {}", result.mcp_config_path);
+        writeln!(out, "✓ MCP configuration found: {}", result.mcp_config_path)?;
     } else {
-        println!("⚠ MCP configuration not found");
-        println!("  Expected location: {}", result.mcp_config_path);
-        println!("  Create it with your server configurations:");
-        println!();
-        println!("  {{");
-        println!("    \"mcpServers\": {{");
-        println!("      \"github\": {{");
-        println!("        \"command\": \"docker\",");
-        println!("        \"args\": [\"run\", \"-i\", \"--rm\", \"...\"]");
-        println!("      }}");
-        println!("    }}");
-        println!("  }}");
-        println!();
-        println!("  See examples/mcp.json.example for more details.");
+        writeln!(out, "⚠ MCP configuration not found")?;
+        writeln!(out, "  Expected location: {}", result.mcp_config_path)?;
+        writeln!(out, "  Create it with your server configurations:")?;
+        writeln!(out)?;
+        writeln!(out, "  {{")?;
+        writeln!(out, "    \"mcpServers\": {{")?;
+        writeln!(out, "      \"github\": {{")?;
+        writeln!(out, "        \"command\": \"docker\",")?;
+        writeln!(
+            out,
+            "        \"args\": [\"run\", \"-i\", \"--rm\", \"...\"]"
+        )?;
+        writeln!(out, "      }}")?;
+        writeln!(out, "    }}")?;
+        writeln!(out, "  }}")?;
+        writeln!(out)?;
+        writeln!(out, "  See examples/mcp.json.example for more details.")?;
     }
 
     #[cfg(unix)]
-    {
-        if result.servers_dir_found {
-            if result.files_made_executable > 0 {
-                println!(
-                    "✓ Made {} executable",
-                    counted(
-                        result.files_made_executable,
-                        "TypeScript file",
-                        "TypeScript files"
-                    )
-                );
-            }
-            if result.skipped_entries > 0 {
-                println!(
-                    "⚠ Skipped {} under the servers directory (see warnings above)",
-                    counted(
-                        result.skipped_entries,
-                        "symlinked entry",
-                        "symlinked entries"
-                    )
-                );
-            }
-            if result.failed_entries > 0 {
-                println!(
-                    "⚠ Could not make {} executable (see warnings above); \
-                     generated tools there may not run directly",
-                    counted(result.failed_entries, "entry", "entries")
-                );
-            }
-        } else {
-            println!("⚠ No servers directory found");
-            println!("  Create tools with: mcp-execution-cli generate --from-config <server>");
-        }
-    }
+    write_servers_dir_status(out, result)?;
 
     match &result.helper_binary {
-        CliBinary::Found(path) => println!("✓ Helper binary found: {}", path.display()),
-        CliBinary::OverrideInvalid => println!(
+        CliBinary::Found(path) => writeln!(out, "✓ Helper binary found: {}", path.display())?,
+        CliBinary::OverrideInvalid => writeln!(
+            out,
             "⚠ {CLI_PATH_ENV} is set but is not an absolute path to an executable file; \
              generated tools run outside 'run' will not find the helper"
-        ),
+        )?,
         CliBinary::NotFound => {
-            println!("⚠ No mcp-execution-cli binary found for generated tools run outside 'run'");
-            println!(
+            writeln!(
+                out,
+                "⚠ No mcp-execution-cli binary found for generated tools run outside 'run'"
+            )?;
+            writeln!(
+                out,
                 "  Put it on PATH or set {CLI_PATH_ENV} to its absolute path; 'run' does not need it"
-            );
+            )?;
         }
     }
 
     if result.failed_entries > 0 {
-        println!("\n⚠ Runtime setup finished with warnings");
+        writeln!(out, "\n⚠ Runtime setup finished with warnings")?;
     } else {
-        println!("\n✓ Runtime setup complete");
+        writeln!(out, "\n✓ Runtime setup complete")?;
     }
-    println!("  Claude Code can now execute MCP tools via:");
-    println!("  mcp-execution-cli call --from-config <server> -- <tool> '{{\"param\":\"value\"}}'");
+    writeln!(out, "  Claude Code can now execute MCP tools via:")?;
+    writeln!(
+        out,
+        "  mcp-execution-cli call --from-config <server> -- <tool> '{{\"param\":\"value\"}}'"
+    )?;
     if *name == RuntimeName::Node {
-        println!("  mcp-execution-cli run <script>.mts");
+        writeln!(out, "  mcp-execution-cli run <script>.mts")?;
     }
-    println!("\nNext steps:");
-    println!("  1. Configure servers in ~/.claude/mcp.json");
-    println!("  2. Generate tools: mcp-execution-cli generate --from-config <server>");
-    println!("  3. Execute tools autonomously via {}", name.label());
+    writeln!(out, "\nNext steps:")?;
+    writeln!(out, "  1. Configure servers in ~/.claude/mcp.json")?;
+    writeln!(
+        out,
+        "  2. Generate tools: mcp-execution-cli generate --from-config <server>"
+    )?;
+    writeln!(out, "  3. Execute tools autonomously via {}", name.label())?;
+    Ok(())
+}
+
+/// Writes what the walk over `~/.claude/servers/` found.
+#[cfg(unix)]
+fn write_servers_dir_status(out: &mut impl Write, result: &SetupResult) -> io::Result<()> {
+    if result.servers_dir_found {
+        if result.files_made_executable > 0 {
+            writeln!(
+                out,
+                "✓ Made {} executable",
+                counted(
+                    result.files_made_executable,
+                    "TypeScript file",
+                    "TypeScript files"
+                )
+            )?;
+        }
+        if result.skipped_entries > 0 {
+            writeln!(
+                out,
+                "⚠ Skipped {} under the servers directory (see warnings above)",
+                counted(
+                    result.skipped_entries,
+                    "symlinked entry",
+                    "symlinked entries"
+                )
+            )?;
+        }
+        if result.failed_entries > 0 {
+            writeln!(
+                out,
+                "⚠ Could not make {} executable (see warnings above); \
+                 generated tools there may not run directly",
+                counted(result.failed_entries, "entry", "entries")
+            )?;
+        }
+    } else {
+        writeln!(out, "⚠ No servers directory found")?;
+        writeln!(
+            out,
+            "  Create tools with: mcp-execution-cli generate --from-config <server>"
+        )?;
+    }
+    Ok(())
 }
 
 /// Tally of one walk over the servers directory.

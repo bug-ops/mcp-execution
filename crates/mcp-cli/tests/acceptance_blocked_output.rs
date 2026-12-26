@@ -16,7 +16,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::{KillOnDrop, Sandbox, require_node, send_signal, wait_for_exit, wait_for_pid};
+use common::{
+    KillOnDrop, SERVER, Sandbox, echo_call_script, require_node, send_signal, wait_for_exit,
+    wait_for_pid,
+};
 
 const EXIT_WITHIN: Duration = Duration::from_secs(3);
 /// Time for the command to reach the write that blocks.
@@ -204,6 +207,24 @@ fn sigterm_ends_setup_with_a_hanging_probe_and_a_full_stderr() {
         wait_for_exit(&mut child.0, Duration::from_secs(3), "setup did not stop"),
         Some(143)
     );
+}
+
+/// The unrecognized field makes the runner log a warning while it serves the script's call, and
+/// the warning can never be written (#863).
+#[test]
+fn sigterm_ends_run_whose_log_line_cannot_be_written_to_stderr() {
+    let test = "sigterm_ends_run_whose_log_line_cannot_be_written_to_stderr";
+    if !require_node(test) {
+        return;
+    }
+    let sb = Sandbox::new();
+    sb.generate();
+    let mut entry = sb.fixture_entry();
+    entry["unknownField"] = 1.into();
+    sb.write_mcp_json(&serde_json::json!({ SERVER: entry }));
+    let body = format!("{}setInterval(() => {{}}, 1000);\n", echo_call_script(&sb));
+
+    assert_signal_ends(run_command(&sb, &body, "text"), Full::Stderr, "TERM", 143);
 }
 
 /// Regression guard: already holds.
