@@ -88,7 +88,7 @@ fn call_reports_a_closed_stdout() {
 
 #[test]
 fn call_reports_a_closed_stdout_for_spilled_output() {
-    let large = format!(r#"{{"text":"{}"}}"#, "x".repeat(32 * 1024));
+    let large = format!(r#"{{"text":"{}"}}"#, "x".repeat(20 * 1024));
     assert_write_error(&["call", "--from-config", SERVER, "--", "echo", &large]);
 }
 
