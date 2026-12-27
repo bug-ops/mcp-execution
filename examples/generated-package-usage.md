@@ -92,7 +92,7 @@ A generated tool file runs on its own as well, one JSON object as the argument:
 node ~/.claude/servers/github/createIssue.ts '{"owner":"myorg","repo":"myrepo","title":"Bug: Login button not working"}'
 ```
 
-On success one JSON line goes to stdout. On failure one JSON line with `error` and `kind` goes to stderr and the exit status is 1. Outside `run` the tool file starts a hidden `mcp-execution-cli helper` process: the binary is `$MCP_EXECUTION_CLI` when set, otherwise `mcp-execution-cli` on `PATH`. A set but unusable `MCP_EXECUTION_CLI` fails with a message naming it and never falls back to `PATH`; `mcp-execution-cli setup` reports whether a helper binary is found.
+On success one JSON line goes to stdout. On failure one JSON line with `error` and `kind` goes to stderr and the exit status is 1; warnings of the helper, such as the one for a classical TLS key exchange, can precede it there. Outside `run` the tool file starts a hidden `mcp-execution-cli helper` process: the binary is `$MCP_EXECUTION_CLI` when set, otherwise `mcp-execution-cli` on `PATH`. A set but unusable `MCP_EXECUTION_CLI` fails with a message naming it and never falls back to `PATH`; `mcp-execution-cli setup` reports whether a helper binary is found.
 
 ### 5. Run a Script
 

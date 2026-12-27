@@ -1,11 +1,13 @@
 //! The HTTP client of the Streamable HTTP transport.
 //!
 //! It is rmcp's `reqwest` client with three differences. The TLS key exchange follows the
-//! [`KeyExchangePolicy`] of the connection. A reply in an SSE stream that does not decode
-//! is turned into a JSON-RPC error for its request: rmcp skips such an event, so the request
-//! would only fail at its timeout (issue #838). And neither the request URL nor server text
-//! that can repeat a secret of the request reaches an error (issue #888).
+//! [`KeyExchangePolicy`] of the connection, and a classical one that the policy accepts is
+//! reported. A reply in an SSE stream that does not decode is turned into a JSON-RPC error for
+//! its request: rmcp skips such an event, so the request would only fail at its timeout (issue
+//! #838). And neither the request URL nor server text that can repeat a secret of the request
+//! reaches an error (issue #888).
 
+mod key_exchange;
 mod server_text;
 
 use std::collections::HashMap;
@@ -15,7 +17,7 @@ use std::sync::Arc;
 use futures_util::StreamExt as _;
 use http::{HeaderName, HeaderValue};
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
-use mcp_execution_core::{KeyExchangePolicy, redact_urls_in_text};
+use mcp_execution_core::{KeyExchangePolicy, ServerId, redact_urls_in_text};
 use rmcp::model::{ClientJsonRpcMessage, ErrorCode, RequestId, ServerJsonRpcMessage};
 use rmcp::service::{ClientInitializeError, ServiceError};
 use rmcp::transport::DynamicTransportError;
@@ -29,10 +31,11 @@ use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls::pki_types::CertificateDer;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
 use serde::Deserializer as _;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 
+use key_exchange::ClassicalNotice;
 use server_text::RequestSecrets;
 
 /// Most redirects followed for one request.
@@ -41,12 +44,16 @@ const MAX_REDIRECTS: usize = 10;
 /// Why a client could not be built.
 type BuildError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Builds the client of one connection.
+/// Builds the client of one connection to `server`.
 ///
 /// `root`, when given, is trusted instead of the platform's roots; only tests pass it. Apart
 /// from the key exchange the client keeps the defaults of rmcp's own: no idle connection is
 /// reused, and only same-origin 307 and 308 redirects are followed.
+///
+/// [`KeyExchangePolicy::PreferHybrid`] accepts a classical key exchange and warns once when a
+/// handshake used one.
 pub fn build_http_client(
+    server: &ServerId,
     policy: KeyExchangePolicy,
     root: Option<CertificateDer<'static>>,
 ) -> Result<reqwest::Client, BuildError> {
@@ -54,27 +61,42 @@ pub fn build_http_client(
         .pool_max_idle_per_host(0)
         .redirect(same_origin_redirect_policy());
     let builder = match policy {
-        KeyExchangePolicy::PreferHybrid => match root {
-            Some(root) => builder.tls_certs_only([reqwest::Certificate::from_der(&root)?]),
-            None => builder,
-        },
+        KeyExchangePolicy::PreferHybrid => {
+            // The provider `reqwest` would take on its default path.
+            let provider = CryptoProvider::get_default()
+                .map_or_else(|| Arc::new(aws_lc_rs::default_provider()), Arc::clone);
+            let notice = ClassicalNotice::new(server.clone());
+            let verifier = notice.verifier(server_verifier(&provider, root)?);
+            let mut config = tls_config(provider, rustls::ALL_VERSIONS, verifier)?;
+            config.resumption = notice.resumption();
+            builder.tls_backend_preconfigured(config)
+        }
         KeyExchangePolicy::RequireHybrid => {
             let provider = Arc::new(hybrid_only_provider());
-            let verifier: Arc<dyn ServerCertVerifier> = match root {
-                Some(root) => {
-                    let mut roots = RootCertStore::empty();
-                    roots.add(root)?;
-                    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                        .build()?
-                }
-                None => Arc::new(rustls_platform_verifier::Verifier::new(provider.clone())?),
-            };
-            builder
-                .tls_backend_preconfigured(strict_tls_config(provider, verifier)?)
-                .https_only(true)
+            let verifier = server_verifier(&provider, root)?;
+            let config = tls_config(provider, &[&rustls::version::TLS13], verifier)?;
+            builder.tls_backend_preconfigured(config).https_only(true)
         }
     };
     Ok(builder.build()?)
+}
+
+/// The platform's verifier, or one that trusts only `root`.
+fn server_verifier(
+    provider: &Arc<CryptoProvider>,
+    root: Option<CertificateDer<'static>>,
+) -> Result<Arc<dyn ServerCertVerifier>, BuildError> {
+    Ok(match root {
+        Some(root) => {
+            let mut roots = RootCertStore::empty();
+            roots.add(root)?;
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+                .build()?
+        }
+        None => Arc::new(rustls_platform_verifier::Verifier::new(Arc::clone(
+            provider,
+        ))?),
+    })
 }
 
 /// The provider of a strict client: the hybrid groups only. A pure ML-KEM group is left out,
@@ -90,14 +112,15 @@ fn hybrid_only_provider() -> CryptoProvider {
     }
 }
 
-/// The TLS setup of a strict client. It covers the key exchange only: certificates are verified
-/// by `verifier`, with classical signatures.
-fn strict_tls_config(
+/// The TLS setup of a client, without client authentication. It decides the key exchange only:
+/// certificates are verified by `verifier`, with classical signatures.
+fn tls_config(
     provider: Arc<CryptoProvider>,
+    versions: &[&'static SupportedProtocolVersion],
     verifier: Arc<dyn ServerCertVerifier>,
 ) -> Result<ClientConfig, rustls::Error> {
     let mut config = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_protocol_versions(versions)?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -507,7 +530,12 @@ mod tests {
     use tokio_rustls::server::TlsStream;
 
     use super::*;
+    use crate::test_log::CapturedLog;
     use crate::{CallTimeout, Introspector, ToolCall};
+
+    fn server_id() -> ServerId {
+        ServerId::new("tls").unwrap()
+    }
 
     fn decoded(data: &str, answering: &Answering) -> Option<Value> {
         error_for_lost_reply(data, answering)
@@ -590,7 +618,8 @@ mod tests {
 
     #[tokio::test]
     async fn ten_redirects_are_followed_and_an_eleventh_fails() {
-        let client = build_http_client(KeyExchangePolicy::PreferHybrid, None).unwrap();
+        let client =
+            build_http_client(&server_id(), KeyExchangePolicy::PreferHybrid, None).unwrap();
 
         let within = client.post(redirect_chain(10).await).send().await.unwrap();
         let beyond = client.post(redirect_chain(11).await).send().await;
@@ -679,8 +708,10 @@ mod tests {
         assert_eq!(info.tools.len(), 1);
     }
 
-    /// An MCP server over TLS 1.3 that offers only `groups`, with a fresh certificate.
+    /// An MCP server over TLS that offers only `version` and `groups`, with a fresh
+    /// certificate.
     async fn tls_server(
+        version: &'static SupportedProtocolVersion,
         groups: Vec<&'static dyn SupportedKxGroup>,
     ) -> (String, CertificateDer<'static>, Groups) {
         let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
@@ -688,7 +719,7 @@ mod tests {
         let mut provider = aws_lc_rs::default_provider();
         provider.kx_groups = groups;
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
+            .with_protocol_versions(&[version])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
@@ -714,9 +745,9 @@ mod tests {
     async fn list_tools(
         url: &str,
         policy: KeyExchangePolicy,
-        root: CertificateDer<'static>,
+        root: impl Into<Option<CertificateDer<'static>>>,
     ) -> Result<(), BuildError> {
-        let client = CheckedHttpClient::new(build_http_client(policy, Some(root))?);
+        let client = CheckedHttpClient::new(build_http_client(&server_id(), policy, root.into())?);
         let transport = StreamableHttpClientTransport::with_client(
             client,
             StreamableHttpClientTransportConfig::with_uri(url),
@@ -856,7 +887,7 @@ mod tests {
             vec![kx_group::X25519, kx_group::X25519MLKEM768],
             vec![kx_group::SECP256R1MLKEM768, kx_group::SECP256R1],
         ] {
-            let (url, root, negotiated) = tls_server(groups).await;
+            let (url, root, negotiated) = tls_server(&rustls::version::TLS13, groups).await;
 
             list_tools(&url, KeyExchangePolicy::RequireHybrid, root)
                 .await
@@ -876,7 +907,8 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_policy_keeps_a_strict_client_from_a_classical_server() {
-        let (url, root, negotiated) = tls_server(vec![kx_group::X25519]).await;
+        let (url, root, negotiated) =
+            tls_server(&rustls::version::TLS13, vec![kx_group::X25519]).await;
 
         let error = list_tools(&url, KeyExchangePolicy::RequireHybrid, root.clone())
             .await
@@ -894,5 +926,68 @@ mod tests {
             negotiated.lock().unwrap().first(),
             Some(&NamedGroup::X25519)
         );
+    }
+
+    #[tokio::test]
+    async fn a_classical_exchange_is_reported_once_for_all_requests() {
+        for (version, group, reported) in [
+            (&rustls::version::TLS13, kx_group::X25519, "X25519"),
+            // No key share is sent for it first, so the server asks for a retry.
+            (&rustls::version::TLS13, kx_group::SECP256R1, "secp256r1"),
+            (&rustls::version::TLS12, kx_group::X25519, "TLS 1.2"),
+        ] {
+            let (log, _guard) = CapturedLog::capture();
+            let (url, root, negotiated) = tls_server(version, vec![group]).await;
+
+            list_tools(&url, KeyExchangePolicy::PreferHybrid, root)
+                .await
+                .unwrap();
+
+            // A resumed TLS 1.2 handshake has no key exchange to note.
+            assert!(!negotiated.lock().unwrap().is_empty(), "{reported}");
+            let text = log.text();
+            assert_eq!(text.matches("classical").count(), 1, "{text}");
+            assert!(text.contains("server=tls"), "{text}");
+            assert!(text.contains(&format!("key_exchange={reported}")), "{text}");
+            assert!(text.contains("--require-post-quantum"), "{text}");
+            assert!(!text.contains("127.0.0.1"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hybrid_exchange_is_not_reported() {
+        let (log, _guard) = CapturedLog::capture();
+        let (url, root, _) = tls_server(
+            &rustls::version::TLS13,
+            vec![kx_group::X25519, kx_group::X25519MLKEM768],
+        )
+        .await;
+
+        list_tools(&url, KeyExchangePolicy::PreferHybrid, root)
+            .await
+            .unwrap();
+
+        assert!(log.text().is_empty(), "{}", log.text());
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_server_is_refused_and_not_reported() {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let (log, _guard) = CapturedLog::capture();
+            let (url, _, negotiated) = tls_server(version, vec![kx_group::X25519]).await;
+            let (_, other_root, _) = tls_server(version, vec![kx_group::X25519]).await;
+
+            // `None`, the only form production passes, takes the platform's verifier.
+            for root in [Some(other_root), None] {
+                let error = list_tools(&url, KeyExchangePolicy::PreferHybrid, root)
+                    .await
+                    .unwrap_err();
+
+                let text = chain(&error);
+                assert!(text.contains("certificate"), "{text}");
+            }
+            assert!(negotiated.lock().unwrap().is_empty());
+            assert!(!log.text().contains("classical"), "{}", log.text());
+        }
     }
 }

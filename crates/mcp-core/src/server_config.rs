@@ -101,7 +101,8 @@ static EMPTY_MAP: LazyLock<HashMap<String, String>> = LazyLock::new(HashMap::new
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KeyExchangePolicy {
-    /// Offer a post-quantum hybrid group first and accept a classical one.
+    /// Offer a post-quantum hybrid group first and accept a classical one, which the HTTP
+    /// client reports with a warning.
     #[default]
     PreferHybrid,
     /// Accept only a post-quantum hybrid group over TLS 1.3, which requires an `https` URL.

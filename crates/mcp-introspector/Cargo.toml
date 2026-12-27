@@ -85,7 +85,7 @@ rmcp = { workspace = true, features = [
     "transport-async-rw",
 ] }
 # The minimum version also keeps the post-quantum key share first for downstream users.
-rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

@@ -203,6 +203,17 @@ results of a `Session` as well.
   handshake with `ConnectionFailed`; there is no second attempt. It covers the
   key exchange only: the certificate chain and the handshake signature stay
   classical.
+- `KeyExchangePolicy::PreferHybrid` (default) takes the installed `rustls`
+  provider, or `aws-lc-rs`, with TLS 1.2 and 1.3 and the platform verifier, and
+  logs one WARN per connection client at the first handshake with a classical
+  key exchange (#864, `http_client/key_exchange.rs`). The WARN names the server
+  id and the group, or `TLS 1.2`, never a URL, header or certificate text. A
+  TLS 1.3 group is read from the session store after the handshake is
+  authenticated; TLS 1.2, which has no hybrid group, is noted when its
+  handshake signature verifies. Groups and their order are not changed. Limits:
+  the WARN comes after the handshake and does not hold back the request; the
+  handshake with an `https://` proxy is observed too. A strict client has
+  nothing to report.
 - `rmcp` ends the error chain of a failed handshake, tool listing or tool call
   above the HTTP client's own causes, so the crate appends them, sanitized, with
   URL secrets redacted and capped, as one more source of the `ConnectionFailed`

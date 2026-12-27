@@ -56,7 +56,7 @@ of those modules in this spec describe internal code.
 | `skill` | Render SKILL.md directly from a generated server's tools (no LLM) | `-s/--server`, `--servers-dir`, `-o/--output`, `--skill-name`, `--hint` (repeatable), `--overwrite`, `--catalog {static,at-load}` (default `static`) |
 | `catalog` | Print a generated server's catalog for a skill that inserts it when it loads (section 8) | `--server`, `--servers-dir` |
 | `server` | Inspect and approve configured servers | subcommand: `list`, `info <server>`, `validate <server>` (a configured name, not a command line, #796), `approve <server>` (#786) |
-| `setup` | Validate the local runtime (Node.js, else Bun or Deno; executable bits, config presence) | none |
+| `setup` | Validate the local runtime (Node.js, else Bun or Deno; executable bits) and name the configured servers | none |
 | `completions` | Emit a shell completion script | `<shell>` (bash/zsh/fish/powershell/elvish) |
 
 Global flags on `Cli` (apply to every subcommand): `-v/--verbose` (DEBUG log
@@ -148,7 +148,7 @@ pub enum TransportArgs { Stdio{...}, Http{...}, Sse{...} } // raw, unparsed CLI-
 ### Server registry (`registry/`, #786)
 
 The registry is the only code that resolves a server name ([[../decisions/ADR-786-claude-code-server-sources]]).
-Every command that takes a name, the helper of `run`, `server` and the `skill` warning go through it.
+Every command that takes a name, the helper of `run`, `server`, `setup` and the `skill` warning go through it.
 
 **Sources**, highest precedence first: the local scope of `.claude.json` (the key of the main checkout under
 `projects`), each `.mcp.json` from the working directory up to the root (closest first), the user scope of
@@ -179,7 +179,8 @@ and fields only.
 `settings.json` and `settings.local.json` at the working directory, the worktree root and the main checkout, the project
 of `.claude.json`) or `disabledMcpServers` (the project of `.claude.json`), each read for the working directory **and**
 for `D` with its own worktree root, main checkout and project, and when a settings file that applies to it exists but
-cannot be used. Managed policy files are not read (#871).
+cannot be used. Managed policy files are not read (#871): a server denied in the host can still be started by name
+or by flags.
 
 **Approval.** A project entry runs only when `approvals.json` in the state root holds the digest of exactly that
 entry for the physical directory of its `.mcp.json`. It is started in that directory. The digest is over the raw
@@ -235,7 +236,8 @@ Flags of the transport that is not selected are clap usage errors (exit 2,
 
 **Post-quantum key exchange (#837).** `--require-post-quantum` and the `mcp.json` key `requirePostQuantum`
 (boolean, http/sse entries) become `mcp_execution_core::KeyExchangePolicy::RequireHybrid` where they are parsed;
-without them the policy is `PreferHybrid`, as before. `TransportArgs` and `McpTransport` carry the enum, and
+without them the policy is `PreferHybrid`, which accepts a classical exchange and reports the first one of each
+connection client with one warning on stderr (#864, [[../introspector/spec]]). `TransportArgs` and `McpTransport` carry the enum, and
 the registry and `build_server_config` pass it to the `ServerConfig` builder, so `introspect`, `generate`,
 `call`, `drift`, `server` and the helper of `run` use it. A key that differs from `requirePostQuantum` only in case,
 `_` or `-` makes the entry unsupported, whatever its value and transport, instead of being warned about and ignored
@@ -261,7 +263,7 @@ pub async fn read_generated_metadata_async(dir: PathBuf, server: &ServerId) -> R
   `HomeDir` (core spec, `home` module), never from `dirs`; when it is needed and unknown or relative the command fails
   with the `HomeDirError` text ("cannot determine the home directory" or "the home directory '<p>' is not an absolute
   path"). `resolve_base_dir` and `read_recorded` no longer exist. The `mcp.json` path is built by one `mcp_config_path()`
-  helper in `commands::common` (also used by `setup`).
+  helper in `commands::common` (also read by the registry and by `setup`).
 - Users: `generate` and `drift` (`--servers-dir`), `skill` (`--servers-dir`, the default skills directory),
   `stats` (`--servers-dir`), `scripts list` and `scripts check` (`--skills-dir`; `check` also `--servers-dir`), `drift`
   (the skills directory of `scripts_using`), `run` (`--servers-dir` and the `--save` skill directory), and `setup`. `ServerId` rejects separators and `..`, so `server()` and
@@ -726,7 +728,8 @@ empty configuration: a path that cannot be inspected is an error naming it, for 
 `~`, and `state` `read`, `missing`, `unsearchable` or `unreadable`. When no server can be listed and a source is
 unreadable, `list` fails (exit 1, empty stdout) with the errors of the unreadable sources. With at least one server,
 whatever its status, it exits 0 and warns on stderr. Each unreadable file is reported once, also when it serves two
-scopes. A server entry adds `source {scope, file}` and `shadows`.
+scopes. A server entry adds `source {scope, file}` and `shadows`. `setup` takes its names and source reports from
+the same functions; it never fails on an unreadable source (section 10).
 `ServerEntry.status` is a closed `ServerStatus` enum flattened into the entry: `available` or `unavailable`
 (`command`), `unsupported` (`reason`), `approval_required` (`command`, `hint`: the approve command, or why approval
 would be refused), `rejected`, `invalid` and `blocked` (`reason`). A refused entry is not probed. `info` adds `source`
@@ -823,15 +826,27 @@ syntax error on a `.ts` script with a top-level `for await`.
    unsuitable Node.js is not fatal by itself: Bun and then Deno are probed (below). `node --version` is bounded
    (#705, see **Node.js version check**).
 2. On Unix only: makes every `.ts` file executable (`files_made_executable`
-   count) anywhere under `~/.claude/servers/`, at any depth — the walk
+   count) anywhere under the servers directory (`servers` under `CLAUDE_CONFIG_DIR` when set, else
+   `~/.claude/servers/`), at any depth — the walk
    recurses into nested subdirectories (e.g. `{server-id}/_runtime/`) rather
    than stopping at the server-id level — skipping symlinked entries rather
    than following them (`skipped_entries` count), counting every entry it
    could not process (`failed_entries`, below), and reports whether a
    servers directory exists at all. The directory is resolved through the
    shared `ServersDir::resolve(None)` (section 3).
-3. Reports whether `~/.claude/mcp.json` exists, printing a starter example
-   if not.
+3. Names the configured servers (#893). It reads them through `ServerRegistry::load()` and `select()`, so the set is
+   that of `server list`; it starts no server, sends no request and probes nothing. `SetupResult.servers` holds
+   `{id, source: {scope, file}}` for every name, in name order, and `SetupResult.sources` the source reports of
+   `server list` (section 9). No command, argument, environment, header or URL is part of either. A name says nothing
+   about whether it can be started, and the pretty summary points to `server list` for that; there the names are
+   passed through `escape_error_text`, because those of a `.mcp.json` come from the repository. The starter example
+   is printed only when no source holds a name. `mcp_config_path` and `mcp_config_found` still describe
+   `~/.claude/mcp.json`, and a path that cannot be inspected is an error (#819). No other problem of a source ends
+   `setup` or changes its exit status: every other check runs and is reported. `SetupResult.warnings` holds one line
+   for each file that cannot be read (as `server list` words it), for each directory that could not be searched for
+   a `.mcp.json`, or for a registry that cannot be loaded (for instance a working directory that no longer exists).
+   The pretty summary prints them and closes with `Runtime setup finished with warnings`. While it is not empty,
+   an empty `servers` is reported as not determined, never as "not configured", and no starter example is printed.
 
 **Node.js version check (#705, `runtime/node.rs`, shared by `setup` and `run`).** `check_node_version` runs
 `node --version` as a process tree through the same capture helper as the runtime probe (null stdin and stderr, stdout
@@ -858,7 +873,7 @@ spawn failure gives the "Node.js not found in PATH" message; a read or wait fail
   ends with the two ways to execute tools, `mcp-execution-cli call --from-config <server> -- <tool> '<json>'` and
   `mcp-execution-cli run <script>.mts`, not with a direct run of a tool file, which bypasses the journal, dry run and
   output budget (#805). The `run` line is printed only for Node.js, the one runtime that has `run`. The next steps
-  name the configuration in `mcp.json` first and then `mcp-execution-cli generate --from-config <server>` (#857).
+  name the configuration in Claude Code or `mcp.json` first and then `mcp-execution-cli generate --from-config <server>` (#857).
 - Exhausted: exit 1 with "no usable runtime: Bun and Deno were not found or failed the probe" and the Node.js error
   as its cause.
 
@@ -928,7 +943,7 @@ increments `SetupResult::failed_entries` (JSON field; Unix only, 0 elsewhere), o
 `next_entry()` error mid-directory (the rest of that directory is unread, counted once, the directory is then treated as
 exhausted). `skipped_entries` stays symlink-only. The pretty summary adds `Could not make N entr(y|ies) executable (see
 warnings above)` and closes with `Runtime setup finished with warnings` instead of `Runtime setup complete` when
-`failed_entries > 0`. The exit code stays 0 (`ExitCode::SUCCESS`): a skipped symlink is already a warning-class condition
+`failed_entries > 0` or `warnings` is not empty. The exit code stays 0 (`ExitCode::SUCCESS`): a skipped symlink is already a warning-class condition
 at exit 0 in this CLI, and a failed entry is reported in the output rather than by the exit code. Internally the walk
 returns a private `WalkReport { made_executable, skipped_entries, failed_entries }` (`None` when there is no servers
 directory), replacing the earlier tuple.

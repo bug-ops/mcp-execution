@@ -160,7 +160,7 @@ mcp-execution-cli generate docker \
 
 #### Post-quantum key exchange
 
-By default an HTTPS connection offers a hybrid post-quantum group (`X25519MLKEM768`) first and still accepts a classical one, without notice. `--require-post-quantum`, or `"requirePostQuantum": true` in an `http`/`sse` entry of a configuration file, accepts only a hybrid group over TLS 1.3:
+By default an HTTPS connection offers a hybrid post-quantum group (`X25519MLKEM768`) first and still accepts a classical one. The first classical key exchange of a connection is reported by one warning on stderr, which names the server; it comes after the handshake and does not hold back the request. With an `https://` proxy the handshake with the proxy is observed too and can use up that single warning. `--require-post-quantum`, or `"requirePostQuantum": true` in an `http`/`sse` entry of a configuration file, accepts only a hybrid group over TLS 1.3:
 
 ```bash
 mcp-execution-cli introspect --http https://api.example.com/mcp --require-post-quantum
@@ -391,7 +391,7 @@ In a registration, `${VAR}` and `${VAR:-default}` are read from the environment;
 
 A server of a project's `.mcp.json` comes with the repository, so it runs only after you approve it with `server approve <NAME>` on a terminal. The prompt shows the definition; any later change needs a new approval. A server rejected or disabled in Claude Code is not run. The approval covers the definition, not the files its command loads.
 
-`approve` refuses a definition it would have to show with a secret hidden. Write the credential as `${NAME}`, or register the server in your local scope instead. Managed policy files of Claude Code are not read.
+`approve` refuses a definition it would have to show with a secret hidden. Write the credential as `${NAME}`, or register the server in your local scope instead. Managed policy of Claude Code (`managed-mcp.json`, `allowedMcpServers`, `deniedMcpServers`) has no effect on `mcp-execution-cli`: a server denied in Claude Code can still be started by name or by flags. Where that matters, restrict the program itself ([#871](https://github.com/bug-ops/mcp-execution/issues/871)).
 
 ### `setup`
 
@@ -402,13 +402,17 @@ mcp-execution-cli setup
 
 # Output:
 # ✓ Node.js v26.13.1 detected
-# ✓ MCP configuration found: ~/.claude/mcp.json
+# ✓ 2 MCP servers configured; `mcp-execution-cli server list` shows which can be started:
+#     github (user scope, ~/.claude.json)
+#     docs (mcp.json, ~/.claude/mcp.json)
 # ✓ Made 13 TypeScript files executable
 # ✓ Helper binary found: /usr/local/bin/mcp-execution-cli
 # ✓ Runtime setup complete
 ```
 
-Checks that a runtime for the generated `.ts` files is installed, `~/.claude/mcp.json` exists, that the helper binary (`$MCP_EXECUTION_CLI`, else `mcp-execution-cli` on `PATH`) is found, and makes generated TypeScript files executable (Unix only).
+Checks that a runtime for the generated `.ts` files is installed and that the helper binary (`$MCP_EXECUTION_CLI`, else `mcp-execution-cli` on `PATH`) is found, and makes generated TypeScript files executable (Unix only).
+
+It also names the configured servers of every source that [`server list`](#server-names) reads, with the scope and file of each. It starts none of them and prints no command, URL, environment or header. A name is not a promise that the server can be started: `server list` shows its status. Only when no source holds a server does `setup` print an example configuration. A source that cannot be read, or a directory that cannot be searched, is a warning: the other checks still run, the exit status does not change, and `setup` does not say that no server is configured. Only a `~/.claude/mcp.json` that cannot be inspected at all is an error. With `--format json` the result carries `servers` (`id`, `source`), `sources`, `warnings`, `mcp_config_path` and `mcp_config_found`.
 
 The runtime is Node.js 24.7.0 or newer (the end-of-life 25 line is not supported). Without one, `setup` runs a one-line `.ts` file with Bun, then Deno, and reports the first that works together with a caveat: `run`, `--typecheck` and `--restrict` still need Node.js. With `--format json` the result names it in `runtime` (`name`, `version`) and carries `caveat` (`null` for Node.js). When no runtime works, the command fails.
 

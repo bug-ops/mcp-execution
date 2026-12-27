@@ -363,8 +363,9 @@ struct literal (impossible outside this module — fields are private) or
 
 `KeyExchangePolicy` (#837) says which TLS key exchange an `Http`/`Sse` connection accepts.
 `PreferHybrid` (default, also for a config that does not name one) offers a post-quantum hybrid
-group first and still accepts a classical one. `RequireHybrid` accepts only a hybrid group and fails
-otherwise, with no second attempt; how the client enforces it is in
+group first and still accepts a classical one, which the HTTP client reports with a warning (#864).
+`RequireHybrid` accepts only a hybrid group and fails
+otherwise, with no second attempt; how the client enforces and reports it is in
 [[../introspector/spec#Transport security]]. It covers the key exchange only: certificates stay
 classical. `RequireHybrid` with a `stdio` transport is a `ValidationError` from `build()`, and with a
 URL that is not `https://` a `ValidationError` from `validate_server_config` (field `key_exchange` in

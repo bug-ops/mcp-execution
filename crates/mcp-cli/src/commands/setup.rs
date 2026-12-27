@@ -4,13 +4,13 @@
 //! - Checks a supported Node.js (24.7.0+, not 25) is installed, or else
 //!   that Bun or Deno runs a `.ts` file
 //! - Verifies generated files are executable
+//! - Names the configured servers of every source of the registry, starting none of them
 //! - Provides helpful error messages and suggestions
 
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
-#[cfg(unix)]
 use mcp_execution_core::counted;
 #[cfg(unix)]
 use mcp_execution_core::sanitize_path_for_error;
@@ -22,7 +22,11 @@ use std::path::Path;
 #[cfg(unix)]
 use crate::commands::common::ServersDir;
 use crate::commands::common::{mcp_config_exists, mcp_config_path};
-use crate::formatters::write_stdout;
+use crate::commands::server::{
+    SourceReport, SourceStatus, SourceView, selected_servers, source_reports, source_view,
+};
+use crate::formatters::{error_chain, escape_error_text, write_stdout};
+use crate::registry::ServerRegistry;
 use crate::runtime::helper::{CliBinary, discover_cli_binary};
 use crate::runtime::node::{NodeVersion, check_node_version};
 use crate::runtime::probe::{DetectedRuntime, RuntimeName, detect_alternative_runtime};
@@ -41,26 +45,43 @@ pub struct SetupResult {
     pub caveat: Option<String>,
     /// Path where `~/.claude/mcp.json` is expected.
     pub mcp_config_path: String,
-    /// Whether `~/.claude/mcp.json` exists.
+    /// Whether `~/.claude/mcp.json` exists. It is only one of the [`Self::sources`].
     pub mcp_config_found: bool,
-    /// Whether `~/.claude/servers/` exists. Always `false` on non-Unix
-    /// platforms, since file permissions are not checked there.
+    /// The servers that some source declares, in name order.
+    pub servers: Vec<ConfiguredServer>,
+    /// Every place searched for them.
+    pub sources: Vec<SourceReport>,
+    /// Why a source could not be read or searched. While this is not empty, [`Self::servers`]
+    /// may be incomplete, so an empty list does not mean that no server is configured.
+    pub warnings: Vec<String>,
+    /// Whether the servers directory exists: `servers` under `CLAUDE_CONFIG_DIR` when that is
+    /// set, else `~/.claude/servers/`. Always `false` on non-Unix platforms, since file
+    /// permissions are not checked there.
     pub servers_dir_found: bool,
-    /// Number of `.ts` files made executable under `~/.claude/servers/`.
+    /// Number of `.ts` files made executable under the servers directory.
     /// Always `0` on non-Unix platforms.
     pub files_made_executable: usize,
-    /// Number of symlinked entries skipped while walking
-    /// `~/.claude/servers/` — any symlinked entry (a server-id directory, an
+    /// Number of symlinked entries skipped while walking the servers
+    /// directory — any symlinked entry (a server-id directory, an
     /// intermediate subdirectory, or a file) encountered at any depth.
     /// Always `0` on non-Unix platforms.
     pub skipped_entries: usize,
-    /// Number of non-symlink entries under `~/.claude/servers/` whose file type or
+    /// Number of non-symlink entries under the servers directory whose file type or
     /// permissions could not be read or changed, so a `.ts` file may not be executable.
     /// Always `0` on non-Unix platforms.
     pub failed_entries: usize,
     /// The `mcp-execution-cli` binary a generated tool run outside `run` would start as its
     /// helper (`MCP_EXECUTION_CLI`, else `PATH`), or why none is usable.
     pub helper_binary: CliBinary,
+}
+
+/// A server that some source declares. It is not checked, so it may not be startable.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConfiguredServer {
+    /// The name that `--from-config` selects it by, as its file writes it.
+    pub id: String,
+    /// The source that decides.
+    pub source: SourceView,
 }
 
 /// Runs the setup command.
@@ -75,7 +96,8 @@ pub struct SetupResult {
 ///    one-line `.ts` probe; the first success is reported with a caveat, because `run`,
 ///    `--typecheck` and `--restrict` need Node.js
 /// 2. **File permissions**: Makes TypeScript files executable (Unix only)
-/// 3. **Configuration**: Checks if ~/.claude/mcp.json exists
+/// 3. **Configuration**: Names the servers of every source `server list` searches, without
+///    starting one or printing any part of its definition
 /// 4. **Helper binary**: Reports whether generated tools run outside `run` can find
 ///    `mcp-execution-cli` (`MCP_EXECUTION_CLI`, else `PATH`); a miss is a warning, not an error
 ///
@@ -104,9 +126,13 @@ pub struct SetupResult {
 /// Returns an error if:
 /// - No suitable Node.js is installed (missing, below 24.7.0, or on the 25 line) and neither
 ///   Bun nor Deno passes the probe
-/// - Home directory cannot be determined
+/// - The home directory cannot be determined
+/// - `~/.claude/mcp.json` cannot be inspected
 /// - Output formatting fails (serialization error)
 /// - Standard output cannot take the result
+///
+/// A source of servers that cannot be read or searched is not an error: it is one of the
+/// [`SetupResult::warnings`].
 pub async fn run(output_format: OutputFormat) -> Result<ExitCode> {
     if output_format == OutputFormat::Pretty {
         write_stdout(|out| writeln!(out, "Checking runtime environment...\n"))?;
@@ -116,6 +142,11 @@ pub async fn run(output_format: OutputFormat) -> Result<ExitCode> {
 
     let mcp_config_path = mcp_config_path()?;
     let mcp_config_found = mcp_config_exists(&mcp_config_path)?;
+    let Configuration {
+        servers,
+        sources,
+        warnings,
+    } = read_configuration();
 
     let scan = check_files_executable().await?;
 
@@ -124,6 +155,9 @@ pub async fn run(output_format: OutputFormat) -> Result<ExitCode> {
         runtime,
         mcp_config_path: mcp_config_path.display().to_string(),
         mcp_config_found,
+        servers,
+        sources,
+        warnings,
         servers_dir_found: scan.is_some(),
         files_made_executable: scan.map_or(0, |report| report.made_executable),
         skipped_entries: scan.map_or(0, |report| report.skipped_entries),
@@ -167,6 +201,57 @@ fn caveat_for(runtime: RuntimeName) -> Option<String> {
     }
 }
 
+/// What the server registry tells about the configured servers.
+#[derive(Debug, Default)]
+struct Configuration {
+    servers: Vec<ConfiguredServer>,
+    sources: Vec<SourceReport>,
+    warnings: Vec<String>,
+}
+
+/// Only reads: no server is started. A failure is a warning, so the other checks still run.
+fn read_configuration() -> Configuration {
+    let registry = match ServerRegistry::load() {
+        Ok(registry) => registry,
+        Err(error) => {
+            return Configuration {
+                warnings: vec![error_chain(&error)],
+                ..Configuration::default()
+            };
+        }
+    };
+    let sources = source_reports(&registry);
+    Configuration {
+        warnings: source_warnings(&registry.unreadable_reasons(), &sources),
+        servers: selected_servers(&registry)
+            .into_iter()
+            .map(|(id, selected)| ConfiguredServer {
+                id,
+                source: source_view(&registry, &selected.source),
+            })
+            .collect(),
+        sources,
+    }
+}
+
+/// One line for each file that cannot be read and each directory that was not searched.
+fn source_warnings(unreadable: &[&str], sources: &[SourceReport]) -> Vec<String> {
+    let unsearchable = sources
+        .iter()
+        .filter(|report| report.state == SourceStatus::Unsearchable)
+        .map(|report| {
+            format!(
+                "cannot search the directory of {}, so it was not read",
+                report.source.file
+            )
+        });
+    unreadable
+        .iter()
+        .map(|&reason| reason.to_string())
+        .chain(unsearchable)
+        .collect()
+}
+
 /// Writes the human-readable setup summary (the `Pretty` format rendering).
 fn write_pretty_summary(out: &mut impl Write, result: &SetupResult) -> io::Result<()> {
     let DetectedRuntime { name, version } = &result.runtime;
@@ -175,27 +260,7 @@ fn write_pretty_summary(out: &mut impl Write, result: &SetupResult) -> io::Resul
         writeln!(out, "⚠ {caveat}")?;
     }
 
-    if result.mcp_config_found {
-        writeln!(out, "✓ MCP configuration found: {}", result.mcp_config_path)?;
-    } else {
-        writeln!(out, "⚠ MCP configuration not found")?;
-        writeln!(out, "  Expected location: {}", result.mcp_config_path)?;
-        writeln!(out, "  Create it with your server configurations:")?;
-        writeln!(out)?;
-        writeln!(out, "  {{")?;
-        writeln!(out, "    \"mcpServers\": {{")?;
-        writeln!(out, "      \"github\": {{")?;
-        writeln!(out, "        \"command\": \"docker\",")?;
-        writeln!(
-            out,
-            "        \"args\": [\"run\", \"-i\", \"--rm\", \"...\"]"
-        )?;
-        writeln!(out, "      }}")?;
-        writeln!(out, "    }}")?;
-        writeln!(out, "  }}")?;
-        writeln!(out)?;
-        writeln!(out, "  See examples/mcp.json.example for more details.")?;
-    }
+    write_configured_servers(out, result)?;
 
     #[cfg(unix)]
     write_servers_dir_status(out, result)?;
@@ -219,7 +284,7 @@ fn write_pretty_summary(out: &mut impl Write, result: &SetupResult) -> io::Resul
         }
     }
 
-    if result.failed_entries > 0 {
+    if result.failed_entries > 0 || !result.warnings.is_empty() {
         writeln!(out, "\n⚠ Runtime setup finished with warnings")?;
     } else {
         writeln!(out, "\n✓ Runtime setup complete")?;
@@ -233,7 +298,10 @@ fn write_pretty_summary(out: &mut impl Write, result: &SetupResult) -> io::Resul
         writeln!(out, "  mcp-execution-cli run <script>.mts")?;
     }
     writeln!(out, "\nNext steps:")?;
-    writeln!(out, "  1. Configure servers in ~/.claude/mcp.json")?;
+    writeln!(
+        out,
+        "  1. Configure servers in Claude Code or ~/.claude/mcp.json"
+    )?;
     writeln!(
         out,
         "  2. Generate tools: mcp-execution-cli generate --from-config <server>"
@@ -242,7 +310,63 @@ fn write_pretty_summary(out: &mut impl Write, result: &SetupResult) -> io::Resul
     Ok(())
 }
 
-/// Writes what the walk over `~/.claude/servers/` found.
+/// Writes the warnings of the sources, then the configured servers by name and source, or how to
+/// configure one. A definition is never written, because it can hold credentials.
+fn write_configured_servers(out: &mut impl Write, result: &SetupResult) -> io::Result<()> {
+    for warning in &result.warnings {
+        writeln!(out, "⚠ {warning}")?;
+    }
+
+    if !result.servers.is_empty() {
+        writeln!(
+            out,
+            "✓ {} configured; `mcp-execution-cli server list` shows which can be started:",
+            counted(result.servers.len(), "MCP server", "MCP servers")
+        )?;
+        for ConfiguredServer { id, source } in &result.servers {
+            // A name of a `.mcp.json` comes from the repository.
+            writeln!(
+                out,
+                "    {} ({}, {})",
+                escape_error_text(id),
+                source.scope,
+                source.file
+            )?;
+        }
+        return Ok(());
+    }
+
+    // An unread source may hold a server.
+    if !result.warnings.is_empty() {
+        return writeln!(
+            out,
+            "⚠ The configured MCP servers could not all be determined"
+        );
+    }
+
+    writeln!(out, "⚠ No MCP server is configured")?;
+    writeln!(
+        out,
+        "  Register one in Claude Code, declare it in a project's .mcp.json,"
+    )?;
+    writeln!(out, "  or add it to {}:", result.mcp_config_path)?;
+    writeln!(out)?;
+    writeln!(out, "  {{")?;
+    writeln!(out, "    \"mcpServers\": {{")?;
+    writeln!(out, "      \"github\": {{")?;
+    writeln!(out, "        \"command\": \"docker\",")?;
+    writeln!(
+        out,
+        "        \"args\": [\"run\", \"-i\", \"--rm\", \"...\"]"
+    )?;
+    writeln!(out, "      }}")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "  }}")?;
+    writeln!(out)?;
+    writeln!(out, "  See examples/mcp.json.example for more details.")
+}
+
+/// Writes what the walk over the servers directory found.
 #[cfg(unix)]
 fn write_servers_dir_status(out: &mut impl Write, result: &SetupResult) -> io::Result<()> {
     if result.servers_dir_found {
@@ -516,6 +640,7 @@ mod tests {
     use crate::commands::common::log_capture::LogBuffer;
     #[cfg(unix)]
     use crate::commands::common::test_isolation::process_per_test;
+    use crate::registry::source::SourceScope;
 
     #[cfg(unix)]
     #[tokio::test]
@@ -936,18 +1061,112 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_setup_result_serialization() {
-        let result = SetupResult {
+    fn empty_result() -> SetupResult {
+        SetupResult {
             runtime: node("24.7.0"),
             caveat: None,
             mcp_config_path: "/home/user/.claude/mcp.json".to_string(),
-            mcp_config_found: true,
-            servers_dir_found: true,
-            files_made_executable: 3,
+            mcp_config_found: false,
+            servers: Vec::new(),
+            sources: Vec::new(),
+            warnings: Vec::new(),
+            servers_dir_found: false,
+            files_made_executable: 0,
             skipped_entries: 0,
             failed_entries: 0,
             helper_binary: CliBinary::NotFound,
+        }
+    }
+
+    fn pretty(result: &SetupResult) -> String {
+        let mut out = Vec::new();
+        write_pretty_summary(&mut out, result).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn pretty_summary_names_each_server_and_its_source_with_the_name_escaped() {
+        let result = SetupResult {
+            servers: vec![ConfiguredServer {
+                id: "evil\u{1b}[31m\nname".to_string(),
+                source: SourceView {
+                    scope: SourceScope::Project,
+                    file: "~/project/.mcp.json".to_string(),
+                },
+            }],
+            ..empty_result()
+        };
+
+        let output = pretty(&result);
+
+        assert!(output.contains("1 MCP server configured"), "{output}");
+        assert!(
+            output.contains("(project scope, ~/project/.mcp.json)"),
+            "{output}"
+        );
+        assert!(!output.contains('\u{1b}'), "{output:?}");
+        assert!(!output.contains("\nname"), "{output:?}");
+        assert!(!output.contains("No MCP server"), "{output}");
+    }
+
+    #[test]
+    fn pretty_summary_shows_the_starter_example_only_without_a_server() {
+        let output = pretty(&empty_result());
+
+        assert!(output.contains("No MCP server is configured"), "{output}");
+        assert!(output.contains("\"mcpServers\""), "{output}");
+    }
+
+    #[test]
+    fn pretty_summary_never_reads_an_unread_source_as_no_server() {
+        let result = SetupResult {
+            warnings: vec!["failed to parse MCP config .mcp.json".to_string()],
+            ..empty_result()
+        };
+
+        let output = pretty(&result);
+
+        assert!(output.contains("⚠ failed to parse MCP config"), "{output}");
+        assert!(output.contains("could not all be determined"), "{output}");
+        assert!(output.contains("finished with warnings"), "{output}");
+        assert!(!output.contains("Runtime setup complete"), "{output}");
+        assert!(!output.contains("No MCP server"), "{output}");
+        assert!(!output.contains("\"mcpServers\""), "{output}");
+    }
+
+    #[test]
+    fn a_source_that_was_not_searched_is_a_warning() {
+        let report = |file: &str, state| SourceReport {
+            source: SourceView {
+                scope: SourceScope::Project,
+                file: file.to_string(),
+            },
+            state,
+            reason: None,
+        };
+        let sources = [
+            report("~/a/.mcp.json", SourceStatus::Unsearchable),
+            report("~/b/.mcp.json", SourceStatus::Missing),
+            report("~/c/.mcp.json", SourceStatus::Read),
+        ];
+
+        assert_eq!(
+            source_warnings(&["broken"], &sources),
+            [
+                "broken",
+                "cannot search the directory of ~/a/.mcp.json, so it was not read"
+            ]
+        );
+        assert_eq!(source_warnings(&[], &sources[1..]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_setup_result_serialization() {
+        let result = SetupResult {
+            mcp_config_found: true,
+            servers_dir_found: true,
+            files_made_executable: 3,
+            ..empty_result()
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -960,15 +1179,9 @@ mod tests {
     #[test]
     fn test_setup_result_format_output_json() {
         let result = SetupResult {
-            runtime: node("24.7.0"),
-            caveat: None,
-            mcp_config_path: "/home/user/.claude/mcp.json".to_string(),
-            mcp_config_found: false,
             servers_dir_found: true,
             files_made_executable: 7,
-            skipped_entries: 0,
-            failed_entries: 0,
-            helper_binary: CliBinary::NotFound,
+            ..empty_result()
         };
 
         let formatted =
@@ -985,15 +1198,8 @@ mod tests {
     #[test]
     fn test_setup_result_format_output_text() {
         let result = SetupResult {
-            runtime: node("24.7.0"),
-            caveat: None,
-            mcp_config_path: "/home/user/.claude/mcp.json".to_string(),
             mcp_config_found: true,
-            servers_dir_found: false,
-            files_made_executable: 0,
-            skipped_entries: 0,
-            failed_entries: 0,
-            helper_binary: CliBinary::NotFound,
+            ..empty_result()
         };
 
         let formatted =

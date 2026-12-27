@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mcp-execution-cli`**: `setup` names the servers of every configuration source instead of requiring `~/.claude/mcp.json`; issue #893 (#PR)
 - **`mcp-execution-cli`**: `call` and `run --save` name the cause of a file failure; issue #887 (#894)
 - **`mcp-execution-introspector`**: errors and logs no longer hold the request URL or HTTP error bodies; issue #888 (#894)
 - **`mcp-execution-server`**: documentation and server instructions state that generated tools need the CLI and a script runtime; issue #881 (#894)
@@ -111,6 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`mcp-execution-introspector`, `-cli`**: a warning is logged when a remote server is reached over a classical TLS key exchange; issue #864 (#PR)
+- **`mcp-execution-cli`, `-server`**: documented that managed MCP policy of the host is not enforced; issue #871 (#PR)
 - **Dependencies**: the lockfile holds `quinn-proto` 0.11.19; issue #812 (#859)
 - **`mcp-execution-introspector`**: remote transports send a post-quantum key share first; issue #781 (#844)
 - **`mcp-execution-introspector`**: a warning when credentials go to a remote host over plain `http`; issue #810 (#844)
