@@ -50,6 +50,7 @@ mod process_tree;
 #[cfg(unix)]
 mod server_stderr;
 mod session;
+mod sign_in_store;
 mod skills;
 #[cfg(test)]
 mod test_log;
@@ -61,6 +62,15 @@ pub use codec::{DecodedFrame, RecoveringCodec};
 #[doc(hidden)]
 pub use process_tree::{ProcessTree, kill_spawned_processes};
 pub use session::{CallTimeout, ServerText, Session, ToolCall, ToolCallOutcome};
+// Shared with the sign-in commands of the CLI; not part of this crate's API.
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub use sign_in_store::MemorySecretStore;
+#[doc(hidden)]
+pub use sign_in_store::{
+    PartIndex, RecordKey, SecretBytes, SecretStore, SecretStoreError, SignInStore,
+    SignInStoreError, Slot,
+};
 pub use skills::{ServerSkills, SkillDiscovery, SkillInfo};
 
 use futures_util::StreamExt;
