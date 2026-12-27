@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Check that formal/lean-toolchain matches the Lean version pinned in .config/mise"
+set -euo pipefail
+cd "$MISE_PROJECT_ROOT"
+want="leanprover/lean4:v$(mise current lean)"
+have=$(tr -d '[:space:]' < formal/lean-toolchain)
+if [[ $have != "$want" ]]; then
+  echo "formal/lean-toolchain is $have, mise pins $want" >&2
+  exit 1
+fi

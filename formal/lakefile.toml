@@ -1,0 +1,13 @@
+name = "mcpexec"
+defaultTargets = ["McpExec", "oracle"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "McpExec"
+
+[[lean_exe]]
+name = "oracle"
+root = "Oracle"

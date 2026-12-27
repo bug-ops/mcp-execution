@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="Differential tests of the Rust code against the Lean oracle (PROPTEST_CASES, default 2048)"
+#MISE depends=["formal:build"]
+set -euo pipefail
+cd "$MISE_PROJECT_ROOT"
+FORMAL_ORACLE="$PWD/formal/.lake/build/bin/oracle" PROPTEST_CASES="${PROPTEST_CASES:-2048}" \
+  cargo test -p mcp-execution-formal-tests --test oracle_diff -- --ignored

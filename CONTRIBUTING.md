@@ -13,6 +13,7 @@ Thank you for your interest in contributing to MCP Code Execution! This document
   - [Testing Requirements](#testing-requirements)
   - [Documentation Requirements](#documentation-requirements)
   - [Dependency Cooldown](#dependency-cooldown)
+  - [Formal Verification](#formal-verification)
 - [Submitting Changes](#submitting-changes)
   - [Commit Messages](#commit-messages)
   - [Pull Request Process](#pull-request-process)
@@ -393,6 +394,24 @@ A new workspace crate is excluded the same way until the first release that cont
 
 Only Cargo patch and minor pull requests are merged automatically, after CI. A push by a person, "Update branch" included, disables auto-merge. Review and merge GitHub Actions and npm (`.github/tools`) pull requests by hand: Dependabot security updates skip the 7-day cooldown.
 
+### Formal Verification
+
+`formal/` holds a Lean 4 model with proofs of path confinement, the provenance digests and the environment variable name check; [`specs/formal/spec.md`](specs/formal/spec.md) states the requirements. `formal/trace.yaml` maps each requirement to its theorems and to the Rust sources they model. If you change one of those files, update the model too. `crates/mcp-formal-tests` compares the Rust code with the model; its tests are `#[ignore]`d, so the normal test run needs no Lean.
+
+The tools and tasks are managed with [mise](https://mise.jdx.dev) (`.config/mise/`), on Linux x64 and arm64 and on Apple silicon:
+
+```bash
+mise install            # Lean, Python and uv at the locked versions
+mise run formal:build   # build the Lean package
+mise run formal:diff    # differential tests against the Lean oracle
+mise run formal:gate    # proof gate
+mise run formal         # all three
+```
+
+The gate scripts are not part of this repository: `formal:fetch-gate` fetches them from [`bug-ops/pjs`](https://github.com/bug-ops/pjs) at a pinned commit, so the gate needs network access.
+
+Pull requests that change a path in `.github/formal-filters.yml` run the `formal-*` CI jobs. Every push to `master` runs them too, so it needs `bug-ops/pjs` to be reachable. A nightly run (`.github/workflows/formal.yml`) uses more differential cases.
+
 ---
 
 ## Submitting Changes
@@ -520,10 +539,11 @@ All pull requests must pass the `CI Success` job, which covers:
 - [Lockfile publish age](#lockfile-age-check)
 - `server.json` against the vendored MCP Registry schema
 - Benchmark build
+- Formal verification (Lean build, proof gate and differential tests), when a path in `.github/formal-filters.yml` changes
 - Semver check against the latest release tag (a breaking change fails it once that tag is `v1.0.0` or later)
 - Publish dry run, when manifests, `Cargo.lock`, `server.json`, license files, the CI or release workflow, or `.github/scripts/` change
 
-A pull request that changes only files under `specs/`, or `CHANGELOG*`, `LICENSE*` and `SECURITY*` files in the repository root, skips these checks (a root `LICENSE*` change still runs the publish dry run). Changes to READMEs, `CONTRIBUTING.md`, `examples/` and `.github/` Markdown run the checks, because tests read those files. The `crates/*/LICENSE-*` links also run them: the `LICENSE*` exclusion matches only the repository root.
+A pull request that changes only files under `specs/` (other than `specs/formal/`, which runs the formal jobs), or `CHANGELOG*`, `LICENSE*` and `SECURITY*` files in the repository root, skips these checks (a root `LICENSE*` change still runs the publish dry run). Changes to READMEs, `CONTRIBUTING.md`, `examples/` and `.github/` Markdown run the checks, because tests read those files. The `crates/*/LICENSE-*` links also run them: the `LICENSE*` exclusion matches only the repository root.
 
 7. **Review Process:**
    - Maintainers will review your PR
@@ -625,7 +645,9 @@ mcp-execution/
 │   ├── mcp-files/         # mcp-execution-files: virtual filesystem and export
 │   ├── mcp-skill/         # mcp-execution-skill: SKILL.md and saved scripts
 │   ├── mcp-server/        # mcp-execution-server: MCP server
-│   └── mcp-cli/           # mcp-execution-cli: CLI application
+│   ├── mcp-cli/           # mcp-execution-cli: CLI application
+│   └── mcp-formal-tests/  # mcp-execution-formal-tests: the code against the Lean model (not published)
+├── formal/                # Lean 4 model and proofs
 ├── examples/              # Usage guides and a sample mcp.json
 ├── plugins/mcp-execution/ # Plugin bundle for the vendor's directory
 ├── server.json            # MCP Registry entry

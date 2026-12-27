@@ -1,0 +1,6 @@
+# YAML parser of the lean-verify gate (trace-check.py imports fast_yaml).
+# cp310-abi3 wheels: manylinux x86_64, manylinux aarch64, macOS arm64. Install with --require-hashes --only-binary :all:.
+fastyaml-rs==0.8.0 \
+    --hash=sha256:63869ecc60e35d9ec0a8628ec987788668c255f60065a7c99851927702ba91d7 \
+    --hash=sha256:4e0815f51745dec94781760b59010dd4053f18a7c0c545599b678c6899647ad7 \
+    --hash=sha256:c84661d874f1d796b8fad232d28d31bd3703ecac9e111456ccef17b1661547af

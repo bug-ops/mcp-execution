@@ -392,6 +392,8 @@ secrets and must never be logged.
 
 ### `validate_server_config` and friends (`src/command.rs`)
 
+Formal requirements: ENV-001 in [[../formal/spec]].
+
 ```rust
 pub fn validate_server_config(config: &ServerConfig) -> Result<()>;
 pub fn validate_url_scheme(url: &str) -> Result<()>;
@@ -649,6 +651,8 @@ hints (read-only with destructive) are stored as advertised.
 
 ### `provenance` module (`src/provenance.rs`)
 
+Formal requirements: PROV-001 and PROV-002 in [[../formal/spec]].
+
 ```rust
 pub struct GenerationProvenance { generated_at: jiff::Timestamp, config_fingerprint: ConfigFingerprint, tool_digest: ToolDigest, definition: Option<DefinitionFingerprint> }
 pub struct ConfigFingerprint(String); // 64 lowercase hex chars (SHA-256)
@@ -798,6 +802,8 @@ through it.
 
 ### `path` module (`src/path.rs`)
 
+Formal requirements: CONF-002 in [[../formal/spec]].
+
 ```rust
 pub fn sanitize_path_for_error(path: &Path) -> String; // redacts home dir (from `HomeDir::from_env`) to "~", falls back to scrubbing bare username
 pub fn validate_path_segment(segment: &str) -> Option<Component<'_>>; // single plain component, no "..", no separator
@@ -868,6 +874,8 @@ component `..`" question, previously three byte-for-byte-identical copies.
 
 ### `confinement` module (`src/confinement.rs`)
 
+Formal requirements: CONF-001 to CONF-004 in [[../formal/spec]].
+
 ```rust
 pub enum ConfinementTarget<'a> { Directory(&'a OsStr), File(&'a OsStr) }
 pub enum ConfinementError {
@@ -895,6 +903,34 @@ pub fn open_regular_file(path: &Path) -> Result<std::fs::File, RegularFileError>
 #[non_exhaustive]
 pub enum RegularFileError { NotFound, Link, NotRegularFile, Io(#[source] std::io::Error) }
 ```
+
+**The walk of `resolve_confined_path` (issue #777).** Stated in Lean as CONF-001 to CONF-004 of
+[[../formal/spec]].
+
+- Unix: the walk opens `canonical(base)` and then holds an open handle on every directory it stands
+  in, naming one child at a time. A child is opened as a directory without following links, and a
+  directory is created in the held parent and opened again, so a creation never follows a link.
+  `rustix` (feature `fs`, `cfg(unix)`) provides the calls; the crate stays
+  `#![forbid(unsafe_code)]`. A link at the segment is `SegmentIsSymlink`. An existing link in
+  `relative_dirs` is accepted when `canonicalize` places it under the segment directory; the walk
+  then goes through the remaining names again from the held segment handle without following links,
+  and a link or a gap found there is `Escape`.
+- Windows keeps the check-then-use on paths, through the same walk code with a handle that is only a
+  path. A directory of `relative_dirs` that was already there is resolved again as a whole path and
+  must be a directory inside the segment directory; one the walk has just created is not. Its
+  guarantee is unchanged and no statement about the walk applies to it.
+- A `..`, root or prefix component in `relative_dirs` is `Escape`; `.` is skipped. The returned path
+  keeps the caller's spelling of an existing directory on a case-insensitive filesystem.
+- The terminal name is looked up in the held parent. Only "not found" means absent; any other error
+  is `Io`.
+- An entry that cannot be examined (for example a name that is too long) is `Io`, not `CreateDir`.
+- A directory is opened path-only on Linux and Android (`O_PATH`) and search-only on Apple
+  (`O_SEARCH`), so on macOS a walk that ends in a directory without search permission is `Io` also
+  with no target; on Linux it is accepted. All other Unix targets open it for reading (`O_RDONLY`):
+  there the walk needs read permission on each directory it goes through.
+- The whole walk runs in one `spawn_blocking`: dropping the future does not stop it between
+  components. A panic in the task is `Io`.
+- No signature, type or error variant changes.
 
 **`open_regular_file` is the symlink-safe read open (#719).** It is shared by the `_meta.json` reader and the CLI
 `catalog` command. It is synchronous and read-only. `Ok` means the opened handle's own metadata is a regular file and
@@ -945,11 +981,11 @@ in whether the terminal component is a directory or a file, both of which stay a
 (see [[../server/spec#6. Output Directory Resolution (`output_dir.rs`)]] and
 [[../skill/spec#8. `resolve_skill_output_path` — Path Confinement]]).
 
-`ConfinementTarget` names the walk's terminal component without creating it: `Directory` is
-resolved and canonicalized (the typical caller publishes it itself via an atomic staged rename),
-`File` is confinement-checked but left uncanonicalized (the caller is about to create it) —
-this asymmetry is deliberate and preserved from both crates' pre-consolidation behavior, not
-unified away. `target: None` returns the walked `relative_dirs` chain itself, with nothing beyond
+`ConfinementTarget` names the walk's terminal component without creating it. Both kinds return the
+walked directory joined with the name as the caller spelled it. For an existing `Directory` target
+(the typical caller publishes it itself via an atomic staged rename) `canonicalize` only checks that
+it is inside the segment directory; a `File` target (the caller is about to create it) is checked
+without being followed. `target: None` returns the walked `relative_dirs` chain itself, with nothing beyond
 the segment directory created.
 
 **Directory creation is idempotent under concurrency (issue #491).** `resolve_confined_path`'s
@@ -962,8 +998,8 @@ there when the walk started (segment directories: rejected if the winner's entry
 non-directory; lenient intermediate directories: resolved and re-confined if the winner's entry is
 a symlink, consistent with that walk's existing lenient policy) — tolerating `AlreadyExists` never
 skips or weakens confinement validation, it only changes which of the two racing callers performed
-the `create_dir` syscall that won. This is the only race `resolve_confined_path` defends against;
-it still does not defend the terminal `target` component against a symlink planted between this
+the `create_dir` syscall that won. On Unix the walk also keeps a creation from following a link planted while it runs (CONF-003).
+It still does not defend the terminal `target` component against a symlink planted between this
 function's checks and a caller's subsequent write — that gap is what `write_confined_file` closes,
 below.
 
@@ -1009,10 +1045,11 @@ path component, and only on Unix. Something with write access further up the con
 caller's confinement check but before the write — the open then traverses the symlinked *parent*
 and still escapes, one directory level up from what a flag on the terminal `open` call can see. A
 hardlink planted at the target path (same filesystem) is also not a symlink, so `O_NOFOLLOW` does
-not reject it, and the write clobbers whatever the hardlink points at. Closing either would need a
-directory file descriptor captured during the confinement walk itself (`openat`/`openat2` with
-`RESOLVE_NO_SYMLINKS` on Linux) rather than a flag on the terminal open call alone — out of scope
-for the issue #496 fix, and not silently claimed as covered. On Windows, the process-race gap
+not reject it, and the write clobbers whatever the hardlink points at. Closing the parent case would
+need the walk to hand out the directory handle it holds and callers to write through it; it does not.
+A real directory renamed out of the tree while the walk holds it also takes a newly created directory
+with it, which no Unix call prevents. All three are stated as residual theorems in
+[[../formal/spec]]. On Windows, the process-race gap
 described above is a third, platform-specific residual on top of these two.
 
 **`open_confined_write` exposes the same guard as its own synchronous primitive (issue #504).**

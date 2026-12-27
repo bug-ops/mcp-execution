@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Build the Lean package with warnings as errors"
+#MISE depends=["formal:toolchain"]
+set -euo pipefail
+cd "$MISE_PROJECT_ROOT/formal"
+lake build --wfail

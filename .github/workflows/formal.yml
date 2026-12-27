@@ -1,0 +1,113 @@
+# Nightly formal verification with more differential cases than on pull requests. It also catches
+# changes outside .github/formal-filters.yml (dependency and toolchain drift). See
+# specs/formal/spec.md; the pull request jobs are in ci.yml.
+name: formal
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  formal-build:
+    name: formal-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: formal/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json', 'formal/**/*.lean') }}
+          restore-keys: lake-${{ runner.os }}-
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - name: Build the Lean package
+        run: mise run formal:build
+      - name: Build and export the proofs
+        run: mise run formal:gate -- build --formal-dir formal --export-out "$RUNNER_TEMP/proofs.ndjson"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-proofs
+          path: ${{ runner.temp }}/proofs.ndjson
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Fresh runner: no cache, never builds or elaborates a proof module; the export lands in RUNNER_TEMP.
+  formal-verify:
+    name: formal-verify
+    needs: formal-build
+    # Also after a failed build: the missing export then ends in a proof_failed event.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: formal-proofs
+          path: ${{ runner.temp }}/formal-proofs
+      - name: Proof gate
+        run: mise run formal:gate -- verify --formal-dir formal --export "$RUNNER_TEMP/formal-proofs/proofs.ndjson" --emit-dir "$RUNNER_TEMP/formal-events"
+      - name: Upload gate event
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-events
+          path: ${{ runner.temp }}/formal-events
+          if-no-files-found: ignore
+
+  formal-diff:
+    name: formal-diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: formal/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json', 'formal/**/*.lean') }}
+          restore-keys: lake-${{ runner.os }}-
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: formal-diff
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean
+      - name: Differential tests against the Lean oracle
+        run: mise run formal:diff
+        env:
+          PROPTEST_CASES: "20000"

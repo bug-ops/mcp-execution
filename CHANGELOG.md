@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **`mcp-execution-core`**: `resolve_confined_path` refuses `..` and an absolute path in `relative_dirs`, keeps the caller's spelling of existing directories, on macOS returns `Io` for a walk ending in a directory without search permission, and on Unix targets other than Linux, Android and Apple platforms needs read permission on each directory it goes through; issue #777
 - **`mcp-execution-core`, `-introspector`, `-cli`**: a `Bearer` challenge from a server you send no credential is `Error::SignInRequired` or `Error::InsufficientScope` instead of `ConnectionFailed`; issue #896 (#910)
 - **`mcp-execution-server`**: the server executable and release archives are renamed from `mcp-execution` to `mcp-execution-server`; issue #880 (#894)
 - **`mcp-execution-cli`**: server names resolve from Claude Code local, project and user scope before `~/.claude/mcp.json`, and a project server needs `server approve`; issue #786 (#894)
@@ -41,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspace**: a Lean model and proofs of path confinement, provenance digests and the environment name check, compared with the code by differential tests; issue #777
 - **`mcp-execution-cli`**: `server approve` grants a project server after showing its definition; issue #786 (#894)
 - **`mcp-execution-cli`, `-introspector`**: `introspect` reports the skills a server offers; issue #784 (#894)
 - **`mcp-execution-server`**: serves a skill describing its tools, and every tool has a title and behaviour annotations; issues #784, #882 (#894)
@@ -69,6 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mcp-execution-core`**: on Unix, `resolve_confined_path` no longer creates a directory through a link planted during the walk; issue #777
+- **`mcp-execution-core`**: `resolve_confined_path` reports an unreadable target directory instead of treating the target as absent; issue #777
 - **`mcp-execution-cli`**: `setup` names the servers of every configuration source instead of requiring `~/.claude/mcp.json`; issue #893 (#895)
 - **`mcp-execution-cli`**: `call` and `run --save` name the cause of a file failure; issue #887 (#894)
 - **`mcp-execution-introspector`**: errors and logs no longer hold the request URL or HTTP error bodies; issue #888 (#894)

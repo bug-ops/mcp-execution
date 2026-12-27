@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Build the Lean package, run the differential tests and the gate"
+set -euo pipefail
+mise run formal:build
+mise run formal:diff
+mise run formal:gate

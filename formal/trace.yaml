@@ -1,0 +1,114 @@
+version: 1
+package: McpExec
+# Model: Unix. Oracle ops compare the model with the code sequentially: they cannot see the order
+# of kernel calls or reach `AlreadyExists`; the tick map in specs/formal/spec.md is reviewed
+# instead. No theorem about the walk applies to Windows.
+#
+# Who discharges CONF-001's hypothesis that a target name is one plain component:
+#   mcp-skill/src/output_path.rs  resolve_skill_output_path  relative_target (CONF-002)
+#   mcp-skill/src/scripts.rs      save                       RecipeName, file_name_of (CONF-002)
+#   mcp-server/src/output_dir.rs  resolve_output_dir         no target
+#   mcp-cli/src/commands/skill.rs resolve_default_output_path  no target
+requirements:
+  CONF-001:
+    source: specs/formal/spec.md
+    kind: invariant
+    target: L2
+    modules: [crates/mcp-core/src/confinement.rs, crates/mcp-core/src/confinement/dir_handle.rs, crates/mcp-core/src/path.rs]
+    oracle_ops: [resolve]
+    statements:
+      - prop: McpExec.Spec.confinedResult
+        theorem: McpExec.Proofs.confinedResult
+    witnesses: [McpExec.Spec.confinedResult_witness]
+  CONF-002:
+    source: specs/formal/spec.md
+    kind: policy
+    target: L2
+    modules: [crates/mcp-skill/src/output_path.rs, crates/mcp-skill/src/scripts.rs, crates/mcp-server/src/output_dir.rs, crates/mcp-core/src/path.rs]
+    oracle_ops: [relative_target, relative_subpath, script_file_name]
+    statements:
+      - prop: McpExec.Spec.relativeTargetSimple
+        theorem: McpExec.Proofs.relativeTargetSimple
+      - prop: McpExec.Spec.scriptFileNameSimple
+        theorem: McpExec.Proofs.scriptFileNameSimple
+      - prop: McpExec.Spec.relativeSubpathDescends
+        theorem: McpExec.Proofs.relativeSubpathDescends
+    witnesses: [McpExec.Spec.callers_witness]
+  CONF-003:
+    source: specs/formal/spec.md
+    kind: invariant
+    target: L2
+    modules: [crates/mcp-core/src/confinement.rs, crates/mcp-core/src/confinement/dir_handle.rs]
+    oracle_ops: [resolve]
+    statements:
+      - prop: McpExec.Spec.createdInRegion
+        theorem: McpExec.Proofs.createdInRegion
+      - prop: McpExec.Spec.createdUnderSegment
+        theorem: McpExec.Proofs.createdUnderSegment
+      - prop: McpExec.Spec.reopenedAfterCreate
+        theorem: McpExec.Proofs.reopenedAfterCreate
+      - prop: McpExec.Spec.residualHeldDirMovedOut
+        theorem: McpExec.Proofs.residualHeldDirMovedOut
+      - prop: McpExec.Spec.residualDirMovedIn
+        theorem: McpExec.Proofs.residualDirMovedIn
+    witnesses: [McpExec.Spec.createdInRegion_witness, McpExec.Spec.createdUnderSegment_witness, McpExec.Spec.createdAfterInterference_witness, McpExec.Spec.reopenedAfterCreate_witness, McpExec.Spec.reopenedAfterExists_witness]
+  CONF-004:
+    source: specs/formal/spec.md
+    kind: invariant
+    target: L2
+    modules: [crates/mcp-core/src/confinement.rs, crates/mcp-core/src/confinement/dir_handle.rs, crates/mcp-files/src/filesystem.rs]
+    oracle_ops: [open_write]
+    statements:
+      - prop: McpExec.Spec.writeLandsInHeldDir
+        theorem: McpExec.Proofs.writeLandsInHeldDir
+      - prop: McpExec.Spec.writeRefusesTerminalLink
+        theorem: McpExec.Proofs.writeRefusesTerminalLink
+      - prop: McpExec.Spec.residualParentSwap
+        theorem: McpExec.Proofs.residualParentSwap
+      - prop: McpExec.Spec.residualHardlink
+        theorem: McpExec.Proofs.residualHardlink
+    witnesses: [McpExec.Spec.writeLandsInHeldDir_witness, McpExec.Spec.writeRefusesTerminalLink_witness]
+  PROV-001:
+    source: specs/formal/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/mcp-core/src/provenance.rs, crates/mcp-core/src/annotations.rs]
+    oracle_ops: [preimage_value, tool_entry_preimage, tool_digest_preimage]
+    statements:
+      - prop: McpExec.Spec.valueEncodingPrefixFree
+        theorem: McpExec.Proofs.valueEncodingPrefixFree
+      - prop: McpExec.Spec.valueEncodingIgnoresKeyOrder
+        theorem: McpExec.Proofs.valueEncodingIgnoresKeyOrder
+      - prop: McpExec.Spec.toolDigestExact
+        theorem: McpExec.Proofs.toolDigestExact
+    witnesses: [McpExec.Spec.valueEncoding_witness, McpExec.Spec.toolDigestExact_witness]
+  PROV-002:
+    source: specs/formal/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/mcp-core/src/provenance.rs, crates/mcp-core/src/redact.rs, crates/mcp-core/src/server_config.rs]
+    oracle_ops: [fingerprint_projection]
+    statements:
+      - prop: McpExec.Spec.fingerprintPreimageExact
+        theorem: McpExec.Proofs.fingerprintPreimageExact
+      - prop: McpExec.Spec.fingerprintExact
+        theorem: McpExec.Proofs.fingerprintExact
+      - prop: McpExec.Spec.unparseableUrlsCollapse
+        theorem: McpExec.Proofs.unparseableUrlsCollapse
+      - prop: McpExec.Spec.headerCaseAndValuesIgnored
+        theorem: McpExec.Proofs.headerCaseAndValuesIgnored
+      - prop: McpExec.Spec.stdioValuesIgnored
+        theorem: McpExec.Proofs.stdioValuesIgnored
+    witnesses: [McpExec.Spec.fingerprintExact_witness, McpExec.Spec.fingerprintCorollaries_witness]
+  ENV-001:
+    source: specs/formal/spec.md
+    kind: policy
+    target: L2
+    modules: [crates/mcp-core/src/command.rs]
+    oracle_ops: [env_name, forbidden_env_names]
+    statements:
+      - prop: McpExec.Spec.envVerdictIgnoresCase
+        theorem: McpExec.Proofs.envVerdictIgnoresCase
+      - prop: McpExec.Spec.envAcceptedExactly
+        theorem: McpExec.Proofs.envAcceptedExactly
+    witnesses: [McpExec.Spec.envName_witness]

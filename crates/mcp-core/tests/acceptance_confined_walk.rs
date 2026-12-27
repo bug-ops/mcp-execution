@@ -8,7 +8,10 @@
 
 use std::assert_matches;
 use std::ffi::OsStr;
+use std::future::Future as _;
 use std::path::{Path, PathBuf};
+use std::task::{Context, Waker};
+use std::time::{Duration, Instant};
 
 use mcp_execution_core::{ConfinementError, ConfinementTarget, resolve_confined_path};
 use tempfile::TempDir;
@@ -81,6 +84,28 @@ async fn test_resolve_confined_path_keeps_callers_spelling_of_existing_directory
     let resolved = walk(&base, "", Some(target)).await.expect("existing dir");
 
     assert_eq!(resolved.as_os_str(), segment.join("nested").as_os_str());
+}
+
+/// Once started, the walk completes even when its future is dropped.
+#[tokio::test]
+async fn test_resolve_confined_path_completes_after_future_is_dropped() {
+    let base = TempDir::new().expect("temp dir");
+    let mut call = Box::pin(resolve_confined_path(
+        base.path(),
+        SEGMENT,
+        Path::new("a/b/c"),
+        None,
+    ));
+
+    let _ = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    drop(call);
+
+    let created = base.path().join(SEGMENT).join("a/b/c");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !created.is_dir() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(created.is_dir());
 }
 
 #[cfg(unix)]

@@ -1,0 +1,12 @@
+event: statements_approved
+id: evt-2026-12-27T23-21-04Z-statements_approved
+created: "2026-12-27T23:21:04Z"
+package: McpExec
+commit: "20c61cc49050ec29ab37fcd3d777ddbe32f76324"
+dirty: true
+produced_by: "Andrei G."
+requirements: [CONF-001, CONF-002, CONF-003, CONF-004, PROV-001, PROV-002, ENV-001]
+approved_by: "Andrei G."
+method: ask-user-question
+previous_approval: null
+statements_sha256: "0d8d09b8cead28ea93d81ef95030b71359bff0aa854b39671c1b303283435e79"
