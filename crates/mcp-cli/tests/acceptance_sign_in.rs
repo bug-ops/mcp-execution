@@ -13,12 +13,23 @@ use common::{Out, Sandbox};
 use serde_json::json;
 use sign_in_support::{Protected, RejectFrom, Rejection};
 
+/// Neither generic wording stands above a sign-in or a scope error.
+fn assert_no_generic_line(out: &Out) {
+    let stderr = out.stderr.to_lowercase();
+    assert!(!stderr.contains("connection failed"), "{}", out.stderr);
+    assert!(
+        !stderr.contains("failed to connect to server"),
+        "{}",
+        out.stderr
+    );
+}
+
 fn assert_sign_in_required(out: &Out) {
     assert_eq!(out.code, Some(3), "stderr: {}", out.stderr);
     let stderr = out.stderr.to_lowercase();
     assert!(stderr.contains("sign-in required"), "{}", out.stderr);
     assert!(out.stderr.contains("Authorization"), "{}", out.stderr);
-    assert!(!stderr.contains("connection failed"), "{}", out.stderr);
+    assert_no_generic_line(out);
     assert!(out.stdout.trim().is_empty(), "stdout: {}", out.stdout);
 }
 
@@ -80,13 +91,9 @@ fn introspect_http_insufficient_scope_names_the_scope_and_exits_3() {
     let out = sb.cli(&["introspect", "--from-config", "vault"]);
 
     assert_eq!(out.code, Some(3), "stderr: {}", out.stderr);
-    assert!(out.stderr.contains("files:write"), "{}", out.stderr);
+    assert!(out.stderr.contains(r#""files:write""#), "{}", out.stderr);
     assert!(out.stderr.contains("vault"), "{}", out.stderr);
-    assert!(
-        !out.stderr.to_lowercase().contains("connection failed"),
-        "{}",
-        out.stderr
-    );
+    assert_no_generic_line(&out);
 }
 
 #[test]
@@ -101,4 +108,27 @@ fn server_validate_reports_sign_in_required() {
     assert!(stdout.contains("sign-in required"), "{}", out.stdout);
     assert!(out.stdout.contains("Authorization"), "{}", out.stdout);
     assert!(!stdout.contains("failed to respond"), "{}", out.stdout);
+}
+
+#[test]
+fn call_rejected_at_the_handshake_reports_sign_in_required() {
+    let sb = Sandbox::new();
+    let _server = protected_entry(&sb, RejectFrom::Initialize);
+
+    let out = sb.cli(&["call", "--from-config", "vault", "--", "echo", "{}"]);
+
+    assert_sign_in_required(&out);
+}
+
+#[test]
+fn drift_of_a_protected_server_reports_sign_in_required() {
+    let sb = Sandbox::new();
+    sb.write_mcp_json(&json!({"vault": sb.fixture_entry()}));
+    sb.generate_server("vault");
+    let _server = protected_entry(&sb, RejectFrom::Initialize);
+    let servers = sb.servers.display().to_string();
+
+    let out = sb.cli(&["drift", "--from-config", "vault", "--servers-dir", &servers]);
+
+    assert_sign_in_required(&out);
 }

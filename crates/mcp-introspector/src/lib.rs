@@ -66,7 +66,7 @@ pub use skills::{ServerSkills, SkillDiscovery, SkillInfo};
 use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
 use http::{HeaderName, HeaderValue};
-use http_client::{CheckedHttpClient, WithHttpCauses, build_http_client};
+use http_client::{CheckedHttpClient, SignInGate, WithHttpCauses, build_http_client};
 use mcp_execution_core::annotations::{AnnotationTitle, Hint, ToolAnnotations};
 use mcp_execution_core::helper_protocol::MAX_RESPONSE_LINE_BYTES;
 use mcp_execution_core::provenance::ToolDigestEntry;
@@ -606,6 +606,9 @@ impl Introspector {
     /// - a stdio server's reply does not decode ([`Error::ConnectionFailed`]) or a line it
     ///   writes to stdout exceeds the line cap ([`Error::ResourceLimitExceeded`])
     /// - the connect or discover timeout elapses ([`Error::Timeout`])
+    /// - an HTTP server refuses with a `Bearer` challenge and the user sends no credential, in
+    ///   an `Authorization` header or in the URL ([`Error::SignInRequired`], or
+    ///   [`Error::InsufficientScope`] for a 403 that says `insufficient_scope`)
     /// - the tool count, or a tool's name, description or schema, exceeds its bound
     ///
     /// # Security
@@ -1293,7 +1296,9 @@ async fn discover_via_http(
     skills: SkillsQuery,
 ) -> Result<DiscoveryResult> {
     let client = connect_http_client(server_id, config).await?;
-    list_discovery(server_id, config, &client, skills).await
+    list_discovery(server_id, config, &client, skills)
+        .await
+        .map_err(|error| SignInGate::new(server_id, config).explain_request(error))
 }
 
 /// Connects an rmcp client over Streamable HTTP, bounded by the connect timeout.
@@ -1303,8 +1308,10 @@ async fn discover_via_http(
 ///
 /// # Errors
 ///
-/// Returns [`Error::Timeout`] on a connect timeout and [`Error::ConnectionFailed`] if a header
-/// cannot be constructed or the connection fails.
+/// Returns [`Error::Timeout`] on a connect timeout, [`Error::SignInRequired`] or
+/// [`Error::InsufficientScope`] when the server refuses with a `Bearer` challenge and the user
+/// sends no credential, and [`Error::ConnectionFailed`] if a header cannot be constructed or the
+/// connection fails.
 pub(crate) async fn connect_http_client(
     server_id: &ServerId,
     config: &ServerConfig,
@@ -1350,8 +1357,10 @@ pub(crate) async fn connect_http_client(
             server: server_id.clone(),
             source,
         })?;
+    let client = CheckedHttpClient::new(client);
+    let refusals = client.refusals();
     let transport = StreamableHttpClientTransport::with_client(
-        CheckedHttpClient::new(client),
+        client,
         StreamableHttpClientTransportConfig::with_uri(url)
             .custom_headers(custom_headers)
             .max_sse_event_size(HTTP_MAX_SSE_EVENT_SIZE)
@@ -1364,7 +1373,21 @@ pub(crate) async fn connect_http_client(
     // cannot itself issue a session-DELETE request, so no explicit disconnect happens on this path —
     // the server-side session simply expires on its own timeout instead.
     let handshake = async { ().serve(transport).await.map_err(WithHttpCauses::from) };
-    connect_bounded(server_id, config, handshake).await
+    connect_bounded(server_id, config, handshake)
+        .await
+        .map_err(|error| SignInGate::new(server_id, config).explain_handshake(error, &refusals))
+}
+
+/// Whether the caller sets an `Authorization` header.
+fn has_authorization_header(headers: &HashMap<String, String>) -> bool {
+    headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("authorization"))
+}
+
+/// Whether `url` carries userinfo, which the HTTP client sends as `Authorization`.
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
 }
 
 /// Returns the names of the request headers that would cross the network in clear text:
@@ -1390,12 +1413,7 @@ fn cleartext_header_names<'a>(
         return None;
     }
     let mut names: Vec<&str> = headers.keys().map(String::as_str).collect();
-    let has_userinfo = !url.username().is_empty() || url.password().is_some();
-    if has_userinfo
-        && !names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("authorization"))
-    {
+    if has_userinfo(&url) && !has_authorization_header(headers) {
         names.push("Authorization");
     }
     names.sort_unstable();

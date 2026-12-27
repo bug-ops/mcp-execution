@@ -117,7 +117,6 @@ impl fmt::Display for ResourceKind {
 ///
 /// let err = Error::SignInRequired {
 ///     server: ServerId::new("github").unwrap(),
-///     address: None,
 ///     reason: SignInReason::NotSignedIn,
 /// };
 /// assert!(err.to_string().contains("sign-in required"));
@@ -162,22 +161,21 @@ pub enum Error {
     SignInRequired {
         /// The server that asks for the sign-in
         server: ServerId,
-        /// The configured URL, when it holds no userinfo, query or fragment and can be
-        /// pasted into a shell
-        address: Option<String>,
         /// Why there is no usable credential
         reason: SignInReason,
     },
 
-    /// The server accepted the credential but it does not grant enough for the request.
+    /// The server refused the request for lack of scope. It is reported only when the user
+    /// sends no credential in an `Authorization` header or in the URL; a key in another header
+    /// may still be what the server judged.
     #[error(
         "insufficient scope for MCP server '{server}'{}",
-        .scope.as_ref().map_or_default(|scope| format!(", it requires: {scope}"))
+        .scope.as_ref().map_or_default(|scope| format!(", it requires: \"{scope}\""))
     )]
     InsufficientScope {
         /// The server that refused the request
         server: ServerId,
-        /// The scope the server asks for, sanitized, when it names one
+        /// The scope the server asks for, when it names one made of RFC 6749 scope characters
         scope: Option<String>,
     },
 

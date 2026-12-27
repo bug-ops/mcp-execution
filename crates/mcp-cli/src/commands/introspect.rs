@@ -2,7 +2,7 @@
 //!
 //! Connects to an MCP server and displays its capabilities, tools, and metadata.
 
-use super::common::{ServerSource, resolve_server_config};
+use super::common::{ServerSource, connection_error, resolve_server_config};
 use crate::redaction::restore_references;
 use anyhow::{Context, Result};
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
@@ -111,10 +111,12 @@ pub async fn run(
     let found = introspector
         .discover_with_skills(server_id.clone(), &config)
         .await
-        .with_context(|| {
-            format!(
-                "failed to connect to server '{server_id}' - ensure the server is installed and accessible"
-            )
+        .map_err(|error| {
+            connection_error(error, || {
+                format!(
+                    "failed to connect to server '{server_id}' - ensure the server is installed and accessible"
+                )
+            })
         })?;
     let server_info = found.discovery.info;
 

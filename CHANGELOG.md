@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **`mcp-execution-core`, `-introspector`, `-cli`**: a `Bearer` challenge from a server you send no credential is `Error::SignInRequired` or `Error::InsufficientScope` instead of `ConnectionFailed` (#896)
 - **`mcp-execution-server`**: the server executable and release archives are renamed from `mcp-execution` to `mcp-execution-server`; issue #880 (#894)
 - **`mcp-execution-cli`**: server names resolve from Claude Code local, project and user scope before `~/.claude/mcp.json`, and a project server needs `server approve`; issue #786 (#894)
 - **`mcp-execution-cli`**: an unreadable host configuration file blocks its names in lower scopes, `server list` reports new statuses, and the public entry loaders are removed; issue #786 (#894)

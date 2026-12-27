@@ -5,7 +5,6 @@
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::panic,
     reason = "test, bench and example code may panic on failure"
 )]
 
@@ -88,10 +87,6 @@ async fn discover_server_bearer_challenge_at_initialize_requires_sign_in() {
     let error = discovery_error(&server.url, &[]).await;
 
     assert_not_signed_in(&error);
-    let Error::SignInRequired { address, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(address.as_deref(), Some(server.url.as_str()));
 }
 
 #[tokio::test]
@@ -114,6 +109,49 @@ async fn connect_bearer_challenge_requires_sign_in() {
         .expect_err("the server rejects the handshake");
 
     assert_not_signed_in(&error);
+}
+
+#[tokio::test]
+async fn discover_server_bearer_challenge_on_initialized_requires_sign_in() {
+    let server = Protected::start(RejectFrom::Initialized, Rejection::unauthorized(BEARER));
+
+    let error = discovery_error(&server.url, &[]).await;
+
+    assert_not_signed_in(&error);
+    assert_eq!(server.count("notifications/initialized"), 1);
+}
+
+#[tokio::test]
+async fn connect_bearer_challenge_on_initialized_requires_sign_in() {
+    let server = Protected::start(RejectFrom::Initialized, Rejection::unauthorized(BEARER));
+
+    let error = Introspector::new()
+        .connect(id(), &config(&server.url, &[]))
+        .await
+        .map(drop)
+        .expect_err("the server rejects the end of the handshake");
+
+    assert_not_signed_in(&error);
+}
+
+#[tokio::test]
+async fn insufficient_scope_on_initialized_names_the_scope() {
+    let challenge = r#"Bearer error="insufficient_scope", scope="files:read""#;
+    let server = Protected::start(RejectFrom::Initialized, Rejection::forbidden(challenge));
+
+    let discovery = discovery_error(&server.url, &[]).await;
+    let connection = Introspector::new()
+        .connect(id(), &config(&server.url, &[]))
+        .await
+        .map(drop)
+        .expect_err("the server rejects the end of the handshake");
+
+    for error in [discovery, connection] {
+        assert!(
+            matches!(&error, Error::InsufficientScope { scope: Some(scope), .. } if scope == "files:read"),
+            "{error:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -151,16 +189,13 @@ async fn sign_in_required_carries_no_text_of_the_challenge() {
 }
 
 #[tokio::test]
-async fn sign_in_required_omits_the_address_of_a_url_with_a_query() {
+async fn sign_in_required_holds_nothing_of_the_url_query() {
     let server = Protected::start(RejectFrom::Initialize, Rejection::unauthorized(BEARER));
     let url = format!("{}?token=SENTINELquery", server.url);
 
     let error = discovery_error(&url, &[]).await;
 
-    assert!(
-        matches!(error, Error::SignInRequired { address: None, .. }),
-        "{error:?}"
-    );
+    assert_not_signed_in(&error);
     assert!(!whole_chain(&error).contains("SENTINELquery"), "{error:?}");
 }
 
@@ -237,7 +272,10 @@ async fn discover_server_insufficient_scope_names_the_scope() {
     );
     let text = error.to_string();
     assert!(text.contains("protected"), "{text}");
-    assert!(text.contains("files:read files:write"), "{text}");
+    assert!(
+        text.contains(r#"it requires: "files:read files:write""#),
+        "{text}"
+    );
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! A loopback MCP server over plain HTTP that rejects from a chosen request on, shared by the
 //! sign-in acceptance tests of this crate and of the CLI.
 
-#![allow(
+#![expect(
     dead_code,
     reason = "shared by several test crates; each uses a subset"
 )]
@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectFrom {
     Initialize,
+    /// The `notifications/initialized` that ends the handshake.
+    Initialized,
     ListTools,
     CallTool,
 }
@@ -140,6 +142,7 @@ fn serve(stream: TcpStream, from: RejectFrom, rejection: &Rejection, log: &Mutex
 
     let rejected = match from {
         RejectFrom::Initialize => true,
+        RejectFrom::Initialized => method == "notifications/initialized",
         RejectFrom::ListTools => method == "tools/list",
         RejectFrom::CallTool => method == "tools/call",
     };

@@ -27,7 +27,8 @@ use mcp_execution_introspector::{
 use serde_json::{Map, Value};
 
 use super::common::{
-    PackageDirectory, ResolvedServer, ServerSource, refuse_inside_run, resolve_server_config,
+    PackageDirectory, ResolvedServer, ServerSource, connection_error, refuse_inside_run,
+    resolve_server_config,
 };
 use super::generate::{ServerIdOrigin, generated_location};
 use crate::cli::ServerFlags;
@@ -109,7 +110,11 @@ pub async fn run(args: CallArgs, _format: OutputFormat) -> Result<ExitCode> {
     let session = Introspector::new()
         .connect(server_id.clone(), &config)
         .await
-        .with_context(|| format!("failed to connect to server '{server_id}'"))?;
+        .map_err(|error| {
+            connection_error(error, || {
+                format!("failed to connect to server '{server_id}'")
+            })
+        })?;
     let outcome = session
         .call_tool(
             ToolCall::new(&tool, arguments, ResultSource::Structured),

@@ -27,6 +27,27 @@ use std::time::Duration;
 use tracing::debug;
 use url::Url;
 
+/// Whether `error` is a refusal for a missing sign-in or scope. Its own message names that
+/// cause, so a command reports it as it is, not as a generic connection failure (FR-001 of issue
+/// #787).
+#[must_use]
+pub const fn is_sign_in_refusal(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::SignInRequired { .. } | CoreError::InsufficientScope { .. }
+    )
+}
+
+/// `error` of a connection to a server, with `context` above it unless it
+/// [`is_sign_in_refusal`].
+pub fn connection_error(error: CoreError, context: impl FnOnce() -> String) -> anyhow::Error {
+    if is_sign_in_refusal(&error) {
+        error.into()
+    } else {
+        anyhow::Error::new(error).context(context())
+    }
+}
+
 /// Fallback slug used when a URL sanitizes down to nothing (e.g. no host).
 const FALLBACK_SERVER_ID_SLUG: &str = "http-server";
 
@@ -849,6 +870,25 @@ mod tests {
     use crate::registry::entry::key_exchange_policy;
     use mcp_execution_core::Transport;
     use std::assert_matches;
+
+    #[test]
+    fn a_connection_context_is_not_put_above_a_refusal() {
+        let server = ServerId::new("s").unwrap();
+        let refusal = CoreError::InsufficientScope {
+            server: server.clone(),
+            scope: None,
+        };
+        let failure = CoreError::ConnectionFailed {
+            server,
+            source: "down".into(),
+        };
+        let context = || "failed to connect".to_string();
+
+        let reported = connection_error(refusal, context).to_string();
+        assert!(reported.starts_with("insufficient scope"), "{reported}");
+        let reported = connection_error(failure, context).to_string();
+        assert_eq!(reported, "failed to connect");
+    }
 
     fn resolved(id: &str, package: &str) -> ResolvedServer {
         let config = ServerConfig::builder()

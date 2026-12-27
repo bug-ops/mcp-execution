@@ -478,7 +478,7 @@ classifies as `SERVER_ERROR`, not the generic fallback:
 | `Error` variant | `ExitCode` |
 |---|---|
 | `Timeout` | `TIMEOUT` (4) |
-| `ConnectionFailed`, `ResourceLimitExceeded` (core or files) | `SERVER_ERROR` (3) — "the remote MCP server is at fault," not the CLI caller |
+| `ConnectionFailed`, `SignInRequired`, `InsufficientScope`, `ResourceLimitExceeded` (core or files) | `SERVER_ERROR` (3) — "the remote MCP server is at fault," not the CLI caller |
 | `ValidationError`, `SecurityViolation`, `InvalidArgument` (also a `generate` output directory that may not be replaced, #789) | `INVALID_INPUT` (2) |
 | `SerializationError`, everything else | `ERROR` (1) |
 | `FilesError::HomeDirectory` (a `HomeDirError` source, #657) | `INVALID_INPUT` (2) for `UnsupportedUserHome`; `ERROR` (1) for `Unknown` and `NotAbsolute`, as for a bare `HomeDirError` (shared `classify_home_error`) |
@@ -734,6 +734,14 @@ the same functions; it never fails on an unreadable source (section 10).
 (`command`), `unsupported` (`reason`), `approval_required` (`command`, `hint`: the approve command, or why approval
 would be refused), `rejected`, `invalid` and `blocked` (`reason`). A refused entry is not probed. `info` adds `source`
 and `shadows`; `info` and `validate` of a refused entry start nothing and exit 1.
+
+`introspect`, `call`, `drift` and `generate` put a "failed to connect" or "failed to introspect"
+line above a failed connection, but none above `SignInRequired` or `InsufficientScope`
+(`connection_error` in `commands/common.rs`, #787).
+
+When discovery fails, `validate` says that the command or endpoint failed to respond. For
+`SignInRequired` and `InsufficientScope` its message is the error's own text instead (#787),
+because the user can act on it; the exit code is the same.
 
 The stdio precheck of `validate` looks a command up with `which`. A rejected bare name is
 `Command '<name>' not found in PATH`; a command with a path separator is

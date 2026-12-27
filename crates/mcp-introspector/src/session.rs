@@ -18,7 +18,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult};
 use rmcp::service::{RunningService, ServiceError};
 
 use crate::{
-    Introspector, LostReply, ProcessTree, ReplyWatch, WithHttpCauses, connect_bounded,
+    Introspector, LostReply, ProcessTree, ReplyWatch, SignInGate, WithHttpCauses, connect_bounded,
     connect_http_client, spawn_introspection_child, stdio_halves, take_child_stdio,
 };
 
@@ -246,6 +246,8 @@ pub struct Session {
     /// Holds the reason once a stdio server sent a response line over the size cap and the
     /// session was closed because of it.
     watch: Option<ReplyWatch>,
+    /// Explains a call that the server refuses.
+    sign_in: SignInGate,
 }
 
 impl std::fmt::Debug for Session {
@@ -284,7 +286,9 @@ impl Session {
     ///
     /// Returns [`Error::Timeout`] on timeout and [`Error::ConnectionFailed`] on transport
     /// failure or an unsupported reply kind, and [`Error::ResourceLimitExceeded`] when the server
-    /// sent a response line over the size cap (see [`is_poisoned`](Self::is_poisoned)).
+    /// sent a response line over the size cap (see [`is_poisoned`](Self::is_poisoned)). An HTTP
+    /// server that refuses the call with a `Bearer` challenge, while the user sends no credential,
+    /// gives [`Error::SignInRequired`] or [`Error::InsufficientScope`].
     ///
     /// # Examples
     ///
@@ -334,7 +338,10 @@ impl Session {
                 server_text: Some(bound_server_text(&error.message)),
             }),
             Err(other) => Err(self.lost_reply().map_or_else(
-                || self.connection_failed(WithHttpCauses::from(other)),
+                || {
+                    self.sign_in
+                        .explain_request(self.connection_failed(WithHttpCauses::from(other)))
+                },
                 |lost| lost.to_error(&self.server_id),
             )),
         }
@@ -421,7 +428,8 @@ impl Introspector {
     /// # Errors
     ///
     /// Returns a validation error for a bad config, [`Error::Timeout`] when the handshake
-    /// exceeds the connect timeout, or [`Error::ConnectionFailed`].
+    /// exceeds the connect timeout, [`Error::SignInRequired`] or [`Error::InsufficientScope`] as
+    /// [`discover_server`](Self::discover_server) does, or [`Error::ConnectionFailed`].
     ///
     /// # Examples
     ///
@@ -464,6 +472,7 @@ impl Introspector {
         };
 
         Ok(Session {
+            sign_in: SignInGate::new(&server_id, config),
             server_id,
             client,
             child,

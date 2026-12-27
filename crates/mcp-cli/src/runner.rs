@@ -486,10 +486,12 @@ fn classify_core_error(core_error: &CoreError) -> ExitCode {
         CoreError::Timeout { .. } => ExitCode::TIMEOUT,
         // A resource limit is exceeded by data the remote MCP server returned (tool
         // count, schema size, etc.), not by the CLI caller's own arguments — same
-        // "the server is at fault" classification as `ConnectionFailed`.
-        CoreError::ConnectionFailed { .. } | CoreError::ResourceLimitExceeded { .. } => {
-            ExitCode::SERVER_ERROR
-        }
+        // "the server is at fault" classification as `ConnectionFailed`, which the two
+        // refusals were before they had variants of their own.
+        CoreError::ConnectionFailed { .. }
+        | CoreError::SignInRequired { .. }
+        | CoreError::InsufficientScope { .. }
+        | CoreError::ResourceLimitExceeded { .. } => ExitCode::SERVER_ERROR,
         CoreError::ValidationError { .. }
         | CoreError::SecurityViolation { .. }
         | CoreError::InvalidArgument(_) => ExitCode::INVALID_INPUT,

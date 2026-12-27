@@ -7,8 +7,10 @@
 //! #838). And neither the request URL nor server text that can repeat a secret of the request
 //! reaches an error (issue #888).
 
+mod challenge;
 mod key_exchange;
 mod server_text;
+mod sign_in;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -37,6 +39,7 @@ use serde::de::{IgnoredAny, MapAccess, Visitor};
 
 use key_exchange::ClassicalNotice;
 use server_text::RequestSecrets;
+pub use sign_in::{Refusals, SignInGate};
 
 /// Most redirects followed for one request.
 const MAX_REDIRECTS: usize = 10;
@@ -367,15 +370,38 @@ fn request_id(message: &ClientJsonRpcMessage) -> Option<RequestId> {
     }
 }
 
-/// `reqwest::Client` with every SSE stream checked for replies that do not decode, and every
-/// failure and error reply cleared of what may repeat a secret of its request.
+/// `reqwest::Client` with every SSE stream checked for replies that do not decode, every
+/// failure and error reply cleared of what may repeat a secret of its request, and a refusal of
+/// a message noted.
 #[derive(Debug, Clone)]
-pub struct CheckedHttpClient(reqwest::Client);
+pub struct CheckedHttpClient {
+    client: reqwest::Client,
+    refusals: Refusals,
+}
 
 impl CheckedHttpClient {
     /// Wraps `client`, as built by [`build_http_client`].
-    pub const fn new(client: reqwest::Client) -> Self {
-        Self(client)
+    pub fn new(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            refusals: Refusals::default(),
+        }
+    }
+
+    /// Where the refusals of this client and of its clones are noted.
+    pub fn refusals(&self) -> Refusals {
+        self.refusals.clone()
+    }
+
+    fn checked_post(
+        &self,
+        result: Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>>,
+        request: Option<RequestId>,
+        secrets: RequestSecrets,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+        let result = checked_post(result, request, secrets);
+        self.refusals.note(&result);
+        result
     }
 }
 
@@ -390,13 +416,14 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
+        let secrets =
+            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
         let result = self
-            .0
+            .client
             .post_message(uri, message, session_id, auth_header, custom_headers)
             .await;
-        checked_post(result, request, secrets)
+        self.checked_post(result, request, secrets)
     }
 
     async fn post_message_with_max_sse_event_size(
@@ -408,10 +435,11 @@ impl StreamableHttpClient for CheckedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
+        let secrets =
+            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
         let result = self
-            .0
+            .client
             .post_message_with_max_sse_event_size(
                 uri,
                 message,
@@ -421,7 +449,7 @@ impl StreamableHttpClient for CheckedHttpClient {
                 max_sse_event_size,
             )
             .await;
-        checked_post(result, request, secrets)
+        self.checked_post(result, request, secrets)
     }
 
     async fn post_message_with_response_limits(
@@ -433,10 +461,11 @@ impl StreamableHttpClient for CheckedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
+        let secrets =
+            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
         let result = self
-            .0
+            .client
             .post_message_with_response_limits(
                 uri,
                 message,
@@ -446,7 +475,7 @@ impl StreamableHttpClient for CheckedHttpClient {
                 limits,
             )
             .await;
-        checked_post(result, request, secrets)
+        self.checked_post(result, request, secrets)
     }
 
     async fn delete_session(
@@ -456,8 +485,9 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
-        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
-        self.0
+        let secrets =
+            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
+        self.client
             .delete_session(uri, session_id, auth_header, custom_headers)
             .await
             .map_err(|error| secrets.clean(error))
@@ -471,9 +501,10 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
-        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
+        let secrets =
+            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let result = self
-            .0
+            .client
             .get_stream(uri, session_id, last_event_id, auth_header, custom_headers)
             .await;
         checked_stream(result, secrets)
@@ -488,9 +519,10 @@ impl StreamableHttpClient for CheckedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
-        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
+        let secrets =
+            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let result = self
-            .0
+            .client
             .get_stream_with_max_sse_event_size(
                 uri,
                 session_id,

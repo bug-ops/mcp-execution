@@ -254,6 +254,8 @@ non-slug ids). Callers that need the id to become a directory name or generated-
 ```rust
 pub enum Error {
     ConnectionFailed { server: ServerId, source: Box<dyn Error+Send+Sync> },
+    SignInRequired { server: ServerId, reason: SignInReason },
+    InsufficientScope { server: ServerId, scope: Option<String> },
     SecurityViolation { reason: String },
     Timeout { operation: String, duration_secs: u64 },
     SerializationError { message: String, source: Option<serde_json::Error> },
@@ -265,6 +267,9 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[non_exhaustive]
+pub enum SignInReason { NotSignedIn }
+
 pub enum ResourceKind {
     ToolCount { server_id: ServerId },
     ToolNameLength,
@@ -275,6 +280,13 @@ pub enum ResourceKind {
     GeneratedFileCount,
 }
 ```
+`SignInRequired` and `InsufficientScope` (issue #787) are raised by `mcp-execution-introspector`
+when an HTTP server refuses with a `Bearer` challenge and the user sends no credential
+([[../introspector/spec]]). The `Display` of each is complete by itself, because the helper pool
+prints only that; `SignInRequired`'s advises an `Authorization` header. Neither holds the URL or
+server text other than `scope`, which `InsufficientScope` prints in double quotes. `SignInReason`
+(re-exported at the crate root) says why there is no usable credential.
+
 `ResourceKind` (`error::ResourceKind`, re-exported at crate root) is a closed set replacing a
 free-form `resource: String` (issue #317): each variant's `Display` reproduces the same
 human-readable wording call sites used to build by hand (e.g. `ToolCount` renders `"tool count
@@ -1304,7 +1316,7 @@ a capture of the function. The `untrusted_text` section of `mcp-codegen`'s `shar
 
 | Consumer | What it depends on from `mcp-core` |
 |---|---|
-| `mcp-introspector` | `counted` (workspace-internal), `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
+| `mcp-introspector` | `counted` (workspace-internal), `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `SignInReason`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
 | `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` and `counted` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::{ToolDigestEntry, DefinitionFingerprint}` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
 | `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::open_confined_write` directly (issue #504) |
 | `mcp-skill` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path}` |
@@ -1434,7 +1446,7 @@ digest, so it is Ask First and lands only with a schema bump.
 
 | Item | Kind | Notes |
 |------|------|-------|
-| `Error`, `ResourceKind`, `Result` | error types | Crate-wide error hierarchy; `Error::ConnectionFailed.server` is a `ServerId` |
+| `Error`, `ResourceKind`, `SignInReason`, `Result` | error types | Crate-wide error hierarchy; `Error::ConnectionFailed.server` is a `ServerId`; `SignInReason` says why `Error::SignInRequired` has no usable credential (#787) |
 | `ServerId`, `ToolName`, `ServerSlug`, `ServerIdError`, `ServerIdSlugError`, `ToolNameError`, `MAX_SERVER_ID_LENGTH` | typed identifiers | The validated server id of `NFR-COM-035` is built here; the slug rule excludes the Windows reserved device names (#696) |
 | `ServerConfig`, `ServerConfigBuilder`, `Transport`, `KeyExchangePolicy` | configuration | Validation runs at construction |
 | `validate_server_config`, `validate_url_scheme`, the `MAX_ARG_*`, `MAX_ENV_*`, `MAX_HEADER_*`, `MAX_URL_LEN` bounds | validation | The bound values are documented limits (`NFR-COM-040`) |
@@ -1470,7 +1482,7 @@ or dependency.
 
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
-`#[non_exhaustive]`: `Error`, `ResourceKind`, `ServerIdError`, `ServerIdSlugError`, `ToolNameError`, `HomeDirError`,
+`#[non_exhaustive]`: `Error`, `SignInReason`, `ResourceKind`, `ServerIdError`, `ServerIdSlugError`, `ToolNameError`, `HomeDirError`,
 `ConfinementError`, `RegularFileError`, `MetadataReadError`, `Transport`, `OutputFormat`, `LogFormat`, `RmcpLogCap`, `ResultTypeOrigin`,
 `ServerMetadata`, `ToolMetadata`, `ParameterMetadata`, `GenerationProvenance`, `ToolDigestEntry`, `ToolAnnotations`.
 Structs built outside the crate have a constructor (`new` with the required fields; `ToolAnnotations::not_stated`).
