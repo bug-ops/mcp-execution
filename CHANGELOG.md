@@ -58,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Tests**: resolve CodeQL alerts in the challenge redaction test (#911)
 - **Workspace**: five library crates forbid unsafe code and lint suppressions require a reason; issues #811, #829, #830 (#859)
 - **CI**: Windows release binaries are built and checked on pull requests; issue #842 (#859)
 - **Dependencies**: `rmcp` 3.16.0, `serde-saphyr` 3.1.0, `tokio` 1.54.2 and `jiff` 1.1.1 (#778)
