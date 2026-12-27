@@ -133,7 +133,9 @@ sections 16 to 19.
 - Accepted: `specs/decisions/ADR-670-1-0-api-wire-release-contract.md` (#670), the 1.0 API, wire-format, CLI,
   MSRV and release contract; the stable crate set and OD-1 to OD-5 are all decided.
 - Accepted: `specs/decisions/ADR-786-claude-code-server-sources.md` (#786), servers registered in Claude Code. The
-  call-time definition check (D7) is implemented; sources, approval and expansion are not yet.
+  call-time definition check (D7) is implemented (#876), and so are sources, approval and expansion.
+- Accepted: `specs/decisions/ADR-884-distribution-channels.md` (#884), how the MCP server is distributed: a `cargo`
+  entry in the official MCP Registry (#883) and a plugin bundle (#885) now, an npm wrapper only when users ask.
 
 `mcp-server` and `mcp-cli` are **parallel front doors** onto the same lower
 four crates (`introspector`/`codegen`/`files`/`skill`) — they do not depend
@@ -151,7 +153,7 @@ CLI (mcp-cli generate / introspect)          MCP client, e.g. Claude Code
         │                                              │
         ▼                                              ▼
 resolve_server_config() [cli/common.rs]     introspect_server tool [server/service.rs]
-        │  mcp.json OR --http/--sse/positional args    │  always builds a *stdio* ServerConfig
+        │  configured name OR --http/--sse/positional  │  always builds a *stdio* ServerConfig
         ▼                                              ▼
               ServerConfig  (mcp-core: security-validated —
               shell metachars, forbidden env vars incl. NODE_OPTIONS/

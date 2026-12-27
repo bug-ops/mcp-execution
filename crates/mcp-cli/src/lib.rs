@@ -9,6 +9,8 @@ mod cli;
 mod commands;
 mod formatters;
 mod log_writer;
+mod redaction;
+mod registry;
 mod runner;
 #[doc(hidden)]
 pub mod runtime;

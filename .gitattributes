@@ -1,0 +1,3 @@
+# The served skill is compiled into the server: same bytes and digest on every platform.
+crates/mcp-server/skills/**/SKILL.md text eol=lf
+plugins/**/SKILL.md text eol=lf

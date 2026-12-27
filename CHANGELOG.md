@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **`mcp-execution-server`**: the server executable and release archives are renamed from `mcp-execution` to `mcp-execution-server`; issue #880 (#PR)
+- **`mcp-execution-cli`**: server names resolve from Claude Code local, project and user scope before `~/.claude/mcp.json`, and a project server needs `server approve`; issue #786 (#PR)
+- **`mcp-execution-cli`**: an unreadable host configuration file blocks its names in lower scopes, `server list` reports new statuses, and the public entry loaders are removed; issue #786 (#PR)
+- **`mcp-execution-cli`, `-server`, `-skill`**: default `servers` and `skills` directories follow `CLAUDE_CONFIG_DIR`, and a relative or unwritable value is refused; issue #786 (#PR)
+- **`mcp-execution-core`, `-codegen`**: digest and generate functions take `&impl AsRef<Transport>`; issue #786 (#PR)
 - **`mcp-execution-cli`**: `call` with a `--servers-dir` that holds no package for the server exits 2 instead of calling unchecked; issue #874 (#890)
 - **`mcp-execution-core`, `-files`, `-server`**: confinement, output directory and export error messages no longer repeat their cause, which stays in `source()`; issue #861 (#890)
 - **`mcp-execution-server`**: `IntrospectServerParams` gains a `cwd` field; issue #870 (#890)
@@ -35,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`mcp-execution-cli`**: `server approve` grants a project server after showing its definition; issue #786 (#PR)
+- **`mcp-execution-cli`, `-introspector`**: `introspect` reports the skills a server offers; issue #784 (#PR)
+- **`mcp-execution-server`**: serves a skill describing its tools, and every tool has a title and behaviour annotations; issues #784, #882 (#PR)
+- **Release**: the server is published to the official MCP Registry; issue #883 (#PR)
+- **Plugin**: `plugins/mcp-execution` bundles the server and its skill; issue #885 (#PR)
 - **`mcp-execution-server`**: `introspect_server` accepts `cwd`; issue #870 (#890)
 - **`mcp-execution-cli`**: `call --servers-dir` checks a call against a package in another servers directory; issue #786 (#876)
 - **`mcp-execution-cli`**: opt-in `--require-post-quantum` and `requirePostQuantum` allow only hybrid post-quantum key exchange; issue #837 (#877)
@@ -57,6 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mcp-execution-cli`**: `call` and `run --save` name the cause of a file failure; issue #887 (#PR)
+- **`mcp-execution-introspector`**: errors and logs no longer hold the request URL or HTTP error bodies; issue #888 (#PR)
+- **`mcp-execution-server`**: documentation and server instructions state that generated tools need the CLI and a script runtime; issue #881 (#PR)
+- **Tests**: terminal job-control tests no longer hang; issue #889 (#PR)
 - **`mcp-execution-cli`**: a `run` script using several generated packages no longer hangs or receives another server's result; issue #869 (#890)
 - **`mcp-execution-core`**: the definition check detects a changed web endpoint or image tag under a credential name; issue #872 (#890)
 - **`mcp-execution-cli`**: the `run` helper reads `mcp.json` again after refusing a changed definition; issue #873 (#890)

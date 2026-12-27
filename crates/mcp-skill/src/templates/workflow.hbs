@@ -41,7 +41,7 @@ import { <tool> } from "mcp:{{server_id}}";
 
 Keep scripts outside `{{{servers_root}}}`: `generate` replaces that directory.
 
-`call` and `run` start the server from the `{{server_id}}` entry under `mcpServers` in `~/.claude/mcp.json`. If that entry is missing, add it with the command this package was generated from (an HTTP server takes `"type":"http"` and `"url"` instead):
+`call` and `run` start the server Claude Code has registered as `{{server_id}}`, else the `{{server_id}}` entry under `mcpServers` in `~/.claude/mcp.json`. If there is neither, add that entry with the command this package was generated from (an HTTP server takes `"type":"http"` and `"url"` instead):
 
 ```json
 {{{server_entry}}}

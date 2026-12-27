@@ -7,18 +7,17 @@
 //! 3. Generates structured context for skill creation
 //! 4. Returns a prompt for Claude to generate optimal SKILL.md content
 
-use super::common::{
-    ServersDir, SkillsDir, load_mcp_config, lookup_server_entry, mcp_config_exists, mcp_config_path,
-};
+use super::common::{ServersDir, SkillsDir};
 use crate::formatters::error_chain;
+use crate::registry::{Selection, ServerRegistry};
 use anyhow::{Context, Result, bail};
-use mcp_execution_core::Error as CoreError;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
+use mcp_execution_core::{Error as CoreError, HomeDirError};
 use mcp_execution_core::{ServerSlug, counted};
 use mcp_execution_skill::{
-    CatalogInsertion, GenerateSkillResult, ParsedToolFile, ScanResult, ServersDirText, SkillName,
-    TemplateError, build_skill_context, render_skill_md, scan_tools_directory,
-    server_entry_example, skill_directory_name,
+    CatalogInsertion, ClaudeDirText, ClaudeDirTextError, GenerateSkillResult, ParsedToolFile,
+    ScanResult, ServersDirText, SkillName, TemplateError, build_skill_context_in, render_skill_md,
+    scan_tools_directory, server_entry_example, skill_directory_name,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -70,6 +69,8 @@ struct SkillWriteResult {
 /// - Servers directory does not exist
 /// - Server subdirectory does not exist
 /// - A custom `servers_dir` has a path the skill cannot name verbatim (see [`ServersDirText`])
+/// - `CLAUDE_CONFIG_DIR` is relative, or has a path the skill cannot name verbatim (see
+///   [`ClaudeDirText`])
 /// - Path traversal detected
 /// - TypeScript files cannot be scanned
 /// - The server id or skill name holds `---`, or the skill cannot be rendered
@@ -126,6 +127,7 @@ pub async fn run(
         .map_err(|e| CoreError::InvalidArgument(format!("Invalid server ID: {e}")))?;
     info!("Server ID validated: {}", server);
 
+    let claude_dir = name_claude_dir()?;
     let tool_dir = resolve_tool_dir(server.as_str(), servers_dir.clone())?;
     let named_servers_dir = servers_dir.map(name_servers_dir).transpose()?;
 
@@ -138,6 +140,7 @@ pub async fn run(
         skill_name.as_deref(),
         output_path,
         named_servers_dir.as_ref(),
+        claude_dir.as_ref(),
     )?;
 
     // Rendered before any directory is created, so a refused server id or name writes nothing.
@@ -220,31 +223,38 @@ pub async fn run(
     crate::formatters::emit(&result, output_format, ExitCode::SUCCESS)
 }
 
-/// The warning for a package whose skill commands cannot run yet: `call` and `run` start a server
-/// only from the `~/.claude/mcp.json` entry named by its id. `None` when that entry is usable.
+/// The warning for a package whose skill commands cannot run yet: `call` and `run` start the
+/// server its id names, so it has to be registered and startable from the working directory.
+/// `None` when it is.
 #[must_use]
 pub fn missing_server_entry_warning(server: &ServerSlug) -> Option<String> {
-    match has_usable_entry(server.as_str()) {
-        Ok(true) => None,
-        Ok(false) => Some(format!(
-            "'call' and 'run' cannot start server '{server}': ~/.claude/mcp.json has no usable \
-             entry of that name. Add {} with the command the server was generated from (an HTTP \
-             server takes \"type\":\"http\" and \"url\")",
+    let cannot_tell = |error: &str| {
+        Some(format!(
+            "cannot tell whether 'call' and 'run' can start server '{server}': {error}"
+        ))
+    };
+    let cannot_start = |why: &str| {
+        Some(format!(
+            "'call' and 'run' cannot start server '{server}': {why}"
+        ))
+    };
+    let registry = match ServerRegistry::load() {
+        Ok(registry) => registry,
+        Err(error) => return cannot_tell(&error_chain(&error)),
+    };
+    match registry.select(server.as_str()) {
+        found @ Selection::Found(_) => registry
+            .launch_selection(server.as_str(), found)
+            .err()
+            .and_then(|error| cannot_start(&error_chain(&error))),
+        Selection::Unreadable { reason, .. } => cannot_tell(&reason),
+        Selection::NotFound => cannot_start(&format!(
+            "Claude Code has no registration of that name and ~/.claude/mcp.json has no usable \
+             entry of it. Add {} with the command the server was generated from (an HTTP server \
+             takes \"type\":\"http\" and \"url\")",
             server_entry_example(server)
         )),
-        Err(error) => Some(format!(
-            "cannot tell whether 'call' and 'run' can start server '{server}': {}",
-            error_chain(&error)
-        )),
     }
-}
-
-/// Whether `~/.claude/mcp.json` holds a usable entry `name`. A missing file holds none.
-fn has_usable_entry(name: &str) -> Result<bool> {
-    if !mcp_config_exists(&mcp_config_path()?)? {
-        return Ok(false);
-    }
-    Ok(lookup_server_entry(&load_mcp_config()?, name).is_ok())
 }
 
 /// Resolves and validates the server's tool directory under `servers_dir` (or its default).
@@ -289,6 +299,19 @@ fn name_servers_dir(servers_dir: PathBuf) -> Result<ServersDirText> {
     let base = ServersDir::resolve(Some(servers_dir))?;
     ServersDirText::resolve(base.as_path())
         .map_err(|e| CoreError::InvalidArgument(format!("Invalid --servers-dir: {e}")).into())
+}
+
+/// [`ClaudeDirText::resolve`] with the errors of this command.
+///
+/// # Errors
+///
+/// Returns [`HomeDirError::RelativeClaudeConfigDir`] for a relative `CLAUDE_CONFIG_DIR`, and
+/// [`CoreError::InvalidArgument`] for one that cannot be written verbatim into a skill.
+fn name_claude_dir() -> Result<Option<ClaudeDirText>> {
+    ClaudeDirText::resolve().map_err(|error| match error {
+        ClaudeDirTextError::NotAbsolute => HomeDirError::RelativeClaudeConfigDir.into(),
+        other => CoreError::InvalidArgument(other.to_string()).into(),
+    })
 }
 
 /// Scans `tool_dir` for generated TypeScript tool files.
@@ -348,9 +371,10 @@ fn prepare_skill_context(
     skill_name: Option<&str>,
     output_path: Option<PathBuf>,
     servers_dir: Option<&ServersDirText>,
+    claude_dir: Option<&ClaudeDirText>,
 ) -> Result<(GenerateSkillResult, Option<PathBuf>)> {
     // Step 6: Build skill context. Custom skill name is validated up front (same pattern as
-    // the `ServerSlug` check above) and passed into `build_skill_context` itself — not applied as
+    // the `ServerSlug` check above) and passed into `build_skill_context_in` itself — not applied as
     // a post-hoc override — so an oversized name fails fast here instead of being rendered and
     // written to disk only for `extract_skill_metadata` to reject it later (issue #413), and so
     // the name is consistently reflected in `generation_prompt` as well as `skill_name` (issue
@@ -368,12 +392,13 @@ fn prepare_skill_context(
         })
         .transpose()?;
 
-    let context = build_skill_context(
+    let context = build_skill_context_in(
         server,
         tools,
         hints_ref.as_deref(),
         skill_name.as_ref(),
         servers_dir,
+        claude_dir,
     );
 
     if let Some(path) = &output_path {
@@ -1049,6 +1074,7 @@ mod tests {
             Some("github-advanced"),
             Some(PathBuf::from("github-advanced/SKILL.md")),
             None,
+            None,
         )
         .unwrap();
 
@@ -1077,6 +1103,7 @@ mod tests {
             vec![],
             None,
             Some(custom_output.clone()),
+            None,
             None,
         )
         .unwrap();
@@ -1107,6 +1134,7 @@ mod tests {
             &ServerSlug::new("github").unwrap(),
             &tools,
             hints,
+            None,
             None,
             None,
             None,

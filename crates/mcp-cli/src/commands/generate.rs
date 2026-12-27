@@ -10,6 +10,7 @@ use super::common::{
     ServerSource, ServersDir, SkillsDir, derive_server_id_from_path_or_name, resolve_server_config,
 };
 use crate::formatters::{escape_display, write_stdout};
+use crate::registry::WrittenDefinition;
 use crate::runtime::policy::open_followed_file;
 use anyhow::{Context, Result};
 use mcp_execution_codegen::GeneratedCode;
@@ -94,7 +95,7 @@ fn format_size(bytes: usize) -> String {
 /// Generates a typed TypeScript SDK from an MCP server.
 ///
 /// This command performs the following steps:
-/// 1. Builds `ServerConfig` from CLI arguments or loads from ~/.claude/mcp.json
+/// 1. Builds `ServerConfig` from CLI arguments or resolves the configured name
 /// 2. Validates the server directory name, resolves the output location and checks that it may be
 ///    replaced, so an unusable `--name`, config key, servers directory or target fails before any
 ///    server process is started
@@ -103,16 +104,16 @@ fn format_size(bytes: usize) -> String {
 /// 5. Exports VFS to `~/.claude/servers/{server-id}/` directory
 ///
 /// A server without tools yields a package without tools, so no stale tool file survives. After an
-/// export, a warning is logged when `~/.claude/mcp.json` has no usable entry for the server id,
-/// because `call` and `run` start the server only from that entry. When the server lists no
+/// export, a warning is logged when `call` and `run` could not start a server by the server id,
+/// from a host registration or from `~/.claude/mcp.json`. When the server lists no
 /// tools and `~/.claude/skills/{server-id}/SKILL.md` exists, a warning names that stale file.
 ///
 /// # Arguments
 ///
-/// * `source` - Resolved server-selection source: either a `~/.claude/mcp.json`
+/// * `source` - Resolved server-selection source: either a configured server
 ///   name or CLI transport flags with timeout overrides. Timeout overrides
 ///   only exist on the `Flags` arm — a `Config` source always uses the
-///   `mcp.json` entry's own `connectTimeoutSecs`/`discoverTimeoutSecs`, so
+///   entry's own `connectTimeoutSecs`/`discoverTimeoutSecs`, so
 ///   there is no "ignored override" state to document.
 /// * `name` - Custom server name for directory (default: `server_id`)
 /// * `output_dir` - Custom output directory (default: ~/.claude/servers/)
@@ -125,7 +126,7 @@ fn format_size(bytes: usize) -> String {
 ///
 /// Returns an error if:
 /// - Server configuration is invalid
-/// - Server not found in mcp.json (when using --from-config)
+/// - The configured name is not found or may not be started (when using --from-config)
 /// - `--name`, or the config key without one, is not a valid directory name
 /// - The servers directory cannot be resolved
 /// - The output directory exists and is neither empty nor a generated package (also in dry-run
@@ -147,7 +148,8 @@ pub async fn run(
         .map(read_observed_tail)
         .transpose()?;
     let origin = ServerIdOrigin::of(&source, name.as_deref());
-    let (server_id, server_config) = resolve_server_config(source)?.into_parts();
+    let server = resolve_server_config(source)?;
+    let server_id = server.id().clone();
 
     let override_id = name_override(name.as_deref())?;
     let target_id = override_id.clone().unwrap_or_else(|| server_id.clone());
@@ -156,14 +158,16 @@ pub async fn run(
         .check(&output_path)
         .map_err(|error| export_failure(error, "failed to inspect the output directory"))?;
 
-    let server_info = discover_server_info(server_id, &server_config, override_id).await?;
+    let server_info = discover_server_info(server_id, server.config(), override_id).await?;
 
     // An empty list is still the server's tool list: it replaces a package generated earlier.
     if server_info.tools.is_empty() {
         warn!("Server has no tools; the generated package is empty");
     }
 
-    let generated_code = generate_code(&server_info, &server_config, observed_jsonl.as_deref())?;
+    // The package records the definition as written: an expanded value or a launch directory
+    // never reaches a generated file.
+    let generated_code = generate_code(&server_info, server.written(), observed_jsonl.as_deref())?;
 
     if dry_run {
         return render_dry_run(&server_info, &generated_code, &output_path, output_format);
@@ -254,7 +258,7 @@ fn read_observed_tail(path: &Path) -> Result<String> {
 /// Returns an error if the code generator fails to initialize or generate code.
 fn generate_code(
     server_info: &ServerInfo,
-    server_config: &ServerConfig,
+    definition: &WrittenDefinition,
     observed_jsonl: Option<&str>,
 ) -> Result<GeneratedCode> {
     let mut generator = PackageGenerator::new().context("failed to create code generator")?;
@@ -262,7 +266,7 @@ fn generate_code(
         generator = generator.with_observed_shapes(jsonl);
     }
     let generated_code = generator
-        .generate(server_info, server_config)
+        .generate(server_info, definition)
         .context("failed to generate TypeScript code")?;
 
     info!("Generated {} files", generated_code.file_count());
@@ -274,8 +278,7 @@ fn generate_code(
 /// join onto `base_dir`.
 ///
 /// This is `generate`'s own sink — the single point where the id is turned
-/// into a directory name — rather than a shared helper like
-/// [`get_mcp_server`](super::common::get_mcp_server), because `generate` is
+/// into a directory name — rather than the shared registry, because `generate` is
 /// the only command that needs the id to be a filesystem-safe slug;
 /// `introspect`/`server` read the same `mcp.json` key without that
 /// constraint (#311).
@@ -286,7 +289,7 @@ fn generate_code(
 /// each of those already guarantees the id is valid before it ever reaches
 /// here, so failing here for one of them would indicate a bug in that arm's
 /// own check, not in the user's input. It is **not** redundant for
-/// `--from-config` without a `--name` override — `get_mcp_server` is
+/// `--from-config` without a `--name` override — the registry is
 /// deliberately unvalidated (shared by commands that don't need a
 /// filesystem-safe id), so for [`ServerIdOrigin::ConfigKey`] this is the
 /// *sole* enforcement point. Do not delete
@@ -298,10 +301,9 @@ fn generate_code(
 ///
 /// Returns an error if `server_id` fails
 /// [`ServerSlug::new`](mcp_execution_core::ServerSlug::new). For
-/// [`ServerIdOrigin::ConfigKey`], the error names
-/// `~/.claude/mcp.json` and suggests the `--name` override (with a
-/// filesystem-safe slug derived from the offending id) as a fix, since the
-/// fault is the user's config, not this tool. Otherwise it is framed as an
+/// [`ServerIdOrigin::ConfigKey`], the error suggests
+/// the `--name` override (with a filesystem-safe slug derived from the offending id) as a fix,
+/// since the fault is the user's configuration, not this tool. Otherwise it is framed as an
 /// internal error, since reaching it would mean one of the other arms' own
 /// checks has a bug.
 fn resolve_server_dir_name(server_id: &ServerId, origin: ServerIdOrigin) -> Result<String> {
@@ -310,8 +312,8 @@ fn resolve_server_dir_name(server_id: &ServerId, origin: ServerIdOrigin) -> Resu
         ServerIdOrigin::ConfigKey => {
             let suggested_name = derive_server_id_from_path_or_name(&server_dir_name);
             anyhow::anyhow!(
-                "server '{server_dir_name}' in ~/.claude/mcp.json is not a valid directory name \
-                 ({source}); use --name {suggested_name} to override it"
+                "configured server '{server_dir_name}' is not a valid directory name ({source}); \
+                 use --name {suggested_name} to override it"
             )
         }
         ServerIdOrigin::DerivedOrNamed => anyhow::Error::from(source).context(format!(
@@ -1135,9 +1137,9 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_server_dir_name_from_config_error_names_mcp_json_and_suggests_name_override() {
+    fn test_resolve_server_dir_name_from_config_error_blames_the_config_and_suggests_a_name() {
         // Regression test for #311 review M10: a `claude_ai_Gmail`-style
-        // legitimate mcp.json key fails `validate_server_id`'s stricter
+        // legitimate configured name fails `validate_server_id`'s stricter
         // filesystem-safety charset. The error must name the actual fault
         // (the user's config) and point at the `--name` workaround with a
         // ready-to-use slug, not blame this tool.
@@ -1146,7 +1148,7 @@ mod tests {
 
         let err = resolve_server_dir_name(&server_info.id, ServerIdOrigin::ConfigKey).unwrap_err();
         let err_msg = err.to_string();
-        assert!(err_msg.contains("mcp.json"), "got: {err_msg}");
+        assert!(err_msg.contains("configured server"), "got: {err_msg}");
         assert!(err_msg.contains("--name claude-ai-gmail"), "got: {err_msg}");
         assert!(!err_msg.contains("internal error"), "got: {err_msg}");
     }

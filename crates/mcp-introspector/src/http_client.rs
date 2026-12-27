@@ -1,9 +1,12 @@
 //! The HTTP client of the Streamable HTTP transport.
 //!
-//! It is rmcp's `reqwest` client with two differences. The TLS key exchange follows the
-//! [`KeyExchangePolicy`] of the connection, and a reply in an SSE stream that does not decode
+//! It is rmcp's `reqwest` client with three differences. The TLS key exchange follows the
+//! [`KeyExchangePolicy`] of the connection. A reply in an SSE stream that does not decode
 //! is turned into a JSON-RPC error for its request: rmcp skips such an event, so the request
-//! would only fail at its timeout (issue #838).
+//! would only fail at its timeout (issue #838). And neither the request URL nor server text
+//! that can repeat a secret of the request reaches an error (issue #888).
+
+mod server_text;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -29,6 +32,8 @@ use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserializer as _;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
+
+use server_text::RequestSecrets;
 
 /// Most redirects followed for one request.
 const MAX_REDIRECTS: usize = 10;
@@ -119,8 +124,12 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
         } else if attempt.previous().len() > MAX_REDIRECTS {
             attempt.error(format!("exceeded {MAX_REDIRECTS} redirects"))
         } else {
-            // Only the path: a query string may carry credentials.
-            tracing::debug!(path = attempt.url().path(), "following a redirect");
+            // No part of the URL: its path and query may carry credentials.
+            tracing::debug!(
+                status = %attempt.status(),
+                hops = attempt.previous().len(),
+                "following a redirect"
+            );
             attempt.follow()
         }
     })
@@ -259,29 +268,41 @@ fn error_for_lost_reply(data: &str, answering: &Answering) -> Option<String> {
     let error = serde_json::from_str::<ServerJsonRpcMessage>(data).err()?;
     let reason = sanitize_untrusted_text(&error.to_string(), MAX_UNTRUSTED_FIELD_LEN);
     tracing::warn!(%reason, "the server sent a reply that does not decode");
-    let replacement = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": ErrorCode::PARSE_ERROR.0,
-            "message": format!("the server's response could not be decoded: {reason}"),
-        },
-    });
-    Some(replacement.to_string())
+    Some(error_reply(
+        Some(&id),
+        ErrorCode::PARSE_ERROR,
+        &format!("the server's response could not be decoded: {reason}"),
+    ))
 }
 
-/// Fails the request of every reply in `stream` that does not decode. Every other event passes
-/// unchanged, so what is not a reply is still skipped.
-fn fail_lost_replies(stream: BoxedSseResponse, answering: Answering) -> BoxedSseResponse {
+/// The data of an event that carries a JSON-RPC error.
+fn error_reply(id: Option<&RequestId>, code: ErrorCode, message: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code.0, "message": message},
+    })
+    .to_string()
+}
+
+/// Fails the request of every reply in `stream` that does not decode, and withholds an error
+/// that repeats a secret. Every other event passes unchanged, so what is not a reply is still
+/// skipped.
+fn check_events(
+    stream: BoxedSseResponse,
+    answering: Answering,
+    secrets: RequestSecrets,
+) -> BoxedSseResponse {
     stream
         .map(move |item| {
             item.map(|mut event| {
                 // The events rmcp decodes as messages.
                 if matches!(event.event.as_deref(), None | Some("" | "message"))
-                    && let Some(replacement) = event
-                        .data
-                        .as_deref()
-                        .and_then(|data| error_for_lost_reply(data, &answering))
+                    && let Some(replacement) = event.data.as_deref().and_then(|data| {
+                        secrets
+                            .withheld_event(data)
+                            .or_else(|| error_for_lost_reply(data, &answering))
+                    })
                 {
                     event.data = Some(replacement);
                 }
@@ -292,18 +313,28 @@ fn fail_lost_replies(stream: BoxedSseResponse, answering: Answering) -> BoxedSse
 }
 
 fn checked_post(
-    response: StreamableHttpPostResponse,
+    result: Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>>,
     request: Option<RequestId>,
-) -> StreamableHttpPostResponse {
-    match (response, request) {
+    secrets: RequestSecrets,
+) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+    let response = result.map_err(|error| secrets.clean(error))?;
+    Ok(match (response, request) {
         (StreamableHttpPostResponse::Sse(stream, session_id), Some(id)) => {
             StreamableHttpPostResponse::Sse(
-                fail_lost_replies(stream, Answering::Request(id)),
+                check_events(stream, Answering::Request(id), secrets),
                 session_id,
             )
         }
-        (response, _) => response,
-    }
+        (response, _) => secrets.clean_reply(response),
+    })
+}
+
+fn checked_stream(
+    result: Result<BoxedSseResponse, StreamableHttpError<reqwest::Error>>,
+    secrets: RequestSecrets,
+) -> Result<BoxedSseResponse, StreamableHttpError<reqwest::Error>> {
+    let stream = result.map_err(|error| secrets.clean(error))?;
+    Ok(check_events(stream, Answering::EventId, secrets))
 }
 
 fn request_id(message: &ClientJsonRpcMessage) -> Option<RequestId> {
@@ -313,7 +344,8 @@ fn request_id(message: &ClientJsonRpcMessage) -> Option<RequestId> {
     }
 }
 
-/// `reqwest::Client` with every SSE stream checked for replies that do not decode.
+/// `reqwest::Client` with every SSE stream checked for replies that do not decode, and every
+/// failure and error reply cleared of what may repeat a secret of its request.
 #[derive(Debug, Clone)]
 pub struct CheckedHttpClient(reqwest::Client);
 
@@ -335,12 +367,13 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
-        let response = self
+        let result = self
             .0
             .post_message(uri, message, session_id, auth_header, custom_headers)
-            .await?;
-        Ok(checked_post(response, request))
+            .await;
+        checked_post(result, request, secrets)
     }
 
     async fn post_message_with_max_sse_event_size(
@@ -352,8 +385,9 @@ impl StreamableHttpClient for CheckedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
-        let response = self
+        let result = self
             .0
             .post_message_with_max_sse_event_size(
                 uri,
@@ -363,8 +397,8 @@ impl StreamableHttpClient for CheckedHttpClient {
                 custom_headers,
                 max_sse_event_size,
             )
-            .await?;
-        Ok(checked_post(response, request))
+            .await;
+        checked_post(result, request, secrets)
     }
 
     async fn post_message_with_response_limits(
@@ -376,8 +410,9 @@ impl StreamableHttpClient for CheckedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
-        let response = self
+        let result = self
             .0
             .post_message_with_response_limits(
                 uri,
@@ -387,8 +422,8 @@ impl StreamableHttpClient for CheckedHttpClient {
                 custom_headers,
                 limits,
             )
-            .await?;
-        Ok(checked_post(response, request))
+            .await;
+        checked_post(result, request, secrets)
     }
 
     async fn delete_session(
@@ -398,9 +433,11 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
+        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
         self.0
             .delete_session(uri, session_id, auth_header, custom_headers)
             .await
+            .map_err(|error| secrets.clean(error))
     }
 
     async fn get_stream(
@@ -411,11 +448,12 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
-        let stream = self
+        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
+        let result = self
             .0
             .get_stream(uri, session_id, last_event_id, auth_header, custom_headers)
-            .await?;
-        Ok(fail_lost_replies(stream, Answering::EventId))
+            .await;
+        checked_stream(result, secrets)
     }
 
     async fn get_stream_with_max_sse_event_size(
@@ -427,7 +465,8 @@ impl StreamableHttpClient for CheckedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
-        let stream = self
+        let secrets = RequestSecrets::new(&self.0, &uri, auth_header.as_deref(), &custom_headers);
+        let result = self
             .0
             .get_stream_with_max_sse_event_size(
                 uri,
@@ -437,8 +476,8 @@ impl StreamableHttpClient for CheckedHttpClient {
                 custom_headers,
                 max_sse_event_size,
             )
-            .await?;
-        Ok(fail_lost_replies(stream, Answering::EventId))
+            .await;
+        checked_stream(result, secrets)
     }
 }
 

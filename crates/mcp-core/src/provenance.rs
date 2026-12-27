@@ -42,7 +42,7 @@ use crate::annotations::{Hint, ToolAnnotations};
 use crate::hex::lower_hex;
 use crate::masking::{Piece, mask_argument, mask_env_value, mask_url};
 use crate::redact::{UrlTailKind, split_url};
-use crate::server_config::{ServerConfig, Transport};
+use crate::server_config::Transport;
 use crate::untrusted::sanitize_untrusted_inline;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -191,7 +191,7 @@ fn validate_digest_string(candidate: String) -> Result<String, DigestFormatError
     }
 }
 
-/// A stable fingerprint of the [`ServerConfig`] used to connect to and introspect a server,
+/// A stable fingerprint of the [`ServerConfig`](crate::ServerConfig) used to connect to and introspect a server,
 /// recorded so a later comparison can detect that connection parameters changed.
 ///
 /// Newtype over a 64-character lowercase-hex `String` (a SHA-256 digest), rather than a bare
@@ -272,11 +272,11 @@ impl ConfigFingerprint {
     /// assert_eq!(ConfigFingerprint::compute(&a), ConfigFingerprint::compute(&b));
     /// ```
     #[must_use]
-    pub fn compute(config: &ServerConfig) -> Self {
+    pub fn compute(config: &(impl AsRef<Transport> + ?Sized)) -> Self {
         let mut pre = Preimage::new();
         pre.str(CONFIG_FINGERPRINT_DOMAIN);
 
-        match config.transport() {
+        match config.as_ref() {
             Transport::Stdio {
                 command,
                 args,
@@ -388,11 +388,11 @@ impl DefinitionFingerprint {
     /// assert_eq!(DefinitionFingerprint::compute(&config).as_str().len(), 64);
     /// ```
     #[must_use]
-    pub fn compute(config: &ServerConfig) -> Self {
+    pub fn compute(config: &(impl AsRef<Transport> + ?Sized)) -> Self {
         let mut pre = Preimage::new();
         pre.str(DEFINITION_FINGERPRINT_DOMAIN);
 
-        match config.transport() {
+        match config.as_ref() {
             Transport::Stdio {
                 command,
                 args,
@@ -924,7 +924,7 @@ fn hash_value_into(pre: &mut Preimage, value: &serde_json::Value) {
 pub struct GenerationProvenance {
     /// Wall-clock time generation completed, from the `generate` command's own clock.
     pub generated_at: Timestamp,
-    /// Fingerprint of the [`ServerConfig`] used to connect to and introspect the server.
+    /// Fingerprint of the [`ServerConfig`](crate::ServerConfig) used to connect to and introspect the server.
     pub config_fingerprint: ConfigFingerprint,
     /// Digest of the discovered tool list at generation time.
     pub tool_digest: ToolDigest,
@@ -984,7 +984,10 @@ impl GenerationProvenance {
     /// assert!(provenance.generated_at <= jiff::Timestamp::now());
     /// ```
     #[must_use]
-    pub fn capture(config: &ServerConfig, tools: &[ToolDigestEntry<'_>]) -> Self {
+    pub fn capture(
+        config: &(impl AsRef<Transport> + ?Sized),
+        tools: &[ToolDigestEntry<'_>],
+    ) -> Self {
         Self {
             generated_at: Timestamp::now(),
             config_fingerprint: ConfigFingerprint::compute(config),
@@ -997,6 +1000,7 @@ impl GenerationProvenance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_config::ServerConfig;
     use std::collections::HashMap;
 
     fn stdio_config(command: &str) -> ServerConfig {

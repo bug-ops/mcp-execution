@@ -28,6 +28,7 @@ fn run_child(module: &str, home: &str) {
     let output = Command::new(std::env::current_exe().expect("test binary path"))
         .args(["--exact", "--ignored", &format!("{module}::child")])
         .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .expect("spawn the child test");
     let stdout = String::from_utf8_lossy(&output.stdout);

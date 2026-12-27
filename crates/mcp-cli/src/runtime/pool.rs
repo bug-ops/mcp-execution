@@ -8,8 +8,9 @@
 //! An entry has two cells, the resolved definition and then the session. A request that carries
 //! the digest of another definition is refused between them: it starts no server, and it leaves
 //! an open session serving the calls that match. With no session open the refusal also removes
-//! the entry, so a restored `mcp.json` is read again.
+//! the entry, so a restored definition is read again.
 
+use crate::redaction::restore_references;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -87,7 +88,7 @@ impl SessionPool {
 
     /// Performs one call and maps every outcome, including failures, onto a [`CallReply`].
     ///
-    /// The server is opened on first use from `~/.claude/mcp.json`. A request whose
+    /// The server is resolved by name and opened on first use. A request whose
     /// `definition` differs from that of the resolved server fails without starting or calling
     /// anything. Runner-written text is in `message`; server text only in `server_message`,
     /// sanitized and capped.
@@ -240,7 +241,7 @@ impl SessionPool {
     }
 
     /// Gives up `cell` after a refusal and, when no session is open and nothing else holds it,
-    /// removes the entry so the next request reads `mcp.json` again.
+    /// removes the entry so the next request reads the configuration again.
     fn release_refused(&self, id: &ServerId, cell: Cell) {
         let mut cells = self.lock();
         // Dropped under the lock, so of several refused requests the last one sees the map alone.
@@ -290,7 +291,10 @@ fn failure_reply(error: &CoreError) -> CallReply {
     };
     CallReply {
         status,
-        body: failed(&sanitize_untrusted_text(&text, MAX_UNTRUSTED_FIELD_LEN)),
+        body: failed(&sanitize_untrusted_text(
+            &restore_references(&text),
+            MAX_UNTRUSTED_FIELD_LEN,
+        )),
     }
 }
 
@@ -364,7 +368,10 @@ fn reply_of(server: &ServerId, tool: &ToolName, outcome: ToolCallOutcome) -> Cal
     let (server_message, server_message_truncated) = match text {
         Some(ServerText {
             text, truncated, ..
-        }) => (Some(text), Some(truncated)),
+        }) => (
+            Some(restore_references(&text).into_owned()),
+            Some(truncated),
+        ),
         None => (None, None),
     };
     CallReply {

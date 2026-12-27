@@ -14,11 +14,12 @@ use std::str::FromStr;
 use crate::actions::ServerAction;
 use crate::commands::call::CallArgs;
 use crate::commands::catalog::CatalogArgs;
-use crate::commands::common::{ServerSource, TransportArgs, key_exchange_policy};
+use crate::commands::common::{ServerSource, TransportArgs};
 use crate::commands::drift::DriftArgs;
 use crate::commands::run::RunArgs;
 use crate::commands::scripts::ScriptsAction;
 use crate::commands::stats::StatsArgs;
+use crate::registry::entry::key_exchange_policy;
 use mcp_execution_core::cli::{LogFormat, OutputFormat};
 use mcp_execution_core::{
     Error as CoreError, RedactedItems, RedactedUrl, ServerId, ServerIdError, ServerIdSlugError,
@@ -150,11 +151,14 @@ impl fmt::Debug for Cli {
         .args(["from_config", "server", "http", "sse"])
 ))]
 pub struct ServerFlags {
-    /// Load server configuration from ~/.claude/mcp.json by name
+    /// Load the configured server of this name
     ///
-    /// When specified, all other server configuration options are rejected as conflicting
-    /// arguments. The entry of that name holds "command", "args" and "env", or "type": "http" with
-    /// "url", "headers" and "requirePostQuantum".
+    /// The name is looked up in Claude Code's local, project (.mcp.json) and user scope, then in
+    /// ~/.claude/mcp.json; the first scope that holds it wins, and `server list` shows which. A
+    /// server of a .mcp.json file starts only after `server approve`. When specified, all other
+    /// server configuration options are rejected as conflicting arguments. An entry holds
+    /// "command", "args" and "env", or "type": "http" with "url" and "headers";
+    /// "requirePostQuantum" is read from ~/.claude/mcp.json and from registrations alike.
     #[arg(long = "from-config", conflicts_with_all = ["server", "args", "env", "cwd", "http", "sse", "headers", "require_post_quantum", "connect_timeout_secs", "discover_timeout_secs"])]
     from_config: Option<String>,
 
@@ -360,9 +364,9 @@ impl TryFrom<ServerFlags> for ServerSource {
 pub enum Commands {
     /// Introspect an MCP server and display its capabilities.
     ///
-    /// Connects to the server, lists its tools and shows what it can do. Name the server by its
-    /// entry in ~/.claude/mcp.json (`--from-config`, recommended), or by a command, `--http` or
-    /// `--sse`.
+    /// Connects to the server, lists its tools and shows what it can do. Name a configured
+    /// server (`--from-config`, recommended: a Claude Code registration or an entry in
+    /// ~/.claude/mcp.json), or give a command, `--http` or `--sse`.
     #[command(after_long_help = "Examples:\n  \
         mcp-execution-cli introspect --from-config github\n  \
         mcp-execution-cli introspect --from-config github --detailed\n  \
@@ -382,7 +386,7 @@ pub enum Commands {
     /// Generate Claude Code skill file from a generated server package.
     ///
     /// Scans the generated TypeScript files and creates an instruction skill (SKILL.md) for Claude
-    /// Code. The `mcp-execution` MCP server can do the same with a model summarizing the tool
+    /// Code. The `mcp-execution-server` MCP server can do the same with a model summarizing the tool
     /// descriptions, which gives a shorter skill.
     #[command(after_long_help = "Examples:\n  \
         mcp-execution-cli skill --server github\n  \
@@ -443,9 +447,9 @@ pub enum Commands {
 
     /// Generate a typed TypeScript package from an MCP server.
     ///
-    /// Introspects the server and writes one TypeScript file per tool. Name the server by its
-    /// entry in ~/.claude/mcp.json (`--from-config`, recommended), or by a command, `--http` or
-    /// `--sse`.
+    /// Introspects the server and writes one TypeScript file per tool. Name a configured
+    /// server (`--from-config`, recommended: a Claude Code registration or an entry in
+    /// ~/.claude/mcp.json), or give a command, `--http` or `--sse`.
     #[command(after_long_help = "Examples:\n  \
         mcp-execution-cli generate --from-config github\n  \
         mcp-execution-cli generate docker --arg=run --arg=-i --arg=--rm --arg=ghcr.io/github/github-mcp-server --env=GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx --name=github\n  \
@@ -484,7 +488,8 @@ pub enum Commands {
 
     /// Manage MCP server connections.
     ///
-    /// List, validate, and manage configured MCP servers.
+    /// List, validate and approve the MCP servers registered in Claude Code (local, project and
+    /// user scope) and in ~/.claude/mcp.json.
     Server {
         /// Server management action
         #[command(subcommand)]

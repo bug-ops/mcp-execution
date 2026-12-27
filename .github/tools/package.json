@@ -3,6 +3,7 @@
   "private": true,
   "description": "Tools CI installs with npm ci; Dependabot updates the versions.",
   "devDependencies": {
+    "ajv": "8.20.0",
     "typescript": "7.0.2"
   }
 }

@@ -1,10 +1,12 @@
 //! Common utilities shared across CLI commands.
 //!
-//! Provides shared functionality for building server configurations from CLI arguments
-//! and loading MCP server definitions from `~/.claude/mcp.json`.
+//! Provides shared functionality for building server configurations from CLI arguments and
+//! for the server a command was given, by name or by flags. Names are resolved by the
+//! [`registry`](crate::registry).
 
-use crate::formatters::escape_error_text;
-use anyhow::{Context, Result, anyhow};
+use crate::registry::entry::{McpTransport, builder_for_transport};
+use crate::registry::{LaunchableEntry, ServerRegistry, WrittenDefinition};
+use anyhow::{Context, Result};
 use mcp_execution_core::helper_protocol::RUN_MARKER_ENV;
 use mcp_execution_core::metadata::{
     METADATA_FILE_NAME, MetadataReadError, ServerMetadata, read_server_metadata,
@@ -12,505 +14,23 @@ use mcp_execution_core::metadata::{
 };
 use mcp_execution_core::provenance::DefinitionFingerprint;
 use mcp_execution_core::{
-    Error as CoreError, HomeDir, KeyExchangePolicy, REDACTED_PLACEHOLDER, RedactedItems,
-    RedactedMapValues, RedactedUrl, ServerConfig, ServerConfigBuilder, ServerId, ServerIdSlugError,
-    ServerSlug, sanitize_path_for_error,
+    Error as CoreError, HomeDir, KeyExchangePolicy, RedactedItems, RedactedUrl, ServerConfig,
+    ServerId, ServerIdSlugError, ServerSlug, sanitize_path_for_error,
 };
 pub use mcp_execution_core::{ServersDir, SkillsDir};
 use mcp_execution_skill::MAX_SERVER_ID_LENGTH;
-use serde::Deserialize;
-use serde_json::Value;
-use serde_json::error::Category;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::debug;
 use url::Url;
 
 /// Fallback slug used when a URL sanitizes down to nothing (e.g. no host).
 const FALLBACK_SERVER_ID_SLUG: &str = "http-server";
 
-/// MCP configuration file structure (`~/.claude/mcp.json`).
-///
-/// The `mcp_servers` field defaults to an empty map so that an absent file or
-/// a file containing only `{}` does not produce a deserialization error.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpConfig {
-    /// Map of server name → server configuration entry, ordered by name.
-    #[serde(default, deserialize_with = "deserialize_entries")]
-    pub mcp_servers: BTreeMap<String, ConfigEntry>,
-}
-
-/// One `mcp.json` entry: usable, or the reason this tool cannot use it.
-///
-/// The file is shared with other MCP clients, so an unsupported entry must not
-/// make the other entries unusable.
-pub type ConfigEntry = std::result::Result<McpServerEntry, UnsupportedEntry>;
-
-/// Why an `mcp.json` entry cannot be used by this tool.
-///
-/// No variant holds a value from the entry other than a short transport name or
-/// a known field name, so it is safe to print.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnsupportedEntry {
-    /// The entry is not a JSON object.
-    NotAnObject,
-    /// `type` is not `stdio`, `http` or `sse`; holds it when it is a short identifier.
-    Transport(Option<String>),
-    /// A known field holds a value of the wrong JSON type.
-    MistypedField(Option<String>),
-    /// The fields do not form a valid transport.
-    InvalidShape(String),
-}
-
-impl fmt::Display for UnsupportedEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotAnObject => f.write_str("entry is not a JSON object"),
-            Self::Transport(Some(tag)) => write!(f, "unsupported transport type \"{tag}\""),
-            Self::Transport(None) => f.write_str("unsupported transport type"),
-            Self::MistypedField(Some(field)) => {
-                write!(f, "field \"{field}\" has a value of the wrong type")
-            }
-            Self::MistypedField(None) => f.write_str("a field has a value of the wrong type"),
-            Self::InvalidShape(message) => f.write_str(message),
-        }
-    }
-}
-
-fn deserialize_entries<'de, D>(
-    deserializer: D,
-) -> std::result::Result<BTreeMap<String, ConfigEntry>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let entries = BTreeMap::<String, Value>::deserialize(deserializer)?;
-    Ok(entries
-        .into_iter()
-        .map(|(name, value)| (name, parse_entry(&value)))
-        .collect())
-}
-
-/// Parses one entry without ever repeating its values: serde's own type errors quote them.
-fn parse_entry(value: &Value) -> ConfigEntry {
-    let Some(fields) = value.as_object() else {
-        return Err(UnsupportedEntry::NotAnObject);
-    };
-    if let Some(tag) = fields.get("type")
-        && Option::<TransportTag>::deserialize(tag).is_err()
-    {
-        let printable = tag.as_str().filter(|tag| {
-            tag.len() <= 32
-                && tag
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        });
-        return Err(UnsupportedEntry::Transport(printable.map(str::to_string)));
-    }
-    let raw = RawMcpServerEntry::deserialize(value)
-        .map_err(|_| UnsupportedEntry::MistypedField(mistyped_field(fields)))?;
-    McpServerEntry::try_from(raw).map_err(UnsupportedEntry::InvalidShape)
-}
-
-/// Finds the field that fails on its own. Unknown fields accept any value, so
-/// only a known field name can be returned.
-fn mistyped_field(fields: &serde_json::Map<String, Value>) -> Option<String> {
-    fields.iter().find_map(|(key, value)| {
-        let single = Value::Object(std::iter::once((key.clone(), value.clone())).collect());
-        RawMcpServerEntry::deserialize(&single)
-            .is_err()
-            .then(|| key.clone())
-    })
-}
-
-/// Canonical in-crate representation of an MCP server's transport.
-///
-/// This is the single source of truth for "stdio vs http vs sse", shared by
-/// both the `mcp.json` config path ([`McpServerEntry`]) and the CLI-flag path
-/// ([`TransportArgs`] converts into this via `TryFrom`).
-#[derive(Clone)]
-pub enum McpTransport {
-    /// Stdio transport: spawn a subprocess and speak MCP over stdin/stdout.
-    Stdio {
-        /// Command to execute (binary name or absolute path).
-        command: String,
-        /// Arguments to pass to the command.
-        args: Vec<String>,
-        /// Environment variables for the server process.
-        env: HashMap<String, String>,
-        /// Working directory for the server process.
-        cwd: Option<PathBuf>,
-    },
-    /// Streamable HTTP transport.
-    Http {
-        /// Server endpoint URL.
-        url: String,
-        /// HTTP headers sent with every request (e.g. `Authorization`).
-        headers: HashMap<String, String>,
-        /// Which TLS key exchange the connection accepts.
-        key_exchange: KeyExchangePolicy,
-    },
-    /// Server-Sent Events transport.
-    Sse {
-        /// Server endpoint URL.
-        url: String,
-        /// HTTP headers sent with every request (e.g. `Authorization`).
-        headers: HashMap<String, String>,
-        /// Which TLS key exchange the connection accepts.
-        key_exchange: KeyExchangePolicy,
-    },
-}
-
-impl fmt::Debug for McpTransport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Stdio {
-                command,
-                args,
-                env,
-                cwd,
-            } => f
-                .debug_struct("Stdio")
-                .field("command", &sanitize_path_for_error(Path::new(command)))
-                .field("args", &RedactedItems(args))
-                .field("env", &RedactedMapValues(env))
-                .field("cwd", &cwd.as_deref().map(sanitize_path_for_error))
-                .finish(),
-            Self::Http {
-                url,
-                headers,
-                key_exchange,
-            } => f
-                .debug_struct("Http")
-                .field("url", &RedactedUrl(url))
-                .field("headers", &RedactedMapValues(headers))
-                .field("key_exchange", key_exchange)
-                .finish(),
-            Self::Sse {
-                url,
-                headers,
-                key_exchange,
-            } => f
-                .debug_struct("Sse")
-                .field("url", &RedactedUrl(url))
-                .field("headers", &RedactedMapValues(headers))
-                .field("key_exchange", key_exchange)
-                .finish(),
-        }
-    }
-}
-
-/// Individual MCP server configuration entry from `mcp.json`.
-#[derive(Debug, Clone)]
-pub struct McpServerEntry {
-    /// The server's transport and its transport-specific settings.
-    pub transport: McpTransport,
-    /// Connection (handshake) timeout in seconds, overriding the 30-second
-    /// default when set. JSON key: `connectTimeoutSecs`.
-    pub connect_timeout_secs: Option<u64>,
-    /// Tool discovery timeout in seconds, overriding the 30-second default
-    /// when set. JSON key: `discoverTimeoutSecs`.
-    pub discover_timeout_secs: Option<u64>,
-}
-
-/// Discriminant for the optional `"type"` field in an `mcp.json` server entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum TransportTag {
-    Stdio,
-    Http,
-    Sse,
-}
-
-impl TransportTag {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stdio => "stdio",
-            Self::Http => "http",
-            Self::Sse => "sse",
-        }
-    }
-}
-
-/// The policy that `--require-post-quantum` and the `requirePostQuantum` key stand for.
-#[must_use]
-pub const fn key_exchange_policy(require_post_quantum: bool) -> KeyExchangePolicy {
-    if require_post_quantum {
-        KeyExchangePolicy::RequireHybrid
-    } else {
-        KeyExchangePolicy::PreferHybrid
-    }
-}
-
-/// Whether `key` spells `requirePostQuantum` differently in case, `_` or `-` only.
-fn misspells_require_post_quantum(key: &str) -> bool {
-    key.chars()
-        .filter(|c| !matches!(c, '_' | '-'))
-        .map(|c| c.to_ascii_lowercase())
-        .eq("requirepostquantum".chars())
-}
-
-/// Flat, all-optional serde landing zone for a raw `mcp.json` server entry.
-///
-/// Every field is optional so that stdio, http, and sse shapes can share one
-/// deserialization pass; `parse_entry` converts this into a [`McpServerEntry`]
-/// via `TryFrom` and raises precise, field-naming errors for
-/// cross-field violations that a derived `Deserialize` can't express (e.g.
-/// "http entries must not set `command`"). Unknown keys land in `extra`
-/// rather than hard-failing, since `~/.claude/mcp.json` is shared with other
-/// MCP clients that store keys this project doesn't model (`disabled`,
-/// `alwaysAllow`, ...).
-///
-/// This is a raw landing zone for the same `mcp.json` data [`McpTransport`]
-/// carries, so its hand-written [`Debug`] impl applies the identical
-/// redaction: `command`/`cwd` sanitized, `args` redacted wholesale, `url`
-/// stripped of userinfo/query, `env`/`headers` values redacted (keys kept),
-/// and `extra` values redacted (keys kept) since they are arbitrary JSON
-/// this project has not validated.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", rename = "McpServerEntry")]
-struct RawMcpServerEntry {
-    #[serde(rename = "type")]
-    transport_type: Option<TransportTag>,
-    command: Option<String>,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-    cwd: Option<String>,
-    url: Option<String>,
-    #[serde(default)]
-    headers: HashMap<String, String>,
-    #[serde(default)]
-    require_post_quantum: bool,
-    connect_timeout_secs: Option<u64>,
-    discover_timeout_secs: Option<u64>,
-    #[serde(flatten)]
-    extra: HashMap<String, Value>,
-}
-
-/// Debug-formats an `extra`-style unknown-fields map with keys visible and
-/// every value replaced by [`REDACTED_PLACEHOLDER`].
-///
-/// `extra` holds arbitrary JSON from a shared `mcp.json` this project
-/// doesn't validate — treated as secret-shaped for the same reason
-/// [`RedactedMapValues`] treats `env`/`headers` values that way.
-struct RedactedExtra<'a>(&'a HashMap<String, Value>);
-
-impl fmt::Debug for RedactedExtra<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map()
-            .entries(self.0.keys().map(|key| (key, REDACTED_PLACEHOLDER)))
-            .finish()
-    }
-}
-
-impl fmt::Debug for RawMcpServerEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RawMcpServerEntry")
-            .field("transport_type", &self.transport_type)
-            .field(
-                "command",
-                &self
-                    .command
-                    .as_deref()
-                    .map(|command| sanitize_path_for_error(Path::new(command))),
-            )
-            .field("args", &RedactedItems(&self.args))
-            .field("env", &RedactedMapValues(&self.env))
-            .field(
-                "cwd",
-                &self
-                    .cwd
-                    .as_deref()
-                    .map(|cwd| sanitize_path_for_error(Path::new(cwd))),
-            )
-            .field("url", &self.url.as_deref().map(RedactedUrl))
-            .field("headers", &RedactedMapValues(&self.headers))
-            .field("require_post_quantum", &self.require_post_quantum)
-            .field("connect_timeout_secs", &self.connect_timeout_secs)
-            .field("discover_timeout_secs", &self.discover_timeout_secs)
-            .field("extra", &RedactedExtra(&self.extra))
-            .finish()
-    }
-}
-
-/// Resolves the `url`/`command` pair for an http-like (`http` or `sse`)
-/// transport tag, rejecting a `command` field and requiring `url`.
-fn http_like_transport(
-    tag_name: &str,
-    command: Option<&str>,
-    url: Option<String>,
-    headers: HashMap<String, String>,
-) -> Result<(String, HashMap<String, String>), String> {
-    if command.is_some() {
-        return Err(format!("{tag_name} server entry must not set \"command\""));
-    }
-    let url = url.ok_or_else(|| format!("{tag_name} server entry requires \"url\""))?;
-    Ok((url, headers))
-}
-
-impl TryFrom<RawMcpServerEntry> for McpServerEntry {
-    type Error = String;
-
-    fn try_from(raw: RawMcpServerEntry) -> Result<Self, Self::Error> {
-        // Ignoring it, as other unknown keys are, would silently allow a classical key exchange.
-        if raw
-            .extra
-            .keys()
-            .any(|key| misspells_require_post_quantum(key))
-        {
-            return Err(
-                "server entry misspells \"requirePostQuantum\" (check case, \"_\" and \"-\")"
-                    .to_string(),
-            );
-        }
-        if !raw.extra.is_empty() {
-            let mut keys: Vec<&str> = raw.extra.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            warn!(
-                "mcp.json server entry has unrecognized field(s), ignoring: {}",
-                keys.join(", ")
-            );
-        }
-
-        let tag = match raw.transport_type {
-            Some(tag) => tag,
-            None if raw.command.is_some() => TransportTag::Stdio,
-            None if raw.url.is_some() => TransportTag::Http,
-            None => {
-                return Err(
-                    "server entry must set either \"command\" (stdio) or \"type\" and \"url\" \
-                     (http/sse)"
-                        .to_string(),
-                );
-            }
-        };
-
-        let transport = match tag {
-            TransportTag::Stdio => {
-                if raw.url.is_some() {
-                    return Err("stdio server entry must not set \"url\"".to_string());
-                }
-                if raw.require_post_quantum {
-                    return Err(
-                        "stdio server entry must not set \"requirePostQuantum\"".to_string()
-                    );
-                }
-                let command = raw
-                    .command
-                    .ok_or_else(|| "stdio server entry requires \"command\"".to_string())?;
-                McpTransport::Stdio {
-                    command,
-                    args: raw.args,
-                    env: raw.env,
-                    cwd: raw.cwd.map(PathBuf::from),
-                }
-            }
-            TransportTag::Http => {
-                let (url, headers) = http_like_transport(
-                    tag.as_str(),
-                    raw.command.as_deref(),
-                    raw.url,
-                    raw.headers,
-                )?;
-                McpTransport::Http {
-                    url,
-                    headers,
-                    key_exchange: key_exchange_policy(raw.require_post_quantum),
-                }
-            }
-            TransportTag::Sse => {
-                let (url, headers) = http_like_transport(
-                    tag.as_str(),
-                    raw.command.as_deref(),
-                    raw.url,
-                    raw.headers,
-                )?;
-                McpTransport::Sse {
-                    url,
-                    headers,
-                    key_exchange: key_exchange_policy(raw.require_post_quantum),
-                }
-            }
-        };
-
-        Ok(Self {
-            transport,
-            connect_timeout_secs: raw.connect_timeout_secs,
-            discover_timeout_secs: raw.discover_timeout_secs,
-        })
-    }
-}
-
-/// serde's type errors quote values from the file, so those report only the position; its
-/// syntax errors are fixed strings.
-fn parse_error(error: serde_json::Error) -> anyhow::Error {
-    let cause = if error.classify() == Category::Data {
-        anyhow!(
-            "unexpected value type at line {} column {}",
-            error.line(),
-            error.column()
-        )
-    } else {
-        anyhow::Error::new(error)
-    };
-    cause.context("failed to parse MCP config JSON")
-}
-
-/// One command can load `mcp.json` more than once.
-static WARN_UNSUPPORTED: Once = Once::new();
-
-/// Loads MCP configuration from the given path.
-///
-/// This is the primary, testable entry point. [`load_mcp_config`] is a thin
-/// wrapper that resolves the default `~/.claude/mcp.json` location.
-///
-/// # Errors
-///
-/// Returns an error if the file cannot be read or the JSON is malformed. An
-/// unsupported entry is not an error: it is kept as [`ConfigEntry`]'s `Err` case and
-/// logged by the first load of the process.
-fn load_mcp_config_from(path: &Path) -> Result<McpConfig> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read MCP config from {}", path.display()))?;
-
-    let config: McpConfig = serde_json::from_str(&content).map_err(parse_error)?;
-    WARN_UNSUPPORTED.call_once(|| {
-        for (name, entry) in &config.mcp_servers {
-            if let Err(reason) = entry {
-                warn!(
-                    "skipping unsupported server '{}' in mcp.json: {reason}",
-                    escape_error_text(name)
-                );
-            }
-        }
-    });
-    Ok(config)
-}
-
-/// Loads MCP configuration from `~/.claude/mcp.json`.
-///
-/// Delegates to [`load_mcp_config_from`] after resolving the default path.
-///
-/// `pub(crate)` (rather than private) so callers that must distinguish "config file itself is
-/// missing/malformed" from "the config loaded but doesn't have this server" — `server
-/// validate` (#479) — can call this and [`lookup_server_entry`] separately instead of treating
-/// both failure modes as the same generic error the way [`get_mcp_server_entry`] does.
-///
-/// # Errors
-///
-/// Returns an error if the home directory cannot be determined, the file
-/// cannot be read, or the JSON is malformed.
-pub fn load_mcp_config() -> Result<McpConfig> {
-    load_mcp_config_from(&mcp_config_path()?)
-}
-
-/// Path of `~/.claude/mcp.json`, the one place every command looks for the MCP configuration.
+/// Path of `~/.claude/mcp.json`, the configuration file of this project.
 ///
 /// # Errors
 ///
@@ -533,234 +53,6 @@ pub fn mcp_config_path() -> Result<PathBuf> {
 pub fn mcp_config_exists(path: &Path) -> Result<bool> {
     path.try_exists()
         .with_context(|| format!("failed to read MCP config from {}", path.display()))
-}
-
-/// Lists all servers defined in the given `mcp.json` file, ordered by name.
-///
-/// Returns an empty list when the file does not exist — the primary testable
-/// entry point for the "fresh machine" code path (no config file yet).
-///
-/// # Errors
-///
-/// Returns an error if the path cannot be inspected, or the file cannot be read or parsed.
-fn list_mcp_servers_from(path: &Path) -> Result<Vec<(String, ConfigEntry)>> {
-    if !mcp_config_exists(path)? {
-        return Ok(Vec::new());
-    }
-    let config = load_mcp_config_from(path)?;
-    Ok(config.mcp_servers.into_iter().collect())
-}
-
-/// Lists all servers defined in `~/.claude/mcp.json`.
-///
-/// Returns an empty list when the config file does not exist so that
-/// `server list` shows a clear empty result rather than hard-failing.
-///
-/// Delegates to [`list_mcp_servers_from`] after resolving the default path.
-///
-/// Callers may print an entry's `transport` field directly:
-/// [`McpTransport`]'s `Debug` impl redacts `headers`/`env` values (keeping
-/// keys), so doing so can never leak a secret read from `mcp.json`.
-///
-/// # Errors
-///
-/// Returns an error if the home directory cannot be determined, or the config
-/// file exists but cannot be read or parsed.
-pub fn list_mcp_servers() -> Result<Vec<(String, ConfigEntry)>> {
-    list_mcp_servers_from(&mcp_config_path()?)
-}
-
-/// Retrieves a named server from `~/.claude/mcp.json`.
-///
-/// # Arguments
-///
-/// * `name` - Server name as defined under `mcpServers` in `mcp.json`
-///
-/// # Returns
-///
-/// A tuple of `(ServerId, ServerConfig, McpServerEntry)`:
-/// - [`ServerId`] — typed server identifier
-/// - [`ServerConfig`] — ready-to-use connection config for `Introspector`
-/// - [`McpServerEntry`] — raw entry for display purposes
-///
-/// # Errors
-///
-/// Returns an error if the config file is missing, malformed, the named
-/// server is not present, or the entry fails [`build_core_config`]'s
-/// security validation. Callers that must distinguish "entry absent" from
-/// "entry present but invalid" (e.g. to route the latter through a
-/// format-aware error path instead of a raw `Err`) should call
-/// [`get_mcp_server_entry`] and [`build_core_config`] separately instead.
-///
-/// Deliberately does *not* validate `name` against
-/// [`validate_server_id`](mcp_execution_skill::validate_server_id): this
-/// function is shared by `introspect` and `server list`/`server show`, which
-/// have no need for `name` to be a filesystem-safe slug — only `generate`
-/// turns it into a directory name, so that check lives at `generate`'s own
-/// sink (`resolve_server_dir_name`) instead. Enforcing the stricter
-/// `[a-z0-9-]` charset here would hard-fail `introspect --from-config` for
-/// entirely legitimate `mcp.json` keys that aren't already in that charset
-/// (e.g. `claude_ai_Gmail`). [`ServerId::new`]'s own baseline invariants
-/// (non-empty, no `..`/path separator, and — since issue #433 — every
-/// character UTS #39 `Identifier_Status=Allowed`) still apply
-/// unconditionally, since they're enforced at construction rather than
-/// being opt-in. An `mcp.json` key containing a character outside that
-/// Unicode-identifier-safe set (e.g. a space) is no longer usable as a
-/// `ServerId` at all, and this function surfaces that as an ordinary
-/// `ServerId::new` error rather than a silent pass-through.
-pub fn get_mcp_server(name: &str) -> Result<(ServerId, ServerConfig, McpServerEntry)> {
-    let (server_id, entry) = get_mcp_server_entry(name)?;
-    let server_config = build_core_config(&entry)?;
-    Ok((server_id, server_config, entry))
-}
-
-/// Looks up a named server's raw [`McpServerEntry`] in `~/.claude/mcp.json`, without running
-/// `build_core_config`'s security validation.
-///
-/// Split out from `get_mcp_server` so callers whose own error handling depends on knowing
-/// whether the entry is present at all — regardless of whether it would later pass validation —
-/// can perform that check first. `server info`/`server validate` need this: previously, calling
-/// `get_mcp_server` made an entry present but failing URL-scheme (or other) validation
-/// indistinguishable from an entry that does not exist at all, since both surfaced through the
-/// same `with_context` "not found" wrapping.
-///
-/// # Errors
-///
-/// Returns an error if the config file is missing or malformed, or the named server is not
-/// present.
-pub fn get_mcp_server_entry(name: &str) -> Result<(ServerId, McpServerEntry)> {
-    let config = load_mcp_config()?;
-    lookup_server_entry(&config, name)
-}
-
-/// Looks up `name` within an already-loaded [`McpConfig`], returning its [`ServerId`] and entry.
-///
-/// Split out from [`get_mcp_server_entry`] so callers that need "config file itself is
-/// missing/malformed" and "the config loaded but doesn't have this server" to produce distinct
-/// messages — `server validate` (#479) — can call [`load_mcp_config`] and this function
-/// separately instead of collapsing both failure modes into one generic error.
-///
-/// # Errors
-///
-/// Returns an error if the named server is not present in `config`, its entry is unsupported, or
-/// its name is not a valid [`ServerId`].
-pub fn lookup_server_entry(config: &McpConfig, name: &str) -> Result<(ServerId, McpServerEntry)> {
-    let entry = config
-        .mcp_servers
-        .get(name)
-        .with_context(|| {
-            format!(
-                "server '{name}' not found in ~/.claude/mcp.json\n\
-                 Hint: ensure the server is defined in ~/.claude/mcp.json under \"mcpServers\""
-            )
-        })?
-        .clone()
-        .map_err(|reason| {
-            anyhow::anyhow!("server '{name}' in ~/.claude/mcp.json is not supported: {reason}")
-        })?;
-
-    let server_id = ServerId::new(name).with_context(|| {
-        format!("server '{name}' in ~/.claude/mcp.json is not a valid server id")
-    })?;
-    Ok((server_id, entry))
-}
-
-/// Loads server configuration from `~/.claude/mcp.json` by server name.
-///
-/// Convenience wrapper around the crate-internal server lookup that drops
-/// the raw entry.
-///
-/// # Arguments
-///
-/// * `name` - Server name from `mcp.json` (e.g., `"github"`)
-///
-/// # Errors
-///
-/// Returns an error if the config file is missing, malformed, or the server
-/// name is not present.
-pub fn load_server_from_config(name: &str) -> Result<(ServerId, ServerConfig)> {
-    let (id, config, _) = get_mcp_server(name)?;
-    Ok((id, config))
-}
-
-/// Applies transport-specific settings onto a fresh [`ServerConfig`] builder.
-///
-/// The single place where [`ServerConfig::builder()`] is invoked; both the
-/// `mcp.json` path ([`build_core_config`]) and the CLI-flag path
-/// ([`build_server_config`]) funnel through this.
-fn builder_for_transport(transport: McpTransport) -> ServerConfigBuilder {
-    match transport {
-        McpTransport::Stdio {
-            command,
-            args,
-            env,
-            cwd,
-        } => {
-            let mut builder = ServerConfig::builder().command(command);
-            if !args.is_empty() {
-                builder = builder.args(args);
-            }
-            for (key, value) in env {
-                builder = builder.env(key, value);
-            }
-            if let Some(dir) = cwd {
-                builder = builder.cwd(dir);
-            }
-            builder
-        }
-        McpTransport::Http {
-            url,
-            headers,
-            key_exchange,
-        } => {
-            let mut builder = ServerConfig::builder()
-                .http_transport(url)
-                .key_exchange(key_exchange);
-            for (key, value) in headers {
-                builder = builder.header(key, value);
-            }
-            builder
-        }
-        McpTransport::Sse {
-            url,
-            headers,
-            key_exchange,
-        } => {
-            let mut builder = ServerConfig::builder()
-                .sse_transport(url)
-                .key_exchange(key_exchange);
-            for (key, value) in headers {
-                builder = builder.header(key, value);
-            }
-            builder
-        }
-    }
-}
-
-/// Builds a core [`ServerConfig`] from an [`McpServerEntry`].
-///
-/// `pub(crate)` rather than private: `commands::server`'s `list_servers` also
-/// needs it, to build the same `(ServerId, ServerConfig)` pair
-/// [`get_mcp_server`] builds internally, without re-reading `mcp.json` for
-/// every entry it already has in hand.
-///
-/// # Errors
-///
-/// Returns an error if the entry fails [`ServerConfigBuilder::build`]'s
-/// security validation (e.g. a shell metacharacter or forbidden environment
-/// variable in a hand-edited `mcp.json`).
-pub fn build_core_config(entry: &McpServerEntry) -> Result<ServerConfig> {
-    let mut builder = builder_for_transport(entry.transport.clone());
-
-    if let Some(secs) = entry.connect_timeout_secs {
-        builder = builder.connect_timeout(Duration::from_secs(secs));
-    }
-
-    if let Some(secs) = entry.discover_timeout_secs {
-        builder = builder.discover_timeout(Duration::from_secs(secs));
-    }
-
-    Ok(builder.build()?)
 }
 
 /// Parses repeated `--env`/`--header` arguments, refusing a name given twice.
@@ -1010,9 +302,9 @@ pub fn build_server_config(
 /// those live on the `Flags` arm only).
 #[derive(Debug, Clone)]
 pub enum ServerSource {
-    /// Load server configuration from `~/.claude/mcp.json` by name.
+    /// Load the configured server of this name.
     Config {
-        /// Server name as defined under `mcpServers` in `mcp.json`.
+        /// Server name as `server list` shows it.
         name: String,
     },
     /// Build server configuration directly from CLI transport flags.
@@ -1026,15 +318,19 @@ pub enum ServerSource {
     },
 }
 
-/// A server selected by name or by flags, with the digest of its definition.
+/// A server selected by name or by flags, with the digests of its definition.
 ///
-/// The digest is computed from the configuration when the value is made and neither can be
-/// changed afterwards, so the two always describe the same definition.
+/// The digests are computed when the value is made and nothing can be changed afterwards, so
+/// they always describe what [`config`](Self::config) starts.
 #[derive(Debug, Clone)]
 pub struct ResolvedServer {
     id: ServerId,
     config: ServerConfig,
+    written: WrittenDefinition,
     definition: DefinitionFingerprint,
+    expanded: DefinitionFingerprint,
+    origin: String,
+    accepts_unrecorded: bool,
 }
 
 /// Where the generated package being checked lives, for the `generate` command a refusal prints.
@@ -1049,15 +345,41 @@ pub enum PackageDirectory<'a> {
 }
 
 impl ResolvedServer {
-    /// Pairs `config` with the digest of its definition.
+    /// Pairs `config`, which nothing expanded, with the digest of its definition.
     #[must_use]
     pub fn new(id: ServerId, config: ServerConfig) -> Self {
-        let definition = DefinitionFingerprint::compute(&config);
+        let written = WrittenDefinition::of_config(&config);
+        let definition = DefinitionFingerprint::compute(&written);
         Self {
             id,
             config,
-            definition,
+            written,
+            definition: definition.clone(),
+            expanded: definition,
+            origin: "~/.claude/mcp.json".to_string(),
+            accepts_unrecorded: true,
         }
+    }
+
+    /// Takes a server the registry made launchable; `origin` names its source in messages.
+    #[must_use]
+    pub fn from_entry(entry: LaunchableEntry, origin: impl FnOnce(&Path) -> String) -> Self {
+        let launch = entry.into_launch();
+        Self {
+            id: launch.id,
+            config: launch.config,
+            definition: DefinitionFingerprint::compute(&launch.written),
+            written: launch.written,
+            expanded: launch.expanded,
+            origin: origin(&launch.source.file),
+            accepts_unrecorded: launch.accepts_unrecorded,
+        }
+    }
+
+    /// The definition as written, the only one a generated package may record.
+    #[must_use]
+    pub const fn written(&self) -> &WrittenDefinition {
+        &self.written
     }
 
     /// The id the server was selected by.
@@ -1080,8 +402,9 @@ impl ResolvedServer {
 
     /// Compares the definition a generated package recorded with this one.
     ///
-    /// `None` is accepted: a package that recorded nothing can only have been made from the one
-    /// named source there is, `mcp.json`.
+    /// The definition as written and as expanded are both accepted. `None` is accepted when the
+    /// name resolves to `mcp.json`, the only named source a package without a record can come
+    /// from, or to a registration that defines it the same way.
     ///
     /// # Errors
     ///
@@ -1092,12 +415,14 @@ impl ResolvedServer {
         recorded: Option<&DefinitionFingerprint>,
         package: PackageDirectory<'_>,
     ) -> std::result::Result<(), CoreError> {
-        if recorded.is_none_or(|recorded| *recorded == self.definition) {
+        let matches = recorded.map_or(self.accepts_unrecorded, |recorded| {
+            *recorded == self.definition || *recorded == self.expanded
+        });
+        if matches {
             return Ok(());
         }
         // A server id holds none of the characters `shell_word` refuses.
-        let name =
-            shell_word(self.id.as_str(), ShellSyntax::HOST).unwrap_or(Cow::Borrowed("<name>"));
+        let name = shell_command_word(self.id.as_str());
         let directory = match package {
             PackageDirectory::Default => String::new(),
             PackageDirectory::Given(dir) => {
@@ -1116,10 +441,9 @@ impl ResolvedServer {
             }
         };
         Err(CoreError::InvalidArgument(format!(
-            "server '{}' in ~/.claude/mcp.json is not defined as it was when its package was \
-             generated; check the definition, then run: \
-             mcp-execution-cli generate --from-config {name}{directory}",
-            self.id
+            "server '{}' in {} is not defined as it was when its package was generated; check \
+             the definition, then run: mcp-execution-cli generate --from-config {name}{directory}",
+            self.id, self.origin
         )))
     }
 }
@@ -1138,6 +462,12 @@ impl ShellSyntax {
     } else {
         Self::Posix
     };
+}
+
+/// `text` as one word of a command for the shell of this host, or `<name>` when no quoting of it
+/// suits that shell.
+pub fn shell_command_word(text: &str) -> Cow<'_, str> {
+    shell_word(text, ShellSyntax::HOST).unwrap_or(Cow::Borrowed("<name>"))
 }
 
 /// `text` as one word of a command for `syntax`, quoted only when it has to be.
@@ -1171,7 +501,7 @@ fn shell_word(text: &str, syntax: ShellSyntax) -> Option<Cow<'_, str>> {
 }
 
 /// Resolves a server's [`ServerId`] and [`ServerConfig`] from an
-/// already-validated [`ServerSource`], either loading `~/.claude/mcp.json`
+/// already-validated [`ServerSource`], either by name through the registry
 /// (`ServerSource::Config`) or building directly from CLI transport flags
 /// (`ServerSource::Flags`).
 ///
@@ -1181,22 +511,29 @@ fn shell_word(text: &str, syntax: ShellSyntax) -> Option<Cow<'_, str>> {
 ///
 /// # Errors
 ///
-/// Returns an error if `source` is `Config` and the named server is missing
-/// from the config file or the file is malformed, or if `source` is `Flags`
-/// and the resulting [`ServerConfig`] fails security validation.
+/// Returns an error if `source` is `Config` and the name is not found or the server must not be
+/// started (see [`ServerRegistry::launch`]), or if `source` is `Flags` and the resulting
+/// [`ServerConfig`] fails security validation.
 pub fn resolve_server_config(source: ServerSource) -> Result<ResolvedServer> {
-    let (id, config) = match source {
+    match source {
         ServerSource::Config { name } => {
-            debug!("Loading server configuration from ~/.claude/mcp.json: {name}");
-            load_server_from_config(&name)?
+            debug!("Resolving configured server: {name}");
+            let registry = ServerRegistry::load()?;
+            let entry = registry.launch(&name)?;
+            Ok(ResolvedServer::from_entry(entry, |file| {
+                registry.display_path(file)
+            }))
         }
         ServerSource::Flags {
             transport,
             connect_timeout_secs,
             discover_timeout_secs,
-        } => build_server_config(transport, connect_timeout_secs, discover_timeout_secs)?,
-    };
-    Ok(ResolvedServer::new(id, config))
+        } => {
+            let (id, config) =
+                build_server_config(transport, connect_timeout_secs, discover_timeout_secs)?;
+            Ok(ResolvedServer::new(id, config))
+        }
+    }
 }
 
 /// Lowercases `input`, collapses every run of characters outside
@@ -1357,6 +694,7 @@ fn metadata_error(error: MetadataReadError, server: &ServerId) -> anyhow::Error 
 
 /// Collects formatted log output in memory for assertions.
 #[cfg(test)]
+#[cfg(unix)]
 pub mod log_capture {
     use std::sync::{Arc, Mutex};
 
@@ -1447,11 +785,11 @@ pub mod home_env {
     /// Variables that name the home directory; set to the redirect target.
     const HOME_VARS: [&str; 2] = ["HOME", "USERPROFILE"];
 
-    /// XDG base-directory overrides; removed so state and config paths follow the redirected home.
-    const XDG_VARS: [&str; 2] = ["XDG_STATE_HOME", "XDG_CONFIG_HOME"];
+    /// Directory overrides; removed so state, config and host paths follow the redirected home.
+    const OVERRIDE_VARS: [&str; 3] = ["XDG_STATE_HOME", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"];
 
     /// Points the home directory (`HOME`, and `USERPROFILE` on Windows) at a directory and clears
-    /// the XDG state/config overrides until dropped, then restores every variable, even on panic.
+    /// the directory overrides until dropped, then restores every variable, even on panic.
     #[derive(Debug)]
     pub struct HomeEnv {
         saved: Vec<(&'static str, Option<OsString>)>,
@@ -1472,7 +810,7 @@ pub mod home_env {
             );
             let saved = HOME_VARS
                 .into_iter()
-                .chain(XDG_VARS)
+                .chain(OVERRIDE_VARS)
                 .map(|name| (name, std::env::var_os(name)))
                 .collect();
             // SAFETY: the assert above guarantees this process runs one test only, and the test
@@ -1482,7 +820,7 @@ pub mod home_env {
                 for name in HOME_VARS {
                     std::env::set_var(name, home);
                 }
-                for name in XDG_VARS {
+                for name in OVERRIDE_VARS {
                     std::env::remove_var(name);
                 }
             }
@@ -1507,12 +845,10 @@ pub mod home_env {
 
 #[cfg(test)]
 mod tests {
-    use super::home_env::HomeEnv;
-    use super::test_isolation::process_per_test;
     use super::*;
+    use crate::registry::entry::key_exchange_policy;
     use mcp_execution_core::Transport;
     use std::assert_matches;
-    use std::io::Write;
 
     fn resolved(id: &str, package: &str) -> ResolvedServer {
         let config = ServerConfig::builder()
@@ -1624,14 +960,6 @@ mod tests {
             Some(CoreError::InvalidArgument(message)) if message.contains("regenerate"));
     }
 
-    /// Creates a temporary mcp.json file for testing.
-    fn create_test_config(content: &str) -> tempfile::NamedTempFile {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(content.as_bytes()).unwrap();
-        file.flush().unwrap();
-        file
-    }
-
     fn stdio_transport(
         command: &str,
         args: Vec<&str>,
@@ -1662,328 +990,6 @@ mod tests {
         }
     }
 
-    fn entry<'a>(config: &'a McpConfig, name: &str) -> &'a McpServerEntry {
-        config.mcp_servers[name]
-            .as_ref()
-            .expect("entry is supported")
-    }
-
-    /// Loads an entry that must be unsupported and returns the printed reason.
-    fn unsupported_reason(entry_json: &str) -> String {
-        let file = create_test_config(&format!(r#"{{"mcpServers": {{"x": {entry_json}}}}}"#));
-        let config = load_mcp_config_from(file.path()).unwrap();
-        config.mcp_servers["x"].as_ref().unwrap_err().to_string()
-    }
-
-    #[test]
-    fn test_load_mcp_config_from_valid() {
-        let json = r#"{"mcpServers": {"github": {"command": "node", "args": ["server.js"]}}}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        assert_eq!(config.mcp_servers.len(), 1);
-        assert!(config.mcp_servers.contains_key("github"));
-    }
-
-    #[test]
-    fn test_load_mcp_config_from_empty_servers() {
-        // mcp_servers defaults to empty map when key is absent
-        let json = r"{}";
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        assert!(config.mcp_servers.is_empty());
-    }
-
-    #[test]
-    fn test_load_mcp_config_from_minimal_server() {
-        // Server with only command (args and env should default), no "type" key
-        let json = r#"{"mcpServers": {"minimal": {"command": "python"}}}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = entry(&config, "minimal");
-        match &entry.transport {
-            McpTransport::Stdio {
-                command, args, env, ..
-            } => {
-                assert_eq!(command, "python");
-                assert_eq!(args, &Vec::<String>::new());
-                assert!(env.is_empty());
-            }
-            other => panic!("expected Stdio transport, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_load_mcp_config_from_multiple_servers() {
-        let json = r#"{
-            "mcpServers": {
-                "server1": {"command": "node", "args": ["s1.js"]},
-                "server2": {"command": "python", "args": ["s2.py"]}
-            }
-        }"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        assert_eq!(config.mcp_servers.len(), 2);
-        assert!(config.mcp_servers.contains_key("server1"));
-        assert!(config.mcp_servers.contains_key("server2"));
-    }
-
-    #[test]
-    fn test_load_mcp_config_from_not_found() {
-        let result = load_mcp_config_from(Path::new("/nonexistent/path/mcp.json"));
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("failed to read"));
-    }
-
-    #[test]
-    fn test_load_mcp_config_from_malformed_json() {
-        let file = create_test_config("not valid json");
-        let result = load_mcp_config_from(file.path());
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("parse MCP config"));
-    }
-
-    #[test]
-    fn unsupported_entries_are_warned_about_once_per_process() {
-        if !process_per_test("unsupported_entries_are_warned_about_once_per_process") {
-            return;
-        }
-        let file = create_test_config(r#"{"mcpServers": {"w": {"type": "ws", "url": "ws://x"}}}"#);
-        let logs = log_capture::LogBuffer::default();
-        let _guard = logs.capture();
-
-        load_mcp_config_from(file.path()).unwrap();
-        load_mcp_config_from(file.path()).unwrap();
-
-        let output = logs.contents();
-        assert_eq!(
-            output.matches("skipping unsupported server 'w'").count(),
-            1,
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn config_parse_errors_report_the_position_and_never_a_value() {
-        for (content, kind) in [
-            (r#"{"mcpServers":"dummy-secret"}"#, "unexpected value type"),
-            (r#""dummy-secret""#, "unexpected value type"),
-            (r#"{"mcpServers": dummy-secret}"#, "expected value"),
-            (r#"{"mcpServers": "#, "EOF while parsing"),
-        ] {
-            let file = create_test_config(content);
-
-            let message = format!("{:#}", load_mcp_config_from(file.path()).unwrap_err());
-
-            assert!(message.contains("parse MCP config"), "{message}");
-            assert!(message.contains(kind), "{message}");
-            assert!(message.contains("at line 1 column"), "{message}");
-            assert!(!message.contains("dummy-secret"), "{message}");
-        }
-    }
-
-    // ── config-load vs. name-lookup error distinction (#479) ──
-
-    #[test]
-    fn test_lookup_server_entry_absent_name_errors_not_found() {
-        let json = r#"{"mcpServers": {"github": {"command": "node"}}}"#;
-        let file = create_test_config(json);
-        let config = load_mcp_config_from(file.path()).unwrap();
-
-        let result = lookup_server_entry(&config, "nonexistent");
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("not found in ~/.claude/mcp.json")
-        );
-    }
-
-    #[test]
-    fn test_config_load_and_lookup_errors_are_distinguishable() {
-        // Regression test for #479: `server validate` used to unconditionally label every
-        // `get_mcp_server_entry` failure as "not found", even when the real problem was that
-        // `~/.claude/mcp.json` itself was missing or malformed. Config-load failures (missing
-        // file, malformed JSON) and a genuinely absent server name must produce distinct,
-        // non-overlapping messages when handled as the two separate steps `load_mcp_config`/
-        // `lookup_server_entry` now allow.
-        let missing = load_mcp_config_from(Path::new("/nonexistent/path/mcp.json"))
-            .unwrap_err()
-            .to_string();
-        assert!(missing.contains("failed to read"));
-        assert!(!missing.contains("not found in ~/.claude/mcp.json"));
-
-        let malformed_file = create_test_config("not valid json");
-        let malformed = load_mcp_config_from(malformed_file.path())
-            .unwrap_err()
-            .to_string();
-        assert!(malformed.contains("parse MCP config"));
-        assert!(!malformed.contains("not found in ~/.claude/mcp.json"));
-
-        let json = r#"{"mcpServers": {"github": {"command": "node"}}}"#;
-        let ok_file = create_test_config(json);
-        let config = load_mcp_config_from(ok_file.path()).unwrap();
-        let not_found = lookup_server_entry(&config, "missing")
-            .unwrap_err()
-            .to_string();
-        assert!(not_found.contains("not found in ~/.claude/mcp.json"));
-        assert!(!not_found.contains("failed to read"));
-        assert!(!not_found.contains("parse MCP config"));
-    }
-
-    // ── mixed stdio/http/sse configs (#210) ──
-
-    #[test]
-    fn test_load_mcp_config_mixed_stdio_http_sse() {
-        let json = r#"{
-            "mcpServers": {
-                "local": {"command": "node", "args": ["server.js"]},
-                "remote-http": {"type": "http", "url": "https://api.example.com/mcp", "headers": {"Authorization": "Bearer x"}},
-                "remote-sse": {"type": "sse", "url": "https://example.com/sse"}
-            }
-        }"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        assert_eq!(config.mcp_servers.len(), 3);
-
-        assert_matches!(
-            entry(&config, "local").transport,
-            McpTransport::Stdio { .. }
-        );
-        assert_matches!(
-            entry(&config, "remote-http").transport,
-            McpTransport::Http { .. }
-        );
-        assert_matches!(
-            entry(&config, "remote-sse").transport,
-            McpTransport::Sse { .. }
-        );
-    }
-
-    #[test]
-    fn test_load_mcp_config_http_entry_type_absent_but_url_present() {
-        // "type" is optional: a bare `url` key alone resolves to Http.
-        let json = r#"{"mcpServers": {"remote": {"url": "https://api.example.com/mcp"}}}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        assert_matches!(
-            entry(&config, "remote").transport,
-            McpTransport::Http { .. }
-        );
-    }
-
-    #[test]
-    fn test_load_mcp_config_http_entry_missing_url_errors_naming_url() {
-        assert!(unsupported_reason(r#"{"type": "http"}"#).contains("url"));
-    }
-
-    #[test]
-    fn test_load_mcp_config_entry_with_neither_command_nor_type_errors() {
-        for json in [r"{}", r#"{"disabled": true}"#] {
-            let reason = unsupported_reason(json);
-            assert!(reason.contains("command"), "{reason}");
-            assert!(reason.contains("url"), "{reason}");
-        }
-    }
-
-    #[test]
-    fn test_load_mcp_config_http_entry_with_command_errors() {
-        let json = r#"{"type": "http", "url": "https://x.com", "command": "node"}"#;
-        assert!(unsupported_reason(json).contains("command"));
-    }
-
-    #[test]
-    fn test_load_mcp_config_stdio_entry_with_url_errors() {
-        let json = r#"{"command": "node", "url": "https://x.com"}"#;
-        assert!(unsupported_reason(json).contains("url"));
-    }
-
-    #[test]
-    fn unsupported_entries_leave_the_other_entries_usable() {
-        let json = r#"{"mcpServers": {
-            "ok": {"command": "echo"},
-            "ws": {"type": "ws", "url": "ws://x"},
-            "streamable": {"type": "streamable-http", "url": "https://x"},
-            "off": {"disabled": true},
-            "text": "nonsense"
-        }}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-
-        assert!(lookup_server_entry(&config, "ok").is_ok());
-        for (name, reason) in [
-            ("ws", "unsupported transport type \"ws\""),
-            (
-                "streamable",
-                "unsupported transport type \"streamable-http\"",
-            ),
-            ("off", "must set either"),
-            ("text", "not a JSON object"),
-        ] {
-            let error = lookup_server_entry(&config, name).unwrap_err().to_string();
-            assert!(error.contains(name), "{error}");
-            assert!(error.contains(reason), "{error}");
-        }
-    }
-
-    #[test]
-    fn unsupported_reason_never_repeats_an_entry_value() {
-        let secret = "sk-verySECRETtoken";
-        for json in [
-            format!(r#"{{"command": "node", "env": "TOKEN={secret}"}}"#),
-            format!(r#"{{"command": "node", "args": "{secret}"}}"#),
-            format!(r#"{{"type": "Bearer {secret}"}}"#),
-            format!(r#""{secret}""#),
-        ] {
-            let reason = unsupported_reason(&json);
-            assert!(!reason.contains(secret), "{reason}");
-        }
-    }
-
-    #[test]
-    fn unsupported_reason_names_the_mistyped_field() {
-        let reason = unsupported_reason(r#"{"command": "node", "args": "x"}"#);
-        assert_eq!(reason, "field \"args\" has a value of the wrong type");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn list_mcp_servers_from_reports_an_uninspectable_path() {
-        let file = create_test_config("{}");
-        let below_a_file = file.path().join("mcp.json");
-
-        let error = list_mcp_servers_from(&below_a_file).unwrap_err();
-
-        assert!(
-            format!("{error:#}").contains(&below_a_file.display().to_string()),
-            "{error:#}"
-        );
-    }
-
-    #[test]
-    fn list_mcp_servers_from_orders_by_name() {
-        let json = r#"{"mcpServers": {
-            "d": {"command": "node"}, "b": {"type": "ws"},
-            "c": {"command": "node"}, "a": {"command": "node"}
-        }}"#;
-        let file = create_test_config(json);
-
-        let names: Vec<String> = list_mcp_servers_from(file.path())
-            .unwrap()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-
-        assert_eq!(names, ["a", "b", "c", "d"]);
-    }
-
     #[test]
     fn repeated_env_or_header_name_is_refused_without_echoing_it() {
         for transport in [
@@ -2004,20 +1010,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_load_mcp_config_unknown_field_still_parses() {
-        // Unrecognized keys (owned by other MCP clients sharing the file,
-        // e.g. Claude Code's "disabled") must warn, not fail the whole file.
-        let json = r#"{"mcpServers": {"github": {"command": "node", "disabled": false, "description": "x"}}}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        assert_matches!(
-            entry(&config, "github").transport,
-            McpTransport::Stdio { .. }
-        );
-    }
-
     /// The key exchange policy of the configuration's http/sse transport.
     fn key_exchange_of(config: &ServerConfig) -> Option<KeyExchangePolicy> {
         if let Transport::Http { key_exchange, .. } | Transport::Sse { key_exchange, .. } =
@@ -2026,30 +1018,6 @@ mod tests {
             Some(*key_exchange)
         } else {
             None
-        }
-    }
-
-    #[test]
-    fn the_mcp_json_key_reaches_the_server_config_of_http_and_sse() {
-        for kind in ["http", "sse"] {
-            for (fields, expected) in [
-                (
-                    r#""requirePostQuantum": true,"#,
-                    KeyExchangePolicy::RequireHybrid,
-                ),
-                (
-                    r#""requirePostQuantum": false,"#,
-                    KeyExchangePolicy::PreferHybrid,
-                ),
-                ("", KeyExchangePolicy::PreferHybrid),
-            ] {
-                let json = format!(r#"{{{fields} "type": "{kind}", "url": "https://h/mcp"}}"#);
-                let entry = parse_entry(&serde_json::from_str(&json).unwrap()).unwrap();
-
-                let config = build_core_config(&entry).unwrap();
-
-                assert_eq!(key_exchange_of(&config), Some(expected), "{json}");
-            }
         }
     }
 
@@ -2067,36 +1035,6 @@ mod tests {
             key_exchange_of(&config),
             Some(KeyExchangePolicy::RequireHybrid)
         );
-    }
-
-    #[test]
-    fn a_required_hybrid_exchange_is_a_stdio_entry_error_only_when_true() {
-        let strict = r#"{"command": "node", "requirePostQuantum": true}"#;
-        assert!(unsupported_reason(strict).contains("requirePostQuantum"));
-
-        let relaxed = r#"{"command": "node", "requirePostQuantum": false}"#;
-        assert!(parse_entry(&serde_json::from_str(relaxed).unwrap()).is_ok());
-    }
-
-    #[test]
-    fn a_misspelled_require_post_quantum_key_makes_the_entry_unsupported() {
-        for key in [
-            "requirePostquantum",
-            "require_post_quantum",
-            "require-post-quantum",
-            "REQUIREPOSTQUANTUM",
-        ] {
-            for entry in [
-                format!(r#"{{"type": "http", "url": "https://x.test/mcp", "{key}": true}}"#),
-                format!(r#"{{"command": "node", "{key}": false}}"#),
-            ] {
-                let reason = unsupported_reason(&entry);
-                assert!(
-                    reason.contains(r#"misspells "requirePostQuantum""#),
-                    "{reason}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -2294,29 +1232,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mcp_server_entry_debug_redacts_via_transport() {
-        // `McpServerEntry` derives `Debug`, so it must inherit the
-        // redaction through `McpTransport`'s custom impl rather than
-        // needing its own.
-        let secret_body = "sk-verySECRETtoken1234567890";
-        let secret = format!("Bearer {secret_body}");
-        let entry = McpServerEntry {
-            transport: McpTransport::Http {
-                url: "https://api.example.com/mcp".to_string(),
-                headers: HashMap::from([("Authorization".to_string(), secret.clone())]),
-                key_exchange: mcp_execution_core::KeyExchangePolicy::default(),
-            },
-            connect_timeout_secs: None,
-            discover_timeout_secs: None,
-        };
-
-        let debug_output = format!("{entry:?}");
-        assert!(debug_output.contains("Authorization"));
-        assert!(!debug_output.contains(&secret));
-        assert!(!debug_output.contains(secret_body));
-    }
-
-    #[test]
     fn test_server_source_debug_redacts_via_transport() {
         // `ServerSource` derives `Debug`, so it must inherit the redaction
         // through `TransportArgs`'s custom impl rather than needing its own —
@@ -2441,34 +1356,6 @@ mod tests {
         let http_debug = format!("{http:?}");
         assert!(!http_debug.contains(secret));
         assert!(http_debug.contains("api.example.com/mcp"));
-    }
-
-    #[test]
-    fn test_raw_mcp_server_entry_debug_redacts_secret_shaped_fields() {
-        let secret = "sk-live-secret";
-        let entry = RawMcpServerEntry {
-            transport_type: Some(TransportTag::Stdio),
-            command: Some("node".to_string()),
-            args: vec!["--api-key".to_string(), secret.to_string()],
-            env: HashMap::from([("GITHUB_TOKEN".to_string(), secret.to_string())]),
-            cwd: None,
-            url: None,
-            headers: HashMap::new(),
-            connect_timeout_secs: None,
-            discover_timeout_secs: None,
-            extra: HashMap::from([(
-                "someUnknownSecret".to_string(),
-                serde_json::Value::String(secret.to_string()),
-            )]),
-            require_post_quantum: false,
-        };
-
-        let debug_output = format!("{entry:?}");
-        assert!(!debug_output.contains(secret));
-        // Keys stay visible for debugging.
-        assert!(debug_output.contains("GITHUB_TOKEN"));
-        assert!(debug_output.contains("someUnknownSecret"));
-        assert!(debug_output.contains("node"));
     }
 
     #[test]
@@ -2797,135 +1684,6 @@ mod tests {
         assert_eq!(config.discover_timeout(), Duration::from_secs(30));
     }
 
-    #[test]
-    fn test_load_server_from_config_not_found() {
-        // Should fail because either config doesn't exist or server not in it
-        let result = load_server_from_config("nonexistent");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_load_mcp_config_no_file() {
-        // Should fail gracefully when config file doesn't exist
-        let result = load_mcp_config_from(Path::new("/nonexistent/mcp.json"));
-
-        if let Err(error) = result {
-            let error = error.to_string();
-            assert!(
-                error.contains("failed to read MCP config"),
-                "Expected config read error, got: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_list_mcp_servers_from_missing_file_returns_empty() {
-        // GAP-1: the primary UX fix for #81 — missing config → empty list, not error.
-        let result = list_mcp_servers_from(Path::new("/nonexistent/path/mcp.json"));
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_list_mcp_servers_from_valid_file() {
-        let json = r#"{"mcpServers": {"github": {"command": "node"}}}"#;
-        let file = create_test_config(json);
-
-        let servers = list_mcp_servers_from(file.path()).unwrap();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].0, "github");
-        assert_matches!(
-            servers[0].1.as_ref().expect("supported").transport,
-            McpTransport::Stdio { ref command, .. } if command == "node");
-    }
-
-    #[test]
-    fn test_list_mcp_servers_from_empty_servers_key() {
-        let json = r#"{"mcpServers": {}}"#;
-        let file = create_test_config(json);
-
-        let servers = list_mcp_servers_from(file.path()).unwrap();
-        assert!(servers.is_empty());
-    }
-
-    #[test]
-    fn test_load_mcp_config_without_timeout_keys_uses_defaults() {
-        let json = r#"{"mcpServers": {"github": {"command": "node"}}}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = entry(&config, "github");
-        assert_eq!(entry.connect_timeout_secs, None);
-        assert_eq!(entry.discover_timeout_secs, None);
-
-        let server_config = build_core_config(entry).unwrap();
-        assert_eq!(server_config.connect_timeout(), Duration::from_secs(30));
-        assert_eq!(server_config.discover_timeout(), Duration::from_secs(30));
-    }
-
-    #[test]
-    fn test_load_mcp_config_with_timeout_keys_reaches_server_config() {
-        let json = r#"{"mcpServers": {"github": {
-            "command": "node",
-            "connectTimeoutSecs": 5,
-            "discoverTimeoutSecs": 90
-        }}}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = entry(&config, "github");
-        assert_eq!(entry.connect_timeout_secs, Some(5));
-        assert_eq!(entry.discover_timeout_secs, Some(90));
-
-        let server_config = build_core_config(entry).unwrap();
-        assert_eq!(server_config.connect_timeout(), Duration::from_secs(5));
-        assert_eq!(server_config.discover_timeout(), Duration::from_secs(90));
-    }
-
-    #[test]
-    fn test_build_core_config_http_entry_reaches_server_config() {
-        // The mcp.json -> ServerConfig path (what #210 is literally about),
-        // as opposed to the CLI-flag path already covered by
-        // `test_build_server_config_http`.
-        let json = r#"{"mcpServers": {"remote": {"type": "http", "url": "https://api.example.com/mcp", "headers": {"Authorization": "Bearer x"}}}}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = entry(&config, "remote");
-
-        let server_config = build_core_config(entry).unwrap();
-        assert_eq!(server_config.url(), Some("https://api.example.com/mcp"));
-        assert_eq!(
-            server_config.headers().get("Authorization"),
-            Some(&"Bearer x".to_string())
-        );
-    }
-
-    #[test]
-    fn test_build_core_config_stdio_cwd_reaches_server_config() {
-        let json = r#"{"mcpServers": {"local": {"command": "node", "cwd": "/tmp/workdir"}}}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        let entry = entry(&config, "local");
-
-        let server_config = build_core_config(entry).unwrap();
-        assert_eq!(server_config.cwd(), Some(&PathBuf::from("/tmp/workdir")));
-    }
-
-    #[test]
-    fn test_load_mcp_config_serde_default_on_missing_mcp_servers() {
-        // When mcp.json has no mcpServers key, should deserialize to empty map
-        let json = r#"{"someOtherKey": "value"}"#;
-        let file = create_test_config(json);
-
-        let config = load_mcp_config_from(file.path()).unwrap();
-        assert!(
-            config.mcp_servers.is_empty(),
-            "missing mcpServers key must produce empty map, not error"
-        );
-    }
-
     // ── derive_server_id_from_url (review S1: raw-URL server ids are unsafe) ──
 
     #[test]
@@ -3177,117 +1935,5 @@ mod tests {
                 id.as_str()
             );
         }
-    }
-
-    /// Regression test for #276: `list_mcp_servers` and `get_mcp_server`
-    /// (both downgraded to `pub(crate)`, losing their `# Examples` doctest)
-    /// were previously only exercised via their `_from`/error-path siblings.
-    /// This exercises the 0-arg wrappers' actual success path — resolving
-    /// `~/.claude/mcp.json` via `HomeDir::from_env()` and returning a populated,
-    /// looked-up entry — which no other test in this crate covered.
-    #[test]
-    fn test_list_and_get_mcp_server_success_via_default_path() {
-        if !process_per_test("test_list_and_get_mcp_server_success_via_default_path") {
-            return;
-        }
-        let temp = tempfile::TempDir::new().unwrap();
-        let claude_dir = temp.path().join(".claude");
-        std::fs::create_dir_all(&claude_dir).unwrap();
-        std::fs::write(
-            claude_dir.join("mcp.json"),
-            r#"{"mcpServers": {"github": {"command": "node", "args": ["server.js"]}}}"#,
-        )
-        .unwrap();
-
-        let home_env = HomeEnv::set(temp.path());
-
-        let list_result = list_mcp_servers();
-        let get_result = get_mcp_server("github");
-
-        drop(home_env);
-
-        let servers = list_result.expect("list_mcp_servers must resolve the default path");
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].0, "github");
-
-        let (id, _config, entry) =
-            get_result.expect("get_mcp_server must find the configured server");
-        assert_eq!(id.as_str(), "github");
-        assert_matches!(
-            entry.transport,
-            McpTransport::Stdio { ref command, .. } if command == "node");
-    }
-
-    /// Regression test for #311 review S4: `get_mcp_server` must accept a
-    /// legitimate `mcp.json` key that isn't already `[a-z0-9-]` (mixed case,
-    /// underscores) — it is shared by `introspect`/`server`, which have no
-    /// need for the id to be a filesystem-safe slug. Only `generate`'s own
-    /// sink (`resolve_server_dir_name` in `generate.rs`) enforces that
-    /// constraint, since only `generate` turns the id into a directory name.
-    #[test]
-    fn test_get_mcp_server_accepts_non_slug_shaped_config_key() {
-        if !process_per_test("test_get_mcp_server_accepts_non_slug_shaped_config_key") {
-            return;
-        }
-        let temp = tempfile::TempDir::new().unwrap();
-        let claude_dir = temp.path().join(".claude");
-        std::fs::create_dir_all(&claude_dir).unwrap();
-        std::fs::write(
-            claude_dir.join("mcp.json"),
-            r#"{"mcpServers": {"claude_ai_Gmail": {"command": "node", "args": ["server.js"]}}}"#,
-        )
-        .unwrap();
-
-        let home_env = HomeEnv::set(temp.path());
-
-        let get_result = get_mcp_server("claude_ai_Gmail");
-
-        drop(home_env);
-
-        let (id, _config, _entry) =
-            get_result.expect("get_mcp_server must not reject a non-slug-shaped mcp.json key");
-        assert_eq!(id.as_str(), "claude_ai_Gmail");
-    }
-
-    /// Regression test for #305/#304: an entry present in `mcp.json` but whose `url` fails
-    /// `build_core_config`'s scheme validation must still be found by `get_mcp_server_entry` —
-    /// distinct from `get_mcp_server`, which eagerly runs that validation and previously made
-    /// this case indistinguishable from a genuinely absent entry to its callers.
-    #[test]
-    fn test_get_mcp_server_entry_finds_entry_that_fails_config_validation() {
-        if !process_per_test("test_get_mcp_server_entry_finds_entry_that_fails_config_validation") {
-            return;
-        }
-        let temp = tempfile::TempDir::new().unwrap();
-        let claude_dir = temp.path().join(".claude");
-        std::fs::create_dir_all(&claude_dir).unwrap();
-        std::fs::write(
-            claude_dir.join("mcp.json"),
-            r#"{"mcpServers": {"badscheme": {"type": "http", "url": "not-a-url"}}}"#,
-        )
-        .unwrap();
-
-        let home_env = HomeEnv::set(temp.path());
-
-        let entry_result = get_mcp_server_entry("badscheme");
-
-        drop(home_env);
-
-        let (id, entry) = entry_result.expect(
-            "get_mcp_server_entry must find the entry even though its url fails validation",
-        );
-        assert_eq!(id.as_str(), "badscheme");
-        let config_err = build_core_config(&entry).expect_err(
-            "the entry's url is expected to fail build_core_config's scheme validation",
-        );
-        // Regression coverage for #304: `validate_command` interpolates this error's `Display`
-        // into its "invalid configuration" message. It must describe the actual validation
-        // failure, not read like the unrelated "not found" message reserved for a genuinely
-        // absent entry.
-        let message = config_err.to_string();
-        assert!(
-            !message.to_lowercase().contains("not found"),
-            "build_core_config's error must not read like a not-found message, got: {message}"
-        );
     }
 }

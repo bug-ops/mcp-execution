@@ -17,6 +17,6 @@ for package in mcp-execution-cli mcp-execution-server; do
   cargo zigbuild --locked --release --target "$target.$glibc" --package "$package"
 done
 
-for binary in mcp-execution-cli mcp-execution; do
+for binary in mcp-execution-cli mcp-execution-server; do
   docker run --rm -v "$PWD/target/$target/release:/release:ro" "$image" "/release/$binary" --version
 done

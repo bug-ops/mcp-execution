@@ -59,6 +59,20 @@ jobs:
             exit 1
           fi
 
+      - name: Check the tag against server.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mismatches="$(jq -r --arg v "${TAG#v}" '
+            (select(.version != $v) | "server.json is version \(.version)"),
+            (.packages[] | select(.version != $v) | "package \(.identifier) is version \(.version)")
+          ' server.json)"
+          if [[ -n "$mismatches" ]]; then
+            echo "::error::tag $TAG does not match server.json"
+            echo "$mismatches"
+            exit 1
+          fi
+
       - name: Check the changelog
         env:
           TAG: ${{ github.ref_name }}
@@ -103,32 +117,32 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             cli_artifact: mcp-execution-cli
-            server_artifact: mcp-execution
+            server_artifact: mcp-execution-server
             asset_suffix: linux-amd64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             cli_artifact: mcp-execution-cli
-            server_artifact: mcp-execution
+            server_artifact: mcp-execution-server
             asset_suffix: linux-arm64
           - os: macos-latest
             target: x86_64-apple-darwin
             cli_artifact: mcp-execution-cli
-            server_artifact: mcp-execution
+            server_artifact: mcp-execution-server
             asset_suffix: macos-amd64
           - os: macos-latest
             target: aarch64-apple-darwin
             cli_artifact: mcp-execution-cli
-            server_artifact: mcp-execution
+            server_artifact: mcp-execution-server
             asset_suffix: macos-arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             cli_artifact: mcp-execution-cli.exe
-            server_artifact: mcp-execution.exe
+            server_artifact: mcp-execution-server.exe
             asset_suffix: windows-amd64
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             cli_artifact: mcp-execution-cli.exe
-            server_artifact: mcp-execution.exe
+            server_artifact: mcp-execution-server.exe
             asset_suffix: windows-arm64
 
     steps:
@@ -186,14 +200,14 @@ jobs:
         run: |
           cd target/${{ matrix.target }}/release
           tar czf ../../../mcp-execution-cli-${{ matrix.asset_suffix }}.tar.gz ${{ matrix.cli_artifact }}
-          tar czf ../../../mcp-execution-${{ matrix.asset_suffix }}.tar.gz ${{ matrix.server_artifact }}
+          tar czf ../../../mcp-execution-server-${{ matrix.asset_suffix }}.tar.gz ${{ matrix.server_artifact }}
 
       - name: Package binaries (Windows)
         if: matrix.os == 'windows-latest'
         run: |
           cd target/${{ matrix.target }}/release
           7z a ../../../mcp-execution-cli-${{ matrix.asset_suffix }}.zip ${{ matrix.cli_artifact }}
-          7z a ../../../mcp-execution-${{ matrix.asset_suffix }}.zip ${{ matrix.server_artifact }}
+          7z a ../../../mcp-execution-server-${{ matrix.asset_suffix }}.zip ${{ matrix.server_artifact }}
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -207,10 +221,10 @@ jobs:
       - name: Upload MCP Server artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mcp-execution-${{ matrix.asset_suffix }}
+          name: mcp-execution-server-${{ matrix.asset_suffix }}
           path: |
-            mcp-execution-${{ matrix.asset_suffix }}.tar.gz
-            mcp-execution-${{ matrix.asset_suffix }}.zip
+            mcp-execution-server-${{ matrix.asset_suffix }}.tar.gz
+            mcp-execution-server-${{ matrix.asset_suffix }}.zip
           retention-days: 10
 
   # Separate from `build` so that no dependency build script runs with an OIDC token.
@@ -267,6 +281,47 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
         run: .github/scripts/publish-crates.sh
+
+  # Nothing depends on this job, so a registry outage does not hold back the GitHub release.
+  # No dependency build script runs here: the job holds an OIDC token.
+  # The registry login is classical cryptography, see #886.
+  publish-registry:
+    name: Publish to the MCP Registry
+    needs: [publish-crates]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write # GitHub OIDC login to the registry
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Dependabot does not update the version and digest.
+      - name: Install mcp-publisher
+        env:
+          VERSION: 1.8.41
+          SHA256: 19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821
+        run: |
+          archive="$RUNNER_TEMP/mcp-publisher.tar.gz"
+          curl -sSfL --retry 3 --max-time 120 -o "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v$VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP" mcp-publisher
+
+      - name: Wait for the crate README on crates.io
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          .github/scripts/wait-crate-readme.sh mcp-execution-server "${TAG#v}" \
+            "$(jq -r .name server.json)"
+
+      # `--skip-existing` lets a re-run pass when the version is already listed.
+      - name: Publish server.json
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish --skip-existing
 
   release:
     name: Create Release

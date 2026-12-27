@@ -7,7 +7,7 @@
 //! - `SaveSkillResult`: Result from saving a skill
 
 use crate::context::skill_field;
-use mcp_execution_core::ServerSlug;
+use mcp_execution_core::{ClaudeDir, HomeDirError, ServerSlug};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -57,6 +57,17 @@ pub const MAX_USE_CASE_HINT_LENGTH: usize = mcp_execution_core::untrusted::MAX_U
 /// `#[schemars(length(max = ..)))]` literal on `GenerateSkillParams::use_case_hints` mirrors
 /// this value for the declared schema.
 pub const MAX_USE_CASE_HINTS: usize = 20;
+
+/// `dir` as text that a skill can hold unchanged in a code span and in a single-quoted shell
+/// argument, or `None` when writing it would change which directory it names.
+fn verbatim_text(dir: &Path) -> Option<String> {
+    dir.to_str()
+        .filter(|text| {
+            !text.contains(['`', '\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'])
+                && skill_field(text) == *text
+        })
+        .map(str::to_string)
+}
 
 /// A custom servers directory that a skill can name verbatim, in a code span and in a
 /// single-quoted shell argument.
@@ -123,12 +134,8 @@ impl ServersDirText {
         if !dir.is_absolute() {
             return Err(ServersDirTextError::NotAbsolute);
         }
-        dir.to_str()
-            .filter(|text| {
-                !text.contains(['`', '\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'])
-                    && skill_field(text) == *text
-            })
-            .map(|text| Self(text.to_string()))
+        verbatim_text(dir)
+            .map(Self)
             .ok_or(ServersDirTextError::NotPlainText)
     }
 
@@ -209,6 +216,142 @@ pub enum ServersDirTextError {
          characters, and free of control characters, single quotes (' or U+2018 to U+201B), \
          backticks, '---' and host placeholders; an '@' a skill host would read as a mention is \
          refused"
+    )]
+    NotPlainText,
+}
+
+/// The Claude configuration directory that a skill names when `CLAUDE_CONFIG_DIR` moves it.
+///
+/// Held to the same rule as [`ServersDirText`]: a path that cannot be written unchanged is
+/// refused, since a skill that fell back to `~/.claude` would name the wrong files.
+///
+/// Serializes as the path string. Deserializing runs [`ClaudeDirText::new`].
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::{ClaudeDirText, ClaudeDirTextError};
+/// use std::path::Path;
+///
+/// let dir = std::env::current_dir().unwrap().join("work claude");
+/// assert_eq!(ClaudeDirText::new(&dir).unwrap().as_str(), dir.to_str().unwrap());
+/// assert_eq!(
+///     ClaudeDirText::new(Path::new("claude")),
+///     Err(ClaudeDirTextError::NotAbsolute)
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct ClaudeDirText(String);
+
+impl TryFrom<String> for ClaudeDirText {
+    type Error = ClaudeDirTextError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::new(Path::new(&text))
+    }
+}
+
+impl From<ClaudeDirText> for String {
+    fn from(dir: ClaudeDirText) -> Self {
+        dir.0
+    }
+}
+
+impl ClaudeDirText {
+    /// Validates `dir` without touching the filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClaudeDirTextError::NotAbsolute`] for a relative path, and
+    /// [`ClaudeDirTextError::NotPlainText`] for one that [`ServersDirText::new`] would refuse
+    /// for the same reason.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::ClaudeDirText;
+    ///
+    /// let current = std::env::current_dir().unwrap();
+    /// assert!(ClaudeDirText::new(&current.join("it's")).is_err());
+    /// ```
+    pub fn new(dir: &Path) -> Result<Self, ClaudeDirTextError> {
+        if !dir.is_absolute() {
+            return Err(ClaudeDirTextError::NotAbsolute);
+        }
+        verbatim_text(dir)
+            .map(Self)
+            .ok_or(ClaudeDirTextError::NotPlainText)
+    }
+
+    /// The directory `CLAUDE_CONFIG_DIR` gives, as a skill names it; `None` when the skill
+    /// writes `~/.claude`, which is so while the variable is unset, also when the home directory
+    /// is unusable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClaudeDirTextError::NotAbsolute`] for a relative value and
+    /// [`ClaudeDirTextError::NotPlainText`] as [`ClaudeDirText::new`] does: `~/.claude` would
+    /// send a reader to the files of another configuration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::ClaudeDirText;
+    /// use std::path::Path;
+    ///
+    /// if let Ok(Some(dir)) = ClaudeDirText::resolve() {
+    ///     assert!(Path::new(dir.as_str()).is_absolute());
+    /// }
+    /// ```
+    pub fn resolve() -> Result<Option<Self>, ClaudeDirTextError> {
+        match ClaudeDir::resolve() {
+            Ok(claude) => claude.override_dir().map(Self::new).transpose(),
+            Err(HomeDirError::RelativeClaudeConfigDir) => Err(ClaudeDirTextError::NotAbsolute),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The directory, exactly as given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_skill::ClaudeDirText;
+    ///
+    /// let dir = std::env::current_dir().unwrap();
+    /// let text = ClaudeDirText::new(&dir).unwrap();
+    /// assert_eq!(std::path::Path::new(text.as_str()), dir);
+    /// ```
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why a path is not a [`ClaudeDirText`]. No message holds the path.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_skill::{ClaudeDirText, ClaudeDirTextError};
+///
+/// let error = ClaudeDirText::new(std::path::Path::new("relative")).unwrap_err();
+/// assert_eq!(error, ClaudeDirTextError::NotAbsolute);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ClaudeDirTextError {
+    /// The path is relative, so a skill could not say which directory it means.
+    #[error("the Claude configuration directory (CLAUDE_CONFIG_DIR) must be an absolute path")]
+    NotAbsolute,
+
+    /// The path cannot be written into a skill without changing it.
+    #[error(
+        "the Claude configuration directory (CLAUDE_CONFIG_DIR) cannot be named in a skill: its \
+         path must be UTF-8, at most 500 characters, and free of control characters, single \
+         quotes (' or U+2018 to U+201B), backticks, '---' and host placeholders; an '@' a skill \
+         host would read as a mention is refused"
     )]
     NotPlainText,
 }
@@ -309,7 +452,8 @@ pub struct GenerateSkillResult {
 
     /// Suggested output path for the skill file, for display purposes only.
     ///
-    /// Shaped like `~/.claude/skills/{server_id}/SKILL.md` (with a literal, unexpanded `~`) —
+    /// Shaped like `~/.claude/skills/{server_id}/SKILL.md` (with a literal, unexpanded `~`),
+    /// or the same path under the directory `CLAUDE_CONFIG_DIR` gives —
     /// this shows where the file will land under its *default* location, but is never validated
     /// as a real filesystem path, and — unlike `SaveSkillParams`/`SaveSkillResult`, which share
     /// real filesystem-path semantics and so keep the `output_path` name — this field is named
@@ -344,6 +488,11 @@ pub struct GenerateSkillResult {
     /// default directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) servers_dir: Option<ServersDirText>,
+
+    /// The Claude configuration directory the skill names; absent from the serialized form for
+    /// `~/.claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_dir: Option<ClaudeDirText>,
 }
 
 /// A category of tools for the skill.

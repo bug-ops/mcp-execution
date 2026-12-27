@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.bug-ops/mcp-execution",
+  "title": "MCP Execution",
+  "description": "Generates typed TypeScript SDKs from MCP servers. Needs the CLI and a script runtime.",
+  "repository": {
+    "url": "https://github.com/bug-ops/mcp-execution",
+    "source": "github",
+    "subfolder": "crates/mcp-server"
+  },
+  "websiteUrl": "https://github.com/bug-ops/mcp-execution",
+  "version": "0.13.0",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "mcp-execution-server",
+      "version": "0.13.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

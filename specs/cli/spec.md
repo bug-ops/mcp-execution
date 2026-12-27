@@ -31,8 +31,8 @@ related:
 ## 1. Responsibility
 
 Provide the human/scriptable entry point to everything the other crates
-do, without going through the MCP-server layer at all: read
-`~/.claude/mcp.json` or accept transport flags directly, introspect a
+do, without going through the MCP-server layer at all: resolve a
+server name ([[#3. `common.rs` — Shared Server-Resolution Machinery|the registry]]) or accept transport flags directly, introspect a
 server, generate a typed TypeScript SDK, render SKILL.md, and
 manage/validate server configuration and the local runtime environment.
 
@@ -55,7 +55,7 @@ of those modules in this spec describe internal code.
 | `generate` | Introspect + emit a typed TypeScript SDK to `~/.claude/servers/{id}/` | identical transport flags as `introspect` (`--arg`/`-a`, `--env`/`-e`, `--cwd`, `--http`/`--sse`, `--header`, `--require-post-quantum` — both commands flatten the same `ServerFlags`, so the `-a`/`-e` short aliases apply here too), plus `--name`, `--servers-dir`, `--observed-shapes <FILE>`, `--dry-run` |
 | `skill` | Render SKILL.md directly from a generated server's tools (no LLM) | `-s/--server`, `--servers-dir`, `-o/--output`, `--skill-name`, `--hint` (repeatable), `--overwrite`, `--catalog {static,at-load}` (default `static`) |
 | `catalog` | Print a generated server's catalog for a skill that inserts it when it loads (section 8) | `--server`, `--servers-dir` |
-| `server` | Manage `~/.claude/mcp.json` entries | subcommand: `list`, `info <server>`, `validate <server>` (a configured name, not a command line, #796) |
+| `server` | Inspect and approve configured servers | subcommand: `list`, `info <server>`, `validate <server>` (a configured name, not a command line, #796), `approve <server>` (#786) |
 | `setup` | Validate the local runtime (Node.js, else Bun or Deno; executable bits, config presence) | none |
 | `completions` | Emit a shell completion script | `<shell>` (bash/zsh/fish/powershell/elvish) |
 
@@ -117,9 +117,12 @@ pub enum ServerSource {
 }
 pub(crate) fn resolve_server_config(source: ServerSource) -> Result<ResolvedServer>;
 ```
-`ResolvedServer` (#786) holds the id, the validated `ServerConfig` and its `DefinitionFingerprint`; `into_parts()`
-gives the first two. `check_definition(recorded, PackageDirectory::{Default, Given(dir), Unknown})` accepts `None` and
-an equal fingerprint, and otherwise returns `Error::InvalidArgument` (exit 2) that names the server and the command
+`ResolvedServer` (#786) holds the id, the validated `ServerConfig` (expanded, in the launch directory), the written
+definition, and the fingerprints of the definition as written and as expanded; `into_parts()` gives the first two and
+`written()` the definition that `generate` records and `drift` compares.
+`check_definition(recorded, PackageDirectory::{Default, Given(dir), Unknown})` accepts either fingerprint, and `None`
+when the name resolves to `mcp.json` or flags, or to a registration that defines it as `mcp.json` does. It otherwise
+returns `Error::InvalidArgument` (exit 2) that names the server, its source and the command
 `mcp-execution-cli generate --from-config <name>` (with `--servers-dir` for a given directory, or a hint to add it when
 the directory is unknown). It prints no part of either definition. The words of that command are quoted for the platform
 (#875): single quotes for a POSIX shell; on Windows double quotes, which `cmd.exe` and `PowerShell` both read; a word
@@ -138,34 +141,63 @@ two same-typed fields (e.g. `http`/`sse`, both `Option<String>`) — issue
 #286's original fix, preserved here.
 
 ```rust
-pub struct McpConfig { pub mcp_servers: BTreeMap<String, ConfigEntry> } // ordered by name (#820)
-pub type ConfigEntry = Result<McpServerEntry, UnsupportedEntry>;
-pub enum UnsupportedEntry { NotAnObject, Transport(Option<String>), MistypedField(Option<String>), InvalidShape(String) }
-pub struct McpServerEntry { pub transport: McpTransport, pub connect_timeout_secs, pub discover_timeout_secs }
 pub enum McpTransport { Stdio{command,args,env,cwd}, Http{url,headers,key_exchange}, Sse{url,headers,key_exchange} }
 pub enum TransportArgs { Stdio{...}, Http{...}, Sse{...} } // raw, unparsed CLI-flag mirror of McpTransport; every variant is a legal state by construction (no all-`None`/"both http and sse" shape exists). `pub` with `pub` fields, so directly constructible by any caller; the real CLI path only ever produces one via `TryFrom<ServerFlags>`, which enforces "exactly one transport" at the ServerFlags -> ServerSource boundary
 ```
 
-Each entry is parsed **on its own** (`parse_entry`, via a `RawMcpServerEntry`
-landing zone + `TryFrom`), so one entry this tool cannot use (a `ws` or
-`streamable-http` type, `{"disabled": true}`, a mistyped field, a non-object)
-never fails the file (#798). The first load of a process logs a warning naming each such entry, and
-every load keeps it as `Err(UnsupportedEntry)`: `lookup_server_entry` refuses it with that
-reason, and `server list` shows it as unsupported. A reason never repeats a
-value from the entry, only a short transport identifier or a known field name.
-Only malformed JSON or a non-object `mcpServers` fails the file. That error never quotes the file: a wrong type
-above the entries reports only `unexpected value type`, line and column, since serde's own message would repeat
-the value; syntax errors keep serde's fixed text. The parser can:
-- Infer `stdio` vs `http` when `"type"` is absent (via `command` vs `url`
-  presence) — an `mcp.json` entry can omit `"type"` for a bare `url`-only
-  http entry.
-- Reject cross-field violations with precise messages (`"http server entry
-  must not set \"command\""`, `"stdio server entry must not set
-  \"url\""`).
-- Silently accept-and-warn on unrecognized top-level keys (`extra:
-  HashMap<String, Value>`), since `~/.claude/mcp.json` is shared with other
-  MCP clients (e.g. Claude Code's own `disabled`/`alwaysAllow` keys) this
-  project doesn't model.
+### Server registry (`registry/`, #786)
+
+The registry is the only code that resolves a server name ([[../decisions/ADR-786-claude-code-server-sources]]).
+Every command that takes a name, the helper of `run`, `server` and the `skill` warning go through it.
+
+**Sources**, highest precedence first: the local scope of `.claude.json` (the key of the main checkout under
+`projects`), each `.mcp.json` from the working directory up to the root (closest first), the user scope of
+`.claude.json`, and `~/.claude/mcp.json`. The first source that holds the name decides; nothing falls back to a
+lower one. The entries of a lower source are reported as shadowed. `.claude.json` is read up to 64 MiB, every other
+file up to 1 MiB. User files are opened through a link, a `.mcp.json` is not. The working directory is resolved to
+its physical path; below an ancestor that cannot be searched, the path the system reports is used. `null` for
+`mcpServers` or a `disabled*` list of `.claude.json` or a settings file counts as absent.
+
+**Outcome of a name** (`Outcome`, one of): launchable, unsupported, blocked (a source of the same or a higher
+precedence cannot be read), rejected in the host, approval required, invalid after expansion or validation. A name
+no source holds is "not found" (the message names every place searched) or, when a source cannot be read, that
+source's error. Only a launchable entry starts a process or sends a request, and only the registry constructs one.
+
+**Parsing.** Each entry is parsed on its own, so one entry this tool cannot use never fails its file. A reason never
+repeats a value of the entry. A registration (every scope but `mcp.json`) accepts `streamable-http` as `http`,
+ignores `cwd` (with a warning), `timeout`, `alwaysLoad` and `discoveryCache`, and is unsupported with
+`headersHelper` or `oauth`. The `mcp.json` rules are unchanged: `type` is optional, cross-transport fields are
+refused, unknown keys are warned about and ignored.
+
+**Expansion** (registrations only): one pass over `command`, `args`, `env`, `url` and `headers`; `${NAME}` and
+`${NAME:-default}`; a variable set to an empty string counts as set; an unset variable without a default makes the
+entry invalid and is named. In the `url` and `headers` of a remote server the credential names of Claude Code read
+as empty; on Windows their names match without ASCII case. A validation error of an expanded entry names the variables
+and fields only.
+
+**Host state.** An entry of `<D>/.mcp.json` is refused when its name is in `disabledMcpjsonServers` (user settings,
+`settings.json` and `settings.local.json` at the working directory, the worktree root and the main checkout, the project
+of `.claude.json`) or `disabledMcpServers` (the project of `.claude.json`), each read for the working directory **and**
+for `D` with its own worktree root, main checkout and project, and when a settings file that applies to it exists but
+cannot be used. Managed policy files are not read (#871).
+
+**Approval.** A project entry runs only when `approvals.json` in the state root holds the digest of exactly that
+entry for the physical directory of its `.mcp.json`. It is started in that directory. The digest is over the raw
+entry with sorted keys, domain `mcp-execution:approval:v1`. The store is mode 0600, replaced atomically under a
+lock, and counts as absent when it lies inside the project, unless the project holds the home directory.
+
+**Secrets.** Displayed commands and URLs are the entry as written, redacted as before. A generated package records
+the written definition: no expanded value and no launch directory reaches a generated file. A server can repeat a
+value it was given in its own error text, so every value that expansion substituted is written back as `${NAME}` in
+log lines, error reports, the server message of `call` and the failure replies of the helper (`redaction.rs`), also
+in the form server text takes on the way there (control characters as spaces, URL credentials redacted). Values
+under 6 characters are not looked for, and successful tool results are the server's data and pass unchanged. The
+reason of a failed skill listing is written back the same way. Server text is bounded before the CLI sees it, so a value
+can be cut: its start is written back, from 6 characters on, where it ends a text of at least that bound. A cut value
+that further text follows, as in a JSON log line, is not recognised.
+
+`~/.claude/mcp.json` does not move with `CLAUDE_CONFIG_DIR`; `.claude.json`, the user `settings.json` and the default
+`servers` and `skills` directories do ([[../core/spec]], `home` module).
 
 `derive_server_id_from_url(url)` — the `ServerId` used for an Http/Sse
 config resolved from CLI flags (not `mcp.json`, which uses the config-file
@@ -204,7 +236,7 @@ Flags of the transport that is not selected are clap usage errors (exit 2,
 **Post-quantum key exchange (#837).** `--require-post-quantum` and the `mcp.json` key `requirePostQuantum`
 (boolean, http/sse entries) become `mcp_execution_core::KeyExchangePolicy::RequireHybrid` where they are parsed;
 without them the policy is `PreferHybrid`, as before. `TransportArgs` and `McpTransport` carry the enum, and
-`build_core_config`/`build_server_config` pass it to the `ServerConfig` builder, so `introspect`, `generate`,
+the registry and `build_server_config` pass it to the `ServerConfig` builder, so `introspect`, `generate`,
 `call`, `drift`, `server` and the helper of `run` use it. A key that differs from `requirePostQuantum` only in case,
 `_` or `-` makes the entry unsupported, whatever its value and transport, instead of being warned about and ignored
 like other unknown keys. `requirePostQuantum: true` on a stdio entry makes the entry unsupported with a reason that
@@ -454,9 +486,10 @@ classifies as `SERVER_ERROR`, not the generic fallback:
 
 `run(source: ServerSource, detailed: bool, output_format: OutputFormat) -> Result<ExitCode>`.
 Resolves config via `resolve_server_config`, runs
-`Introspector::discover_server` once, formats an `IntrospectionResult`
+`Introspector::discover_with_skills` once, formats an `IntrospectionResult`
 (`ServerMetadata` + `Vec<ToolDisplay>`, schemas included only when
-`detailed`). No output-directory writes at all — read-only, display-only
+`detailed`, and `skills`). `skills` is tagged by `status`: `not_offered`, `listed` (names and descriptions,
+`truncated`) or `unavailable` (`reason`); skill content is never fetched ([[../introspector/spec]], #784). No output-directory writes at all — read-only, display-only
 command.
 
 ## 7. `generate` Command (`commands/generate.rs`)
@@ -539,9 +572,9 @@ command.
    declares `@types/node` as a `devDependency` that isn't installed by
    `generate` itself).
 
-After the result, `generate` logs `skill::missing_server_entry_warning` (which reports the load error instead when
-`mcp.json` exists but cannot be read or parsed) when `~/.claude/mcp.json` has no usable
-entry named by the server id, because `call` and `run` start the server only from that entry (#791).
+After the result, `generate` logs `skill::missing_server_entry_warning` when the server id does not resolve to a
+launchable server, because `call` and `run` start the server by that name (#791); it says why, or that a source
+cannot be read.
 
 `Text`/`Pretty` output (both the success report and the `--dry-run`
 preview) escapes the MCP server's handshake-supplied `server_name` via
@@ -559,11 +592,11 @@ first refuses `--catalog at-load` together with `--servers-dir` (the inserted co
 directory only; exit 2, nothing written), then validates `server` with `ServerSlug::new`
 (mapped to `CoreError::InvalidArgument` for correct exit-code
 classification), resolves the tool directory (default
-`~/.claude/servers/{server}`; only a missing directory reports "Server directory not found" with the `generate`
+`servers/{server}` of `ClaudeDir`, `~/.claude/servers/{server}` without `CLAUDE_CONFIG_DIR`; only a missing directory reports "Server directory not found" with the `generate`
 advice, while one that cannot be inspected is "failed to read the server directory <path>" with its cause, #841),
 scans via `scan_tools_directory`, then calls
 the private `prepare_skill_context(server, tools, hints, skill_name,
-output_path, servers_dir) -> Result<(GenerateSkillResult, Option<PathBuf>)>`, and **renders
+output_path, servers_dir, claude_dir) -> Result<(GenerateSkillResult, Option<PathBuf>)>`, and **renders
 `SKILL.md` directly** (`render_skill_md`) — no LLM/prompt round-trip, unlike
 `mcp-server`'s `generate_skill`/`save_skill` split. The crate's own doc
 comment recommends preferring the MCP server path for "optimal results,"
@@ -578,9 +611,13 @@ expanded) made absolute with `std::path::absolute`; symlinks are not resolved, a
 `CoreError::InvalidArgument` (exit 2) before anything is written; an `@` a skill host would read as a mention is
 refused (#725), and the `--servers-dir` help says so. Without the option the output is unchanged.
 
+**A moved Claude configuration directory is written into the skill (#786).** With `CLAUDE_CONFIG_DIR` set, the skill
+names that directory in place of `~/.claude` ([[../skill/spec]] §6). One that is relative, or that cannot be written
+verbatim (`ClaudeDirText`, exit 2), fails before anything is written, without a fallback to `~/.claude`.
+
 `prepare_skill_context` validates a custom `skill_name` (if any) via
 `SkillName::new` up front, then passes it straight into
-`build_skill_context` as that function's own `custom_name: Option<&SkillName>`
+`build_skill_context_in` as that function's own `custom_name: Option<&SkillName>`
 parameter — not patched onto the result afterward — so `generation_prompt`
 reflects a custom name the same way `mcp-server`'s `generate_skill` handler
 does (issues #435, #436). It also validates a custom `--output` path (if
@@ -625,7 +662,9 @@ runs `catalog --server=<id>`; it needs `mcp-execution-cli` on the host's `PATH`.
 - otherwise it is the single line "No catalog could be inserted here; read
   <path>.", printed when the file is missing, is not a regular file (a symlink
   included), is not UTF-8 or cannot be read, when the servers directory cannot be
-  resolved, or when the catalog's opening does not fit the bound;
+  resolved, or when the catalog's opening does not fit the bound. A relative
+  `CLAUDE_CONFIG_DIR` names no path: the line says that the variable is not an
+  absolute path;
 - the read and the printed block (with its cut line) are capped at
   `MAX_LOAD_TIME_CATALOG_BYTES` = 5,000 retained skill tokens x 4 bytes per token
   (`BYTES_PER_TOKEN_ESTIMATE`) minus a 4,096-byte reserve for a typical body (not
@@ -660,10 +699,9 @@ runs (issue #481).
 
 ## 9. `server` Command (`commands/server.rs`)
 
-Three actions (`ServerAction`), all reading `~/.claude/mcp.json` as the
-single source of truth. Only a missing file is an empty configuration: a path that cannot be inspected is an error
-naming it, for `server list` and for `setup` (its `mcp.json` check and its servers directory) alike (#819,
-`common::mcp_config_exists`):
+Four actions (`ServerAction`), all resolving names through the registry (section 3). Only a missing file is an
+empty configuration: a path that cannot be inspected is an error naming it, for `server list` and for `setup` (#819,
+`common::mcp_config_exists`). A directory that cannot be searched counts as holding no `.mcp.json`, with a warning.
 
 - `list` — enumerates every entry, checking a **time-boxed** availability
   signal per entry (`LIST_AVAILABILITY_TIMEOUT` = 3s, deliberately shorter
@@ -683,41 +721,45 @@ naming it, for `server list` and for `setup` (its `mcp.json` check and its serve
   handshake (the entry's own full configured timeout applies), the
   authoritative single-target check.
 
-`list` returns entries ordered by name (#820). `ServerEntry.status` is a closed
-`ServerStatus` enum flattened into the entry: `{"status":"available"|"unavailable","command":...}`,
-or `{"status":"unsupported","reason":...}` with no `command` for an entry this
-tool cannot use (#798). `validate` reports such an entry as
-`valid: false` with the reason, and `info` fails with it.
+`list` returns `{"servers": [...], "sources": [...]}`, servers ordered by name (#820). A source is
+`{scope, file, state, reason?}` with `scope` `local`, `project`, `user` or `mcp_json`, the home directory written as
+`~`, and `state` `read`, `missing`, `unsearchable` or `unreadable`. When no server can be listed and a source is
+unreadable, `list` fails (exit 1, empty stdout) with the errors of the unreadable sources. With at least one server,
+whatever its status, it exits 0 and warns on stderr. Each unreadable file is reported once, also when it serves two
+scopes. A server entry adds `source {scope, file}` and `shadows`.
+`ServerEntry.status` is a closed `ServerStatus` enum flattened into the entry: `available` or `unavailable`
+(`command`), `unsupported` (`reason`), `approval_required` (`command`, `hint`: the approve command, or why approval
+would be refused), `rejected`, `invalid` and `blocked` (`reason`). A refused entry is not probed. `info` adds `source`
+and `shadows`; `info` and `validate` of a refused entry start nothing and exit 1.
 
 The stdio precheck of `validate` looks a command up with `which`. A rejected bare name is
 `Command '<name>' not found in PATH`; a command with a path separator is
 `Command '<path>' does not exist or is not an executable file`, with the path passed through
-`sanitize_path_for_error`, because `PATH` is not searched for it (#856).
+`sanitize_path_for_error`, because `PATH` is not searched for it (#856). The precheck messages repeat the entry as
+written, never an expanded value: when expansion changed the text they say `does not name an executable file after
+expansion` or `is not well-formed after expansion`.
 
 Every `ValidationResult` message built from an error carries the whole cause
 chain (`{e:#}`) through `escape_error_text`, so a malformed `mcp.json` reports
 its line and column (#821).
 
-`info`/`validate` distinguish "entry absent from `mcp.json`" from "entry
-present but invalid" via `get_mcp_server_entry` (looks up the raw
-`McpServerEntry` only) rather than `get_mcp_server` (which also eagerly ran
-`build_core_config`'s security validation — see [[#3. common.rs]] —
-making the two cases indistinguishable through one `with_context` "not
-found" wrapping):
+`info`/`validate` distinguish a name no source holds from an entry that is present but must not or cannot be
+started:
 
-- `server info` on an entry that is present but fails `build_core_config`
-  (e.g. an invalid URL scheme) or fails introspection now reports a
+- `server info` on an entry that is present but is refused, fails validation
+  (e.g. an invalid URL scheme) or fails introspection reports a
   structured `ServerInfo` with `"status": "unavailable"` through the
   normal `output_format` path — not a raw, unformatted `anyhow` error —
   while still returning `ExitCode::ERROR` (issue #305). Only a genuinely
   absent entry propagates as `Err` (and thus a raw error report). The
   `ServerInfo.status` is a `ServerAvailability` enum (`Available`, or `Unavailable { reason }`), so a reason
   cannot exist without the unavailable status and vice versa (#480). It is flattened into the output as
-  `"status": "available"`, or `"status": "unavailable"` plus `"reason": {"kind":"invalid_configuration"|"introspection_failed","message":"..."}`,
-  whose message went through `escape_error_text`; `ServerEntry` is unchanged. An `introspection_failed` message
+  `"status": "available"`, or `"status": "unavailable"` plus
+  `"reason": {"kind":"invalid_configuration"|"introspection_failed"|"not_launchable","message":"..."}`,
+  whose message went through `escape_error_text`. An `introspection_failed` message
   names the whole cause chain (`error_chain`), so a missing command reads as such (#804).
 - `server validate` on a present-but-invalid entry reports the actual
-  `build_core_config`/precheck failure message in `ValidationResult` (e.g.
+  validation or precheck failure message in `ValidationResult` (e.g.
   `"Server '{name}' has an invalid configuration: {e}"`), not the generic
   `"Server not found"` message reserved for a genuinely absent entry (issue
   #304).
@@ -740,6 +782,29 @@ parse. `validate_command`'s own "URL is not well-formed" precheck message
 redacted the same way, closing a gap where a malformed-but-credentialed
 URL could leak via the precheck message even though `build_command_string`
 itself was already safe (issue #346, S1).
+
+**`server approve <name>`** (#786). Preconditions: the deciding entry is a project entry, supported, not rejected
+and not blocked, and not one that validation would refuse (unknown while a variable is unset); stdin and stderr are terminals; the command does not run inside `run`; the store is outside the
+project. The prompt on stderr shows the source file, launch directory, transport, command, URL, every argument and
+every environment and header name and value, `requirePostQuantum` when `true`, the two timeouts, the ignored `cwd`,
+the referenced variables and the names of fields that the transport does not use, says that the approval covers the
+definition, not the files the command loads, and repeats the command with its argument and environment counts (or the
+scheme, host and port of the URL with its header count; over 300 characters only both ends) directly above the
+question. `y` or `yes`
+records the digest of the bytes shown (exit 0); any other answer or end of input writes nothing (exit 1); a failed
+precondition exits 2. An unchanged approved entry is reported without a prompt (exit 0).
+
+**Display rule.** An entry is approvable only when the prompt can show it. In every argument and `env` value, each
+range that the masking rules of `mcp-core` would hide must be a bare reference (`${NAME}`), empty, digits, `true` or
+`false`; an argument may also hold `Bearer ${NAME}` or `Basic ${NAME}`. Otherwise `approve` refuses, naming the
+places (`argument 3`, `env.TOKEN`) and never the text, and offers two ways out: a `${NAME}` reference, or a
+registration in the local scope. `command` is always shown. In the `url` and header values of a remote server a
+reference is shown, other masked text is `<hidden>` with its count and place. A URL must show the host it reaches:
+`approve` refuses one whose hidden userinfo holds `/`, `\\`, `?`, `#` or `$`, and one with a reference that writes
+neither `scheme://authority` nor a leading base reference (`${BASE}/mcp`). Every launch of a project entry, `approve`
+included, refuses a URL whose values move the host (ADR-786 D5); the message names no value. Every shown text is quoted with `"`, `\\` and every
+character that is not printable ASCII escaped. Consequence: a project entry with a literal credential cannot be used until the
+credential becomes a variable or the server is registered in the local scope.
 
 ## 10. `setup` Command (`commands/setup.rs`)
 
@@ -954,8 +1019,7 @@ itself.
 - `--dry-run` and `server list` are the only two places in the CLI that
   intentionally avoid a real filesystem write / a full-timeout network
   call, respectively, in favor of a fast, bounded preview.
-- `mcp.json`'s `McpServerEntry` deserialization warns (not fails) on
-  unrecognized keys, so this project's CLI can coexist with a config file
+- Entry parsing warns (not fails) on unrecognized keys, so this project's CLI can coexist with configuration files
   shared by other MCP-aware tools.
 
 ## 16. Script-First Commands (as built)
@@ -979,8 +1043,9 @@ itself.
   `runtime/helper.rs` and is shared by `call`, `helper` and `run`. The wave-1 raw-string form was rejected by the architect.
 - Definition check (#786, [[../decisions/ADR-786-claude-code-server-sources]] D7): with `--from-config`, `call` reads
   `provenance.definition` from `_meta.json` of the package of that name (`--servers-dir`, default `~/.claude/servers`)
-  and refuses a different definition before anything starts (exit 2). A sidecar of another schema version or one
-  without the field passes; a sidecar that exists but cannot be read fails the call (exit 2). No package passes only in
+  and refuses a different definition before anything starts (exit 2; `check_definition`, section 3). A sidecar of
+  another schema version passes, and one without the field passes as section 3 says; a sidecar that exists but cannot
+  be read fails the call (exit 2) with `cannot use _meta.json of '<id>': <error>: <cause>` on one line (#887). No package passes only in
   the default directory: a given `--servers-dir` that holds no `_meta.json` for the server is exit 2 (#874). A name that
   is not a valid server slug has no package, so `--servers-dir` with it is exit 2 too. `--servers-dir` without `--from-config` is exit 2, checked in the command
   because clap drops `requires` against a conflicting flag. `call` with `--http`, `--sse` or a command is not checked.
@@ -1071,7 +1136,7 @@ itself.
 - Inherited SIGCHLD ignore (#663): at the start of every command (`runner::execute_command`,
   `signal::reset_inherited_child_disposition`) a SIGCHLD handler is registered for the life of the process on Unix,
   replacing an inherited `SIG_IGN`, so spawned processes (`node`, `tsc`, servers) stay waitable. No-op elsewhere. The
-  `mcp-execution` server binary does the same (#689, [[../server/spec]]).
+  `mcp-execution-server` binary does the same (#689, [[../server/spec]]).
   On Windows (#649) the script and `tsc` are assigned to a kill-on-close job object without breakaway (the `win32job` crate) by
   `ProcessTree` (in `mcp-execution-introspector` since #853, re-exported by `runtime/exec.rs`): dropping the job handle ends
   the job on timeout, cancel and drop, and after a normal
@@ -1219,10 +1284,10 @@ Before the process exits, queued lines and the dropped count get up to `CANCEL_G
   released before any await; `check_definition` runs on every request, before connecting and before reusing a session
   (#786), and a refusal neither starts a server nor closes an open session. A failed resolution or connection evicts
   only when `Arc::ptr_eq` matches. A refusal also removes the entry when no session is open and no other request holds
-  it (#873), so the next request reads `mcp.json` again and a refusal keeps no slot; `MAX_POOLED_SERVERS` 16, and at
+  it (#873), so the next request reads the configuration again and a refusal keeps no slot; `MAX_POOLED_SERVERS` 16, and at
   the cap an entry with no session and no request holding it is dropped. The request field `definition` is optional and omitted when absent; a request
   without it is not checked. Servers resolve through
-  `resolve_server_config(ServerSource::Config)`, so the helper reads `mcp.json` (`HelperConfig::servers_dir` also
+  `resolve_server_config(ServerSource::Config)`, so the helper resolves names through the registry (`HelperConfig::servers_dir` also
   feeds the dry-run suggestions, see section 18). Every outcome maps to a `ResponseBody`; runner text goes in `message` and server text only in
   `server_message`; failure texts are sanitized and capped at 500 characters.
 - `helper` command (hidden): serves over stdin and stdout until EOF or a termination signal (section 5), then closes
@@ -1328,7 +1393,7 @@ Before the process exits, queued lines and the dropped count get up to `CANCEL_G
 - Validated before node starts, each failure exiting 2: `RecipeName`, `parse_header`, header name equals NAME, one
   server from the header tools, and an existing name without `--overwrite`.
 - After a successful run (script exit 0), `scripts::save(~/.claude/skills/<server>, ...)` runs. If saving fails then,
-  the run exits 1 with the notice "script succeeded; save failed: ...". If the run did not succeed, nothing is saved and
+  the run exits 1 with the notice "script succeeded; save failed: <error>: <cause>" on one line (#887). If the run did not succeed, nothing is saved and
   the output carries "not saved: script did not succeed". Success adds `saved script <path>`. There is no
   `--skills-dir` flag on `run`. (Architect ruling; replaces the wave-2 behaviour of exit 2 for every save failure.)
 

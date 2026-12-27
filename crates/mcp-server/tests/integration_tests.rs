@@ -110,10 +110,11 @@ fn test_discover_result_from_server_info_reports_all_known_versions() {
     assert_eq!(discover_result.instructions, expected_instructions);
     assert_eq!(
         discover_result.server_info(),
-        Some(rmcp::model::Implementation::new(
-            env!("CARGO_PKG_NAME"),
-            env!("CARGO_PKG_VERSION")
-        ))
+        Some(
+            rmcp::model::Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+                .with_title("MCP Execution")
+                .with_website_url(env!("CARGO_PKG_REPOSITORY"))
+        )
     );
 }
 

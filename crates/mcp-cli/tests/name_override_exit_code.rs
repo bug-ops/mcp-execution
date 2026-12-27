@@ -14,6 +14,7 @@ fn run(command: &str, name: &str) -> (Option<i32>, String) {
         .args([command, "never-started", "--name", name])
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .unwrap();
     (

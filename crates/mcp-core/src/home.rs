@@ -3,22 +3,23 @@
 //! [`HomeDir`] is the single place the workspace learns the user's home directory, so `HOME`
 //! (Unix) and `USERPROFILE` (Windows) are honoured identically by the CLI, the MCP server and
 //! the file exporter, and tests can redirect the home through the environment on every platform.
-//! [`expand_home`] resolves a leading `~`, and [`ServersDir`] / [`SkillsDir`] resolve the base
-//! directories of generated servers and skills against it.
+//! [`expand_home`] resolves a leading `~`. [`ClaudeDir`] is the single reader of
+//! `CLAUDE_CONFIG_DIR`, and [`ServersDir`] / [`SkillsDir`] resolve the base directories of
+//! generated servers and skills against it.
 //!
 //! Calling `dirs::home_dir` or `std::env::home_dir` directly elsewhere is banned by the
 //! workspace `clippy.toml`: `dirs::home_dir` ignores both variables on Windows.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use crate::ServerId;
 
-/// Directory of generated servers, relative to the home directory.
-const SERVERS_DIR_RELATIVE: [&str; 2] = [".claude", "servers"];
+/// Claude Code's configuration directory, relative to the home directory.
+const CLAUDE_DIR_NAME: &str = ".claude";
 
-/// Directory of generated skills, relative to the home directory.
-const SKILLS_DIR_RELATIVE: [&str; 2] = [".claude", "skills"];
+/// File in which Claude Code keeps the servers of its local and user scopes.
+const GLOBAL_CONFIG_NAME: &str = ".claude.json";
 
 /// The current user's home directory, guaranteed to be an absolute path.
 ///
@@ -70,6 +71,11 @@ pub enum HomeDirError {
         /// The rejected path as the caller wrote it.
         path: PathBuf,
     },
+    /// `CLAUDE_CONFIG_DIR` holds a relative path. The value is not part of the message.
+    #[error(
+        "CLAUDE_CONFIG_DIR is not an absolute path; '~' is not expanded in it, so set it to an absolute path or unset it"
+    )]
+    RelativeClaudeConfigDir,
 }
 
 impl HomeDir {
@@ -104,6 +110,138 @@ impl HomeDir {
         } else {
             Err(HomeDirError::NotAbsolute { path })
         }
+    }
+}
+
+/// Claude Code's configuration directory, guaranteed to be an absolute path.
+///
+/// It is `CLAUDE_CONFIG_DIR` when that variable is set and not empty, else `~/.claude`. The
+/// variable also moves `.claude.json`, which otherwise sits in the home directory itself. This
+/// type is the only reader of the variable, so the CLI, the server and the default
+/// [`ServersDir`] and [`SkillsDir`] always agree on the location.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::ClaudeDir;
+///
+/// // Fails only for a relative value or an unusable home directory.
+/// if let Ok(claude) = ClaudeDir::resolve() {
+///     assert!(claude.as_path().is_absolute());
+///     assert!(claude.global_config().ends_with(".claude.json"));
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeDir {
+    dir: PathBuf,
+    global_config: PathBuf,
+    overridden: bool,
+}
+
+impl ClaudeDir {
+    /// Resolves the directory for this process. The filesystem is not touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HomeDirError::RelativeClaudeConfigDir`] for a relative `CLAUDE_CONFIG_DIR`, and
+    /// another [`HomeDirError`] when the variable is unset and the home directory is unknown or
+    /// relative.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::{ClaudeDir, HomeDirError};
+    ///
+    /// match ClaudeDir::resolve() {
+    ///     Ok(claude) => assert!(claude.as_path().is_absolute()),
+    ///     Err(HomeDirError::RelativeClaudeConfigDir) => {
+    ///         eprintln!("set CLAUDE_CONFIG_DIR to an absolute path");
+    ///     }
+    ///     Err(error) => eprintln!("{error}"),
+    /// }
+    /// ```
+    pub fn resolve() -> Result<Self, HomeDirError> {
+        Self::from_override(std::env::var_os("CLAUDE_CONFIG_DIR"))
+    }
+
+    /// Returns the configuration directory, which holds the user settings file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::ClaudeDir;
+    ///
+    /// if let Ok(claude) = ClaudeDir::resolve() {
+    ///     let settings = claude.as_path().join("settings.json");
+    ///     assert!(settings.is_absolute());
+    /// }
+    /// ```
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the directory `CLAUDE_CONFIG_DIR` names, or `None` for the default `~/.claude`.
+    ///
+    /// Text shown to a user writes the default with a literal `~` and names only a directory
+    /// that was moved.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::ClaudeDir;
+    ///
+    /// if let Ok(claude) = ClaudeDir::resolve() {
+    ///     assert!(claude.override_dir().is_none_or(|dir| dir == claude.as_path()));
+    /// }
+    /// ```
+    #[must_use]
+    pub fn override_dir(&self) -> Option<&Path> {
+        self.overridden.then_some(self.dir.as_path())
+    }
+
+    /// Returns the path of `.claude.json`.
+    ///
+    /// It is inside the directory `CLAUDE_CONFIG_DIR` names, and in the home directory, beside
+    /// `~/.claude`, when the variable is unset.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::ClaudeDir;
+    ///
+    /// if let Ok(claude) = ClaudeDir::resolve() {
+    ///     let beside = match claude.override_dir() {
+    ///         Some(dir) => Some(dir),
+    ///         None => claude.as_path().parent(),
+    ///     };
+    ///     assert_eq!(claude.global_config().parent(), beside);
+    /// }
+    /// ```
+    #[must_use]
+    pub fn global_config(&self) -> &Path {
+        &self.global_config
+    }
+
+    /// `value` is the value of `CLAUDE_CONFIG_DIR`; an empty one counts as unset.
+    fn from_override(value: Option<OsString>) -> Result<Self, HomeDirError> {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            let home = HomeDir::from_env()?.0;
+            return Ok(Self {
+                dir: home.join(CLAUDE_DIR_NAME),
+                global_config: home.join(GLOBAL_CONFIG_NAME),
+                overridden: false,
+            });
+        };
+        let dir = PathBuf::from(value);
+        if !dir.is_absolute() {
+            return Err(HomeDirError::RelativeClaudeConfigDir);
+        }
+        Ok(Self {
+            global_config: dir.join(GLOBAL_CONFIG_NAME),
+            dir,
+            overridden: true,
+        })
     }
 }
 
@@ -153,16 +291,12 @@ pub fn expand_home(path: &Path) -> Result<PathBuf, HomeDirError> {
     }
 }
 
-/// Resolves `custom` through [`expand_home`], or `relative` under the home directory.
-fn resolve_under_home(
-    custom: Option<PathBuf>,
-    relative: [&str; 2],
-) -> Result<PathBuf, HomeDirError> {
-    if let Some(path) = custom {
-        return expand_home(&path);
+/// Resolves `custom` through [`expand_home`], or `name` under [`ClaudeDir`].
+fn resolve_under_claude_dir(custom: Option<PathBuf>, name: &str) -> Result<PathBuf, HomeDirError> {
+    match custom {
+        Some(path) => expand_home(&path),
+        None => Ok(ClaudeDir::resolve()?.dir.join(name)),
     }
-    let [first, second] = relative;
-    Ok(HomeDir::from_env()?.0.join(first).join(second))
 }
 
 /// Base directory that holds one generated TypeScript package per server.
@@ -183,13 +317,15 @@ fn resolve_under_home(
 pub struct ServersDir(PathBuf);
 
 impl ServersDir {
-    /// Resolves `custom` through [`expand_home`], or the default `~/.claude/servers`.
+    /// Resolves `custom` through [`expand_home`], or the default `servers` directory of
+    /// [`ClaudeDir`] (`~/.claude/servers` unless `CLAUDE_CONFIG_DIR` is set).
     ///
     /// # Errors
     ///
-    /// Returns a [`HomeDirError`] when the home directory is needed and unknown or relative.
+    /// Returns a [`HomeDirError`] when a needed home directory is unknown or relative, or when
+    /// the default is needed and `CLAUDE_CONFIG_DIR` is relative.
     pub fn resolve(custom: Option<PathBuf>) -> Result<Self, HomeDirError> {
-        resolve_under_home(custom, SERVERS_DIR_RELATIVE).map(Self)
+        resolve_under_claude_dir(custom, "servers").map(Self)
     }
 
     /// Directory of the generated package of `server`.
@@ -207,7 +343,7 @@ impl ServersDir {
 
 /// Base directory that holds one skill directory per server.
 ///
-/// Resolved like [`ServersDir`], with the default `~/.claude/skills`.
+/// Resolved like [`ServersDir`], with the default `skills` directory of [`ClaudeDir`].
 ///
 /// # Examples
 ///
@@ -222,13 +358,15 @@ impl ServersDir {
 pub struct SkillsDir(PathBuf);
 
 impl SkillsDir {
-    /// Resolves `custom` through [`expand_home`], or the default `~/.claude/skills`.
+    /// Resolves `custom` through [`expand_home`], or the default `skills` directory of
+    /// [`ClaudeDir`] (`~/.claude/skills` unless `CLAUDE_CONFIG_DIR` is set).
     ///
     /// # Errors
     ///
-    /// Returns a [`HomeDirError`] when the home directory is needed and unknown or relative.
+    /// Returns a [`HomeDirError`] when a needed home directory is unknown or relative, or when
+    /// the default is needed and `CLAUDE_CONFIG_DIR` is relative.
     pub fn resolve(custom: Option<PathBuf>) -> Result<Self, HomeDirError> {
-        resolve_under_home(custom, SKILLS_DIR_RELATIVE).map(Self)
+        resolve_under_claude_dir(custom, "skills").map(Self)
     }
 
     /// Skill directory of `server`.
@@ -309,6 +447,34 @@ mod tests {
             expand_home(Path::new("./~name")).unwrap(),
             PathBuf::from("./~name")
         );
+    }
+
+    #[test]
+    fn claude_dir_override_moves_the_directory_and_the_global_config() {
+        let dir = std::env::current_dir().unwrap();
+        let claude = ClaudeDir::from_override(Some(dir.clone().into_os_string())).unwrap();
+        assert_eq!(claude.as_path(), dir);
+        assert_eq!(claude.global_config(), dir.join(".claude.json"));
+        assert_eq!(claude.override_dir(), Some(dir.as_path()));
+    }
+
+    #[test]
+    fn claude_dir_without_an_override_keeps_the_global_config_in_the_home() {
+        let home = HomeDir::from_env().unwrap();
+        for value in [None, Some(OsString::new())] {
+            let claude = ClaudeDir::from_override(value).unwrap();
+            assert_eq!(claude.as_path(), home.as_path().join(".claude"));
+            assert_eq!(claude.global_config(), home.as_path().join(".claude.json"));
+        }
+    }
+
+    #[test]
+    fn claude_dir_refuses_a_relative_override_without_naming_it() {
+        for value in ["relative/zzq", "~/zzq"] {
+            let error = ClaudeDir::from_override(Some(value.into())).unwrap_err();
+            assert_matches!(error, HomeDirError::RelativeClaudeConfigDir, "{value}");
+            assert!(!error.to_string().contains("zzq"));
+        }
     }
 
     #[test]

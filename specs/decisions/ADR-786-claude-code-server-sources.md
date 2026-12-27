@@ -24,8 +24,10 @@ related:
 > [!important]
 > Design record for #786. Requirement ids (FR-, NFR-) are those of the issue body.
 >
-> **Status: accepted.** The user approved the plan of PR 1 (D7, section 5) on 2026-12-25. Section 2 lists the decisions
-> of the user.
+> **Status: accepted.** The user approved the plan of PR 1 (D7, section 5) on 2026-12-25. PR 1 shipped as #876. PR 2
+> was planned on 2026-12-27 with amendments to D3, D4, D5, D7, D10 and U8, and a sixth to D4 and H9/H10 handling after
+> its review, which the sections below include.
+> Section 2 lists the decisions of the user.
 
 ## 1. Observed host behaviour
 
@@ -70,6 +72,10 @@ Not verified: the key format on Windows, and a repository whose `.git` directory
 | U8 | Two stacked pull requests: PR 1 is the call-time definition check (D7), PR 2 is sources, approval and expansion (all other decisions) | user |
 | U9 | `cwd` of a host-scope entry is ignored with a warning, as the host ignores it (H11) | user |
 | U10 | The `@` rule of section 5.4 is corrected before the release: an `@` after a well-formed authority no longer masks host and path, so another host or repository of a pinned source (`git+https://host/repo@ref`) fails the check | user |
+| U11 | The approval prompt hides no text of `args` or `env`; a project entry that would need it cannot be approved (D5). **Deviation from SC-001 of #786**: such an entry, for example one with a literal `API_KEY=…`, is unusable from project scope until the literal becomes a variable or the server is registered in local scope (2026-12-27) | user |
+| U12 | An empty, digit-only, `true` or `false` value in `args` or `env` is shown and allowed (2026-12-27) | user |
+| U13 | `Bearer ${NAME}` and `Basic ${NAME}` in arguments and headers are shown in full, without a default inside. `env` values get no scheme form (2026-12-27) | user |
+| U14 | PR 2 of U8 is delivered in one pull request together with other issues (2026-12-27) | user |
 
 ### Design decisions
 
@@ -84,7 +90,10 @@ resolves a name.
 rejection and approval checks. An unapproved entry therefore has no route to a process or a request, in any command.
 
 **D3. Selection order for a name.** Precedence is local, project, user, `~/.claude/mcp.json` (U1).
-(1) Find the highest scope holding the name. (2) If a source of that scope or a higher one cannot be read, fail.
+(1) Find the highest scope holding the name. (2) If a source of that scope or a higher one cannot be read, fail. A parent
+directory that cannot be searched, so that nobody knows whether it holds a `.mcp.json`, counts as holding none: a warning
+names it and `server list` reports the source as `unsearchable`. The fallback reaches only entries the user registered,
+and any other project entry still needs its approval. A `.mcp.json` that exists but cannot be used is unreadable.
 (3) Unsupported: fail with the reason. (4) Project scope and rejected or disabled in the host (H9, H10): fail.
 (5) Project scope without a matching approval: fail with the approval hint. (6) Expand, then validate through
 `ServerConfig::build`. No step falls back to a lower scope. `server list` maps the same outcome to a status, so listing
@@ -101,22 +110,65 @@ any edit voids it.
   are the same value, so they cannot differ.
 - A `.mcp.json` that is a symbolic link or not a regular file is refused (`open_regular_file`) and makes the source
   unreadable. Following the link would let a clone reuse the approval of the project it points to.
-- Host rejections are read from every H9 location, at the working directory, the worktree root and the main checkout. A
-  settings or approvals file that exists but cannot be parsed refuses project entries.
+- An entry of `<D>/.mcp.json` is refused when the host, started in the working directory **or in `D`**, would hold the
+  name rejected or disabled (every H9 location and H10). For `D` this means its own project root: the settings files of
+  `D`, of its top level and of its main checkout, and `projects["<main checkout of D>"]` in `.claude.json`. A settings
+  file that cannot be used refuses only the entries it applies to; an approvals file that cannot be parsed refuses
+  project entries.
+- `null` for `mcpServers`, `disabledMcpServers` or `disabledMcpjsonServers` in `.claude.json` and the host settings
+  counts as absent. In `.mcp.json` and `mcp.json`, and for any other wrong type, the file stays unreadable.
+- The working directory is resolved to its physical path. When an ancestor cannot be searched, the path the system
+  reports is used.
 - Each worktree or clone needs its own approval, because relative commands run that checkout's code.
 - Local and user entries start in the working directory, as in the host. The user registered them, so a relative command
   there carries the same exposure as in the host.
+- A relative program such as `./server` stays as written in `ServerConfig`, with the launch directory as `cwd`. The
+  introspector, the one place that starts a process, joins a relative program that contains a separator to an absolute
+  `cwd`. Joining earlier cannot work, because the configuration is validated again there and a directory such as
+  `proj (copy)` would be refused. The join applies to every configuration with a `cwd`; a relative `cwd` is not joined.
+  `server list` looks for the program in the same directory. On Windows `cwd` is passed in its plain drive form
+  (`C:\…`, not `\\?\C:\…`), which `cmd.exe` accepts, while the approval key keeps the canonical form.
 
 **D5. `server approve <name>` is the only way to grant.** It prints the source file, the launch directory, transport,
-command, URL, every argument, every `env` and `headers` entry with name **and** value, an ignored `cwd`, and the
-referenced variables; then it asks. The text is the project's own, before expansion, and `${VAR}` is shown as written.
-Only what the masking rules of section 5 classify as a credential is replaced by `<hidden>`, and the prompt then states
-how many values are hidden and where (`env.API_KEY`, `argument 3`). If the prompt ever needs other rules, it gets its
-own list, because section 5 is a stored format. It refuses an entry with a URL in which the text that step 1 of section
-5.4 masks contains `/`, `?`, `#` or `\`, because the real host could be hidden in it. It refuses when stdin or stderr is
-not a terminal, and inside `run`. There is no `--yes`: the usual caller is an agent, which could otherwise approve on the
-user's behalf. Approval covers the definition, not the files that a command such as `node ./server.js` loads; the prompt
-says so.
+command, URL, every argument, every `env` and `headers` entry with name **and** value, `requirePostQuantum` when it is
+`true`, the connect and discover timeouts, an ignored `cwd`, the names of the top-level fields that are not used for the
+entry's transport (they are part of the digest), and the referenced variables. Directly above the question it repeats
+the command with the number of arguments and environment variables, or the scheme, host and port of the URL with the
+number of headers, because a long definition or URL scrolls the rest away; then it asks. The text is the project's own, before expansion, and `${VAR}` is
+shown as written. Every shown text is quoted, and every character that is not printable ASCII is written as an escape,
+so none can hide or pass for another. An entry that validation would refuse is not asked about; while a variable is
+unset this cannot be told, and the question is asked.
+
+What the masking rules of section 5 classify as a credential decides what may be approved; a *masked part* is a range
+they would replace by a marker, with surrounding white space removed. A **reference** is exactly `${NAME}` with `NAME` =
+`[A-Za-z_][A-Za-z0-9_]*`, so neither `${NAME:-text}` nor `${A}${B}`. A **scheme reference** is `Bearer` or `Basic`, one
+space, then a reference. A **plain value** is empty, only ASCII digits, `true` or `false`.
+
+- Arguments and `env` values: every masked part has to be a reference or a plain value, in arguments also a scheme
+  reference (U12, U13). Then the whole text is shown as written. Otherwise the entry is refused (U11). The refusal names
+  the places (`argument 3`, `env.NAME`), never the text, and the two ways out: a `${NAME}` reference, or registration in
+  the host's local scope, which outranks the project and changes no committed file. All `env` names are treated alike:
+  a list of names that carry code would be incomplete.
+- Text outside masked parts is always shown, defaults included, and `command` is always shown. The prompt of a stdio
+  entry therefore hides nothing.
+- `url` and header values: a header value whose masked parts are references, scheme references or plain values is shown
+  in full. Any other masked part is shown as `<hidden>`, with count and place, because it chooses no local program and
+  the visible host tells where the request goes.
+- A URL has to show the host it reaches, although what is requested is its expansion. It is refused at approval when the
+  text that step 1 of section 5.4 masks contains `/`, `?`, `#`, `\` or `$`, or when it holds a `${…}` and neither writes
+  `scheme://authority` nor starts with one `${…}` that ends the URL or is followed by `/`, `\`, `?` or `#`
+  (`${BASE}/mcp`). A URL refused by this rule is listed, and named by `validate`, as `<redacted>` as a whole, in every
+  scope.
+- Values change after approval, so every launch of a project entry, and therefore `approve` with the environment it runs
+  in, also refuses a URL whose values move the host: the expanded authority is empty or holds `/`, `\`, `?`, `#`, white
+  space, a control character or an `@` that is not written; the expanded scheme is no scheme; or the leading reference
+  gives no URL with a host. A value can still complete a host name or give the port, where the shown text visibly leaves
+  it open.
+
+It also refuses when stdin or stderr is not a terminal, and inside `run`. There is no `--yes`: the usual caller is an
+agent, which could otherwise approve on the user's behalf. Approval covers the definition, not the files that a command
+such as `node ./server.js` loads; the prompt says so. If the prompt ever needs other classifying rules, it gets its own
+list, because section 5 is a stored format.
 **Accepted residual risk:** a process with the user's privileges can allocate a pseudo-terminal or write
 `approvals.json` itself. The terminal check stops an accidental approval, not a hostile local process.
 
@@ -124,12 +176,18 @@ says so.
 without default fails that server and names the variable. A blanked credential is logged by name. Entries of
 `~/.claude/mcp.json` are not expanded, as today. Existing validation messages can print a command path. When a variable
 was substituted, a validation failure is therefore reported without the underlying text: it names the server, the field
-and the variables, never a value.
+and the variables, never a value. The server receives the values and can repeat one in an error, so the CLI writes each
+substituted value of at least 6 characters back as `${NAME}` wherever it prints such text: log lines, error reports, the
+server message of `call` and the failure replies of the helper. Successful tool results pass unchanged.
 
 **D7. A generated package records the definition it was made from (PR 1).** `ConfigFingerprint` hashes the *number* of
 arguments and no value, so `npx pkg-a` and `npx pkg-b` are equal. A second digest, `DefinitionFingerprint`, covers the
 definition as written, before expansion: command, honoured `cwd`, argument texts, environment names and values, header
 names, URL and query. Credentials contribute only a marker (section 5), so rotating one is not a change.
+
+- *Input.* Both digests are computed from a `Transport`, not from a `ServerConfig`: `ServerConfig::build` refuses `$`
+  in a command or argument and a URL such as `${BASE}/mcp`, so a definition as written often is no `ServerConfig`. Digest
+  bytes are unchanged.
 
 - *Storage.* `_meta.json` gains the optional `provenance.definition`. The schema stays at version 3 (`NFR-COM-053`), so
   no existing package becomes unreadable, and a missing field identifies a package that recorded nothing. Changing the
@@ -168,7 +226,11 @@ repository's `.git/worktrees`. On Windows a pointer to a network path is refused
 
 **D10. `CLAUDE_CONFIG_DIR`.** `ClaudeDir` in core is the one place that reads it. A relative value is an error.
 `.claude.json`, user `settings.json`, and the default `servers` and `skills` directories follow it (U4). Output already
-generated under `~/.claude` is neither moved nor searched; regenerate it or pass the directory explicitly.
+generated under `~/.claude` is neither moved nor searched; regenerate it or pass the directory explicitly. A generated
+`SKILL.md`, the generation prompt and the output path hint name the moved directory, with paths inside commands
+single-quoted; without the variable they are unchanged. The skill crate does not read the environment: its callers pass
+the directory. A directory that a skill cannot name verbatim is refused with nothing written, without a fallback to
+`~/.claude`.
 
 **D11. The process environment is trusted; the approval store is still checked.** `HOME`, `CLAUDE_CONFIG_DIR` and
 `XDG_STATE_HOME` choose files that need no approval or hold approvals. Whoever sets them for this process can also set
@@ -207,7 +269,9 @@ logged raw).
 
 ## 4. Blanked names
 
-Case-insensitive for the three proxies, exact otherwise. The list is a snapshot of 2.1.358 kept in one constant.
+Case-insensitive for the three proxies, exact otherwise. On Windows every blanked name, `ANTHROPIC_BASE_URL`
+included, matches without ASCII case, because the environment lookup ignores case. The list is a snapshot of 2.1.358
+kept in one constant.
 
 - Proxies: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`.
 - Anthropic: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_FOUNDRY_API_KEY`,
@@ -478,5 +542,7 @@ verify on the machine that holds the key.
 - Under `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` the host strips credentials and `CLAUDE_CONFIG_DIR` from the environment of
   commands it runs. The CLI then reads `~/.claude.json`, and an entry that needs a stripped variable fails by name.
 - The host sets `CLAUDE_PROJECT_DIR` for the servers it starts; this CLI does not.
+- A project entry with a literal credential in `args` or `env` cannot be approved (U11). Some common definitions are
+  refused too, such as a git URL with a literal fragment as an argument, or `Bearer ${T}` as an `env` value.
 - The blanked list can lag behind the host. A missing name would reach a remote server only from a definition that the
   user registered or approved, and approval shows the referenced names.

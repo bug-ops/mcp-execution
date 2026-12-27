@@ -46,7 +46,7 @@ This SRS specifies, in verifiable `SHALL`/`SHOULD`/`MAY` form, the functional
 behavior of the `mcp-execution` workspace: its seven library crates
 (`mcp-execution-core`, `-introspector`, `-codegen`, `-files`, `-skill`,
 `-server`, `-cli`), of which `-cli` also provides the CLI binary
-(`mcp-execution-cli`) and `-server` the MCP server binary (`mcp-execution`).
+(`mcp-execution-cli`) and `-server` the MCP server binary (`mcp-execution-server`, `mcp-execution` up to 0.13.0).
 Its intended audience is any developer or
 coding agent extending, auditing, or re-implementing part of this system, and
 any reviewer verifying that documented business requirements are actually
@@ -143,8 +143,9 @@ graph LR
   output to disk.
 - **SKILL.md generation** — produce a Claude Code integration document from
   already-generated tools.
-- **CLI server-configuration management** — list/inspect/validate
-  `~/.claude/mcp.json` entries; validate the local runtime.
+- **CLI server-configuration management** — list/inspect/validate the servers
+  registered in Claude Code and in `~/.claude/mcp.json`, approve project
+  (`.mcp.json`) servers; validate the local runtime.
 - **MCP server exposure** — expose the above as MCP tools, with a
   session-based, Claude-driven categorization workflow.
 - **Security validation and hardening** — cross-cutting: input validation,
@@ -217,6 +218,7 @@ None.
 | Target MCP server (client role) | Any MCP server | JSON-RPC over stdio, or Streamable HTTP/SSE | JSON (MCP wire format) |
 | This project's own MCP server (server role) | Claude Code / any MCP client | JSON-RPC over stdio | JSON (MCP wire format), `schemars`-derived tool schemas |
 | `~/.claude/mcp.json` | Local filesystem | File read | JSON |
+| `.claude.json` (local and user scope), `.mcp.json` (project scope), Claude Code settings files | Local filesystem | File read | JSON |
 | `~/.claude/servers/{id}/`, `~/.claude/skills/{id}/` | Local filesystem | File write | TypeScript source, JSON (`_meta.json`, `package.json`, `tsconfig.json`), Markdown+YAML frontmatter (`SKILL.md`) |
 
 #### 3.1.4 Communication Interfaces
@@ -614,9 +616,11 @@ traversal, and pre-existing symlinks at any point along the confined path.
 > Traces to: [[BRD-mcp-execution-2026-07-27#CLI Server Configuration Management]]
 
 **FR-018**: The system shall list, describe, and validate the MCP server
-entries configured in `~/.claude/mcp.json`, reporting a time-boxed
-availability signal per entry for the list view and a full-handshake result
-for the single-target views.
+entries registered in Claude Code (local, project and user scope) and in
+`~/.claude/mcp.json`, reporting a time-boxed availability signal per entry for
+the list view and a full-handshake result for the single-target views. A name
+resolves in the order local, project, user, `~/.claude/mcp.json`; the first
+scope that holds it wins, with no fallback (#786).
 
 - *Rationale*: lets a developer audit configuration quickly (bounded,
   concurrent checks) versus authoritatively (full timeout, single target).
@@ -634,6 +638,16 @@ for the single-target views.
      may legitimately report `unavailable` in `list` while reporting
      `available` in `info`/`validate` — this is a documented, accepted
      trade-off, not a defect.
+  4. A project (`.mcp.json`) entry starts no process and sends no request
+     until `server approve <name>` recorded its digest outside the
+     repository; an edit of the entry voids the approval. `approve` needs a
+     terminal, is refused inside `run` and hides nothing in arguments or
+     environment ([[decisions/ADR-786-claude-code-server-sources]]).
+  5. `${VAR}` and `${VAR:-default}` expand in local, project and user entries,
+     not in `~/.claude/mcp.json`. No expanded value reaches output, logs or
+     generated files.
+  6. Managed policy (`managed-mcp.json`, `allowedMcpServers`,
+     `deniedMcpServers`) is not enforced (#871).
 - *Dependencies*: FR-001, FR-003
 
 **FR-019**: The system shall validate that the local runtime is ready to
@@ -1138,7 +1152,7 @@ with `cargo semver-checks`.
 - *Source*: [[BRD-mcp-execution-2026-07-27]], FR-047
 
 **FR-048** (#670): The system shall keep the documented commands, flags, exit-code values and `--format json`
-output of `mcp-execution-cli`, and the tool names and schemas of the `mcp-execution` server, stable within a major
+output of `mcp-execution-cli`, and the tool names and schemas of the `mcp-execution-server` binary, stable within a major
 version, write results to stdout and diagnostics to stderr, and not promise the text of the human-readable formats.
 
 - *Detail*: [[NFR-mcp-execution-2026-07-27#12.4 Command-line and server-tool contract]] (`NFR-COM-060` to
@@ -1172,7 +1186,8 @@ changelog agree, publish idempotently in dependency order, and complete one rehe
 
 Not applicable — this system holds no persistent database. The only
 structured, durable state is the filesystem itself
-(`~/.claude/mcp.json` read; `~/.claude/servers/{id}/`, `~/.claude/skills/{id}/`
+(`~/.claude/mcp.json`, `.claude.json` and `.mcp.json` read; `~/.claude/servers/{id}/`,
+`~/.claude/skills/{id}/` and `approvals.json` in the per-user state directory
 written) and the in-memory-only session table in `mcp-execution-server`
 (`StateManager`, never persisted to disk, lost on process restart).
 

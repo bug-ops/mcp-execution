@@ -55,9 +55,10 @@ pub struct IntrospectServerParams {
 
     /// Command to start the server (e.g., "npx", "docker").
     ///
-    /// For a server registered in `~/.claude/mcp.json`, pass the command, the arguments, the
-    /// working directory and every environment entry exactly as registered. The generated package
-    /// records them, and a later call of the server by name is refused when they differ from the
+    /// For a server registered under `server_id` in the host's configuration (local, project or
+    /// user scope) or in `~/.claude/mcp.json`, pass the command, the arguments, the working
+    /// directory and every environment entry exactly as registered. The generated package records
+    /// them, and a later call of the server by name is refused when they differ from the
     /// registration; only a credential value (such as a token, key or password) may differ.
     ///
     /// Capped at `mcp_execution_core::MAX_ARG_LEN` (4096 bytes) at runtime; mirrored here as a
@@ -105,7 +106,7 @@ pub struct IntrospectServerParams {
 
 /// Result from introspecting an MCP server.
 ///
-/// Contains tool metadata for Claude to categorize and a session ID
+/// Contains tool metadata for the model to categorize and a session ID
 /// for use with `save_categorized_tools`.
 ///
 /// # Examples
@@ -141,10 +142,10 @@ pub struct IntrospectServerResult {
     pub expires_at: Timestamp,
 }
 
-/// Summary of an introspected tool, returned to Claude for categorization.
+/// Summary of an introspected tool, returned to the model for categorization.
 ///
 /// Includes the tool name, description, and parameter names to help
-/// Claude understand the tool's purpose and assign appropriate categories.
+/// the model understand the tool's purpose and assign appropriate categories.
 ///
 /// # Examples
 ///
@@ -198,7 +199,7 @@ pub struct SaveCategorizedToolsParams {
     /// Session ID from `introspect_server` call
     pub session_id: Uuid,
 
-    /// Tools with Claude's categorization.
+    /// Tools with their categorization.
     ///
     /// The session-specific cap enforced at runtime is `min(introspected tool count,
     /// MAX_TOOL_FILES)`, tighter than the flat limit below in nearly all cases; `MAX_TOOL_FILES`
@@ -208,9 +209,9 @@ pub struct SaveCategorizedToolsParams {
     pub categorized_tools: Vec<CategorizedTool>,
 }
 
-/// A tool with categorization metadata from Claude.
+/// A tool with categorization metadata from the calling model.
 ///
-/// Claude analyzes the tool's purpose and provides:
+/// The model analyzes the tool's purpose and provides:
 /// - A category for grouping related tools
 /// - Keywords for discovery via grep/search
 /// - A concise description for file headers
@@ -228,7 +229,7 @@ pub struct CategorizedTool {
     #[schemars(length(max = 128))]
     pub name: String,
 
-    /// Category assigned by Claude (e.g., "issues", "repos", "users").
+    /// Category assigned by the model (e.g., "issues", "repos", "users").
     ///
     /// Capped at `MAX_CATEGORY_LEN` (100 bytes) at runtime; mirrored here as a literal since
     /// schemars attributes cannot reference a `const`. See [`CategorizedTool::name`]'s doc
@@ -283,6 +284,9 @@ pub struct SaveCategorizedToolsResult {
     /// Non-fatal findings about what the written package leaves behind: a `SKILL.md` that still
     /// names the tools of a server that now lists none. Empty when there is nothing to report.
     pub warnings: Vec<String>,
+
+    /// What running the written tools needs besides this server: the CLI and a script runtime.
+    pub prerequisites: String,
 }
 
 // ============================================================================
@@ -302,10 +306,10 @@ pub struct SaveCategorizedToolsResult {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct ListGeneratedServersParams {
-    /// Base directory to scan, relative to `~/.claude/servers`
-    /// (default: `~/.claude/servers` itself). Confined to that directory: an
-    /// absolute path, a `..` component, or a path that escapes it via a
-    /// symlink is rejected.
+    /// Base directory to scan, relative to the servers directory, which is also the default:
+    /// `~/.claude/servers`, or `servers` under `CLAUDE_CONFIG_DIR` when that variable is set.
+    /// Confined to that directory: an absolute path, a `..` component, or a path that escapes it
+    /// via a symlink is rejected.
     pub base_dir: Option<String>,
 }
 

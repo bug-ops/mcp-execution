@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "mcp-execution": {
+      "command": "mcp-execution-server"
+    }
+  }
+}

@@ -3,10 +3,11 @@
 //! Connects to an MCP server and displays its capabilities, tools, and metadata.
 
 use super::common::{ServerSource, resolve_server_config};
+use crate::redaction::restore_references;
 use anyhow::{Context, Result};
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_core::counted;
-use mcp_execution_introspector::{Introspector, ServerInfo, ToolInfo};
+use mcp_execution_introspector::{Introspector, ServerInfo, ServerSkills, ToolInfo};
 use serde::Serialize;
 use tracing::info;
 
@@ -20,6 +21,8 @@ pub struct IntrospectionResult {
     pub server: ServerMetadata,
     /// List of available tools
     pub tools: Vec<ToolDisplay>,
+    /// Names and descriptions of the skills the server offers; skill content is never fetched.
+    pub skills: ServerSkills,
 }
 
 /// Server metadata for display.
@@ -67,7 +70,7 @@ pub struct ToolDisplay {
 ///
 /// # Process
 ///
-/// 1. Builds `ServerConfig` from CLI arguments or loads from ~/.claude/mcp.json
+/// 1. Builds `ServerConfig` from CLI arguments, or resolves the configured name
 /// 2. Creates an introspector and connects to the server
 /// 3. Discovers server capabilities and tools
 /// 4. Formats the output according to the specified format
@@ -75,10 +78,10 @@ pub struct ToolDisplay {
 ///
 /// # Arguments
 ///
-/// * `source` - Resolved server-selection source: either a `~/.claude/mcp.json`
+/// * `source` - Resolved server-selection source: either a configured server
 ///   name or CLI transport flags with timeout overrides. Timeout overrides
-///   only exist on the `Flags` arm — a `Config` source always uses the
-///   `mcp.json` entry's own `connectTimeoutSecs`/`discoverTimeoutSecs`, so
+///   only exist on the `Flags` arm — a `Config` source always uses its
+///   entry's own `connectTimeoutSecs`/`discoverTimeoutSecs`, so
 ///   there is no "ignored override" state to document.
 /// * `detailed` - Whether to show detailed tool schemas
 /// * `output_format` - Output format (json, text, pretty)
@@ -95,11 +98,9 @@ pub async fn run(
     detailed: bool,
     output_format: OutputFormat,
 ) -> Result<ExitCode> {
-    // Build server config: either from mcp.json or from CLI arguments
     let (server_id, config) = resolve_server_config(source)?.into_parts();
 
     info!("Introspecting server: {}", server_id);
-    info!("Server config: {config:?}");
     info!("Detailed: {}", detailed);
     info!("Output format: {}", output_format);
 
@@ -107,14 +108,15 @@ pub async fn run(
     let introspector = Introspector::new();
 
     // Discover server
-    let server_info = introspector
-        .discover_server(server_id.clone(), &config)
+    let found = introspector
+        .discover_with_skills(server_id.clone(), &config)
         .await
         .with_context(|| {
             format!(
                 "failed to connect to server '{server_id}' - ensure the server is installed and accessible"
             )
         })?;
+    let server_info = found.discovery.info;
 
     info!(
         "Successfully discovered {} from server",
@@ -122,11 +124,22 @@ pub async fn run(
     );
 
     // Build result
-    let result = build_result(&server_info, detailed);
+    let result = build_result(&server_info, shown_skills(found.skills), detailed);
 
     // Format and display output
     crate::formatters::emit(&result, output_format, ExitCode::SUCCESS)
         .context("failed to format introspection results")
+}
+
+/// The skills as they are printed: the reason of a failed listing quotes the server, which may
+/// repeat a value it was given.
+fn shown_skills(skills: ServerSkills) -> ServerSkills {
+    match skills {
+        ServerSkills::Unavailable { reason } => ServerSkills::Unavailable {
+            reason: restore_references(&reason).into_owned(),
+        },
+        other => other,
+    }
 }
 
 /// Builds the introspection result from server info.
@@ -136,9 +149,14 @@ pub async fn run(
 /// # Arguments
 ///
 /// * `server_info` - Server information from introspector
+/// * `skills` - What the server said about its skills
 /// * `detailed` - Whether to include detailed tool schemas
 #[must_use]
-pub fn build_result(server_info: &ServerInfo, detailed: bool) -> IntrospectionResult {
+pub fn build_result(
+    server_info: &ServerInfo,
+    skills: ServerSkills,
+    detailed: bool,
+) -> IntrospectionResult {
     let server = ServerMetadata {
         id: server_info.id.as_str().to_string(),
         name: server_info.name.clone(),
@@ -154,7 +172,11 @@ pub fn build_result(server_info: &ServerInfo, detailed: bool) -> IntrospectionRe
         .map(|tool| build_tool_metadata(tool, detailed))
         .collect();
 
-    IntrospectionResult { server, tools }
+    IntrospectionResult {
+        server,
+        tools,
+        skills,
+    }
 }
 
 /// Builds tool metadata from tool info.
@@ -187,7 +209,7 @@ mod tests {
     use super::*;
     use crate::commands::common::TransportArgs;
     use crate::commands::common::test_isolation::process_per_test;
-    use mcp_execution_core::{REDACTED_PLACEHOLDER, ServerId, ToolName};
+    use mcp_execution_core::{ServerId, ToolName};
     use mcp_execution_introspector::ServerCapabilities;
     use serde_json::json;
 
@@ -248,7 +270,7 @@ mod tests {
             },
         );
 
-        let result = build_result(&server_info, false);
+        let result = build_result(&server_info, ServerSkills::NotOffered, false);
 
         assert_eq!(result.server.id, "test-server");
         assert_eq!(result.server.name, "Test Server");
@@ -290,7 +312,7 @@ mod tests {
             },
         );
 
-        let result = build_result(&server_info, false);
+        let result = build_result(&server_info, ServerSkills::NotOffered, false);
 
         assert_eq!(result.tools.len(), 2);
         assert_eq!(result.tools[0].name, "tool1");
@@ -333,7 +355,7 @@ mod tests {
             },
         );
 
-        let result = build_result(&server_info, true);
+        let result = build_result(&server_info, ServerSkills::NotOffered, true);
 
         assert_eq!(result.tools.len(), 2);
 
@@ -425,6 +447,7 @@ mod tests {
                 input_schema: None,
                 output_schema: None,
             }],
+            skills: ServerSkills::NotOffered,
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -453,6 +476,7 @@ mod tests {
                 input_schema: Some(json!({"type": "object"})),
                 output_schema: Some(json!({"type": "string"})),
             }],
+            skills: ServerSkills::NotOffered,
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -536,7 +560,7 @@ mod tests {
             },
         );
 
-        let result = build_result(&server_info, false);
+        let result = build_result(&server_info, ServerSkills::NotOffered, false);
 
         assert_eq!(result.tools.len(), 3);
         assert_eq!(result.tools[0].name, "alpha");
@@ -662,7 +686,7 @@ mod tests {
             ServerCapabilities::default(),
         );
 
-        let result = build_result(&server_info, false);
+        let result = build_result(&server_info, ServerSkills::NotOffered, false);
 
         assert_eq!(result.server.name, "Empty Server");
         assert_eq!(result.tools.len(), 0);
@@ -698,7 +722,7 @@ mod tests {
             },
         );
 
-        let result = build_result(&server_info, true);
+        let result = build_result(&server_info, ServerSkills::NotOffered, true);
 
         assert_eq!(result.tools.len(), 100);
         assert_eq!(result.tools[0].name, "tool_0");
@@ -761,6 +785,7 @@ mod tests {
                 supports_prompts: false,
             },
             tools: vec![],
+            skills: ServerSkills::NotOffered,
         };
 
         // Test Clone implementation
@@ -843,7 +868,7 @@ mod tests {
             },
         );
 
-        let result = build_result(&server_info, false);
+        let result = build_result(&server_info, ServerSkills::NotOffered, false);
 
         assert!(result.server.supports_tools);
         assert!(result.server.supports_resources);
@@ -983,14 +1008,12 @@ mod tests {
     }
 
     /// Regression test for #336: drives the real CLI-args -> `resolve_server_config`
-    /// -> `run` path (not a bare `ServerConfig::builder()` + `format!` call) with an
-    /// HTTP header carrying a secret, and captures the actual tracing output the
-    /// `--verbose` log line emits. The server connection still fails (no real
-    /// server listening), but the log line fires before that attempt, so the
-    /// capture reflects exactly what a `--verbose` run would print to stderr.
+    /// -> `run` path with an HTTP header carrying a secret, and captures the tracing output of a
+    /// `--verbose` run. The connection fails (no server is listening). The log names the server
+    /// and nothing of its configuration, which holds expanded variables (#786).
     #[tokio::test]
-    async fn test_run_verbose_log_redacts_http_header_secret() {
-        if !process_per_test("test_run_verbose_log_redacts_http_header_secret") {
+    async fn test_run_verbose_log_omits_http_header_secret() {
+        if !process_per_test("test_run_verbose_log_omits_http_header_secret") {
             return;
         }
         let secret_body = "sk-verySECRETtoken1234567890";
@@ -1002,17 +1025,17 @@ mod tests {
         let _ = run(source, false, OutputFormat::Json).await;
 
         let logged = capture.joined();
-        assert!(logged.contains("Authorization"));
-        assert!(logged.contains(REDACTED_PLACEHOLDER));
-        assert!(!logged.contains(secret_body));
+        assert!(logged.contains("Introspecting server: "), "{logged}");
+        assert!(!logged.contains("Authorization"), "{logged}");
+        assert!(!logged.contains(secret_body), "{logged}");
     }
 
     /// Regression test for #336, stdio transport variant: env var values (e.g.
-    /// `GITHUB_TOKEN`) must not leak into the same log line either, exercised
+    /// `GITHUB_TOKEN`) must not leak into the log either, exercised
     /// through the same CLI-args -> `run` path as the HTTP case above.
     #[tokio::test]
-    async fn test_run_verbose_log_redacts_stdio_env_secret() {
-        if !process_per_test("test_run_verbose_log_redacts_stdio_env_secret") {
+    async fn test_run_verbose_log_omits_stdio_env_secret() {
+        if !process_per_test("test_run_verbose_log_omits_stdio_env_secret") {
             return;
         }
         let secret_body = "ghp_verySECRETtoken1234567890abcdef";
@@ -1032,9 +1055,9 @@ mod tests {
         let _ = run(source, false, OutputFormat::Json).await;
 
         let logged = capture.joined();
-        assert!(logged.contains("GITHUB_TOKEN"));
-        assert!(logged.contains(REDACTED_PLACEHOLDER));
-        assert!(!logged.contains(secret_body));
+        assert!(logged.contains("Introspecting server: "), "{logged}");
+        assert!(!logged.contains("GITHUB_TOKEN"), "{logged}");
+        assert!(!logged.contains(secret_body), "{logged}");
     }
 
     #[tokio::test]

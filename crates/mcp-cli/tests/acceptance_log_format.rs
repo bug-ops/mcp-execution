@@ -14,6 +14,7 @@ fn log_format_json_emits_json_log_lines() {
         .args(["--log-format", "json", "completions", "bash"])
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("RUST_LOG", "info")
         .output()
         .expect("run mcp-execution-cli");

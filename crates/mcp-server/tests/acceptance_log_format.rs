@@ -7,19 +7,20 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-const STARTUP_MESSAGE: &str = "Starting mcp-execution";
+const STARTUP_MESSAGE: &str = "Starting mcp-execution-server";
 
 #[test]
 fn log_format_json_emits_json_log_lines() {
     let home = tempfile::tempdir().expect("temp home");
-    let output = Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mcp-execution-server"))
         .args(["--log-format", "json"])
         .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("USERPROFILE", home.path())
         .env("RUST_LOG", "info")
         .stdin(Stdio::null())
         .output()
-        .expect("run mcp-execution");
+        .expect("run mcp-execution-server");
 
     // Only the startup line is checked: stdin EOF before `initialize` also prints a plain error.
     let stderr = String::from_utf8_lossy(&output.stderr);

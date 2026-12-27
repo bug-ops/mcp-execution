@@ -211,6 +211,18 @@ pub enum Transport {
     },
 }
 
+impl AsRef<Self> for Transport {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl AsRef<Transport> for ServerConfig {
+    fn as_ref(&self) -> &Transport {
+        &self.transport
+    }
+}
+
 impl fmt::Debug for Transport {
     /// Redacts the same fields, the same way, as [`ServerConfig`]'s own hand-written impl —
     /// see the "Security" section on that type's doc comment for the full rationale. Kept as a

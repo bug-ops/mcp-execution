@@ -16,6 +16,7 @@ Thank you for your interest in contributing to MCP Code Execution! This document
 - [Submitting Changes](#submitting-changes)
   - [Commit Messages](#commit-messages)
   - [Pull Request Process](#pull-request-process)
+- [Releasing](#releasing)
 - [Running Benchmarks](#running-benchmarks)
 - [Project Architecture](#project-architecture)
 - [Getting Help](#getting-help)
@@ -125,7 +126,7 @@ Key requirements:
 
 2. **Error Handling**
    - Use `thiserror` for library crates (mcp-execution-core, mcp-execution-codegen, etc.)
-   - Use `anyhow` only in binaries: `mcp-execution-cli` and the `mcp-execution` entry point (`crates/mcp-server/src/main.rs`)
+   - Use `anyhow` only in binaries: `mcp-execution-cli` and the `mcp-execution-server` entry point (`crates/mcp-server/src/main.rs`)
    - All errors must implement `std::error::Error`
 
 3. **Public Types Must Be:**
@@ -517,9 +518,10 @@ All pull requests must pass the `CI Success` job, which covers:
 - MSRV check (Rust 1.100)
 - Security audit (cargo-deny)
 - [Lockfile publish age](#lockfile-age-check)
+- `server.json` against the vendored MCP Registry schema
 - Benchmark build
 - Semver check against the latest release tag (a breaking change fails it once that tag is `v1.0.0` or later)
-- Publish dry run, when manifests, `Cargo.lock`, license files, the CI or release workflow, or `.github/scripts/` change
+- Publish dry run, when manifests, `Cargo.lock`, `server.json`, license files, the CI or release workflow, or `.github/scripts/` change
 
 A pull request that changes only files under `specs/`, or `CHANGELOG*`, `LICENSE*` and `SECURITY*` files in the repository root, skips these checks (a root `LICENSE*` change still runs the publish dry run). Changes to READMEs, `CONTRIBUTING.md`, `examples/` and `.github/` Markdown run the checks, because tests read those files. The `crates/*/LICENSE-*` links also run them: the `LICENSE*` exclusion matches only the repository root.
 
@@ -532,6 +534,23 @@ A pull request that changes only files under `specs/`, or `CHANGELOG*`, `LICENSE
 8. **After Approval:**
    - Maintainer will merge using squash merge
    - Delete your feature branch
+
+---
+
+## Releasing
+
+A release has one version. Change it in all of these places:
+
+- `Cargo.toml` (the workspace version and the workspace dependencies)
+- `server.json` (`version` and the version of the package)
+- `plugins/mcp-execution/.claude-plugin/plugin.json`
+
+The release preflight rejects a tag that differs from the workspace or from `server.json`, and a test compares all of them.
+
+Dependabot does not update two pins of the release pipeline. Bump them by hand:
+
+- `mcp-publisher` in the `publish-registry` job of `.github/workflows/release.yml`: the version and the SHA-256 of the `linux_amd64` archive
+- the MCP Registry schema in `.github/schemas/`, together with the `$schema` of `server.json`
 
 ---
 
@@ -605,9 +624,11 @@ mcp-execution/
 │   ├── mcp-codegen/       # mcp-execution-codegen: TypeScript generation
 │   ├── mcp-files/         # mcp-execution-files: virtual filesystem and export
 │   ├── mcp-skill/         # mcp-execution-skill: SKILL.md and saved scripts
-│   ├── mcp-server/        # mcp-execution-server: MCP server (binary `mcp-execution`)
+│   ├── mcp-server/        # mcp-execution-server: MCP server
 │   └── mcp-cli/           # mcp-execution-cli: CLI application
 ├── examples/              # Usage guides and a sample mcp.json
+├── plugins/mcp-execution/ # Plugin bundle for the vendor's directory
+├── server.json            # MCP Registry entry
 └── specs/                 # Specifications; decision records in specs/decisions/
 ```
 

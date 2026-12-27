@@ -41,7 +41,9 @@ mcp-execution-cli generate docker \
 
 ### 2. Configure MCP Servers
 
-Create `~/.claude/mcp.json` with your server configurations:
+A server registered in Claude Code (local, project or user scope) is found by its name; a project (`.mcp.json`) server
+must first be approved with `mcp-execution-cli server approve <name>`. See
+[Configured Servers](../README.md#configured-servers). Other servers go into `~/.claude/mcp.json`:
 
 ```json
 {
@@ -465,7 +467,7 @@ Options:
 - `--arg <ARG>` - Server command argument (repeatable)
 - `--env <KEY=VALUE>` - Environment variable (repeatable)
 - `--servers-dir <DIR>` - Custom output directory
-- `--from-config <NAME>` - Load the server from `~/.claude/mcp.json`
+- `--from-config <NAME>` - Load a [configured server](../README.md#configured-servers)
 - `--dry-run` - Preview the files without writing them
 
 ### Other Commands

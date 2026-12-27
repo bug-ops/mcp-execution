@@ -139,7 +139,8 @@ const MAX_ERROR_TEXT_LEN: usize = 4000;
 /// needs it, without widening this bug-fix change beyond `mcp-execution-cli`.
 #[must_use]
 pub fn escape_error_text(s: &str) -> String {
-    let redacted = mcp_execution_core::redact_urls_in_text(s);
+    let restored = crate::redaction::restore_references(s);
+    let redacted = mcp_execution_core::redact_urls_in_text(&restored);
     mcp_execution_core::untrusted::sanitize_untrusted_text(&redacted, MAX_ERROR_TEXT_LEN)
 }
 
@@ -147,6 +148,29 @@ pub fn escape_error_text(s: &str) -> String {
 #[must_use]
 pub fn error_chain(error: &anyhow::Error) -> String {
     escape_error_text(&format!("{error:#}"))
+}
+
+/// `s` in double quotes, with nothing removed: `"`, `\` and every character that is not printable
+/// ASCII are written as escapes.
+///
+/// The `server approve` prompt shows project text with this, so what the user reads is what the
+/// approval records: no character can hide, move the cursor or pass for an ASCII one.
+#[must_use]
+pub fn quote_exact(s: &str) -> String {
+    let mut quoted = String::with_capacity(s.len() + 2);
+    quoted.push('"');
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            ' '..='~' => quoted.push(c),
+            c => quoted.extend(c.escape_unicode()),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// JSON output formatting.

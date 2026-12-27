@@ -51,8 +51,7 @@ use mcp_execution_core::provenance::{
     DefinitionFingerprint, GenerationProvenance, ToolDigestEntry, ToolEntryDigest,
 };
 use mcp_execution_core::{
-    Error, Result, ServerConfig, UNCATEGORIZED, compare_categories, counted,
-    is_reserved_device_name,
+    Error, Result, Transport, UNCATEGORIZED, compare_categories, counted, is_reserved_device_name,
 };
 use mcp_execution_introspector::{
     MAX_SERVER_NAME_LEN, MAX_SERVER_VERSION_LEN, ServerInfo, ToolInfo,
@@ -350,8 +349,9 @@ impl PackageGenerator<'_> {
     /// # Arguments
     ///
     /// * `server_info` - MCP server introspection data
-    /// * `server_config` - The [`ServerConfig`] used to connect to and introspect the server,
-    ///   used to stamp the `_meta.json` sidecar's [`GenerationProvenance`]
+    /// * `server_config` - The definition of the server, used to stamp the `_meta.json`
+    ///   sidecar's [`GenerationProvenance`]: usually the [`ServerConfig`](mcp_execution_core::ServerConfig) used to introspect it,
+    ///   or the definition as written when the config holds substituted values
     ///
     /// # Returns
     ///
@@ -399,7 +399,7 @@ impl PackageGenerator<'_> {
     pub fn generate(
         &self,
         server_info: &ServerInfo,
-        server_config: &ServerConfig,
+        server_config: &(impl AsRef<Transport> + ?Sized),
     ) -> Result<GeneratedCode> {
         self.generate_with_categories(server_info, server_config, &HashMap::new())
     }
@@ -413,8 +413,9 @@ impl PackageGenerator<'_> {
     /// # Arguments
     ///
     /// * `server_info` - MCP server introspection data
-    /// * `server_config` - The [`ServerConfig`] used to connect to and introspect the server,
-    ///   used to stamp the `_meta.json` sidecar's [`GenerationProvenance`]
+    /// * `server_config` - The definition of the server, used to stamp the `_meta.json`
+    ///   sidecar's [`GenerationProvenance`]: usually the [`ServerConfig`](mcp_execution_core::ServerConfig) used to introspect it,
+    ///   or the definition as written when the config holds substituted values
     /// * `categorizations` - Map of tool name to categorization metadata
     ///
     /// # Returns
@@ -468,7 +469,7 @@ impl PackageGenerator<'_> {
     pub fn generate_with_categories(
         &self,
         server_info: &ServerInfo,
-        server_config: &ServerConfig,
+        server_config: &(impl AsRef<Transport> + ?Sized),
         categorizations: &HashMap<String, ToolCategorization>,
     ) -> Result<GeneratedCode> {
         if categorizations.is_empty() {

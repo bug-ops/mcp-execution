@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-const SERVER_BIN: &str = env!("CARGO_BIN_EXE_mcp-execution");
+const SERVER_BIN: &str = env!("CARGO_BIN_EXE_mcp-execution-server");
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"acceptance","version":"0.0.0"}}}"#;
 const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
 const EXIT_WITHIN: Duration = Duration::from_secs(10);
@@ -75,6 +75,7 @@ impl Server {
                 SERVER_BIN,
             ])
             .env("HOME", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -189,6 +190,7 @@ fn sigterm_stops_the_tree_while_standard_error_is_full() {
     let (_unread, stderr) = std::io::pipe().unwrap();
     let mut child = Command::new(SERVER_BIN)
         .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("RUST_LOG", "trace")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

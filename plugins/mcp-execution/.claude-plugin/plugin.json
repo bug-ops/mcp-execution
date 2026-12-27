@@ -1,0 +1,13 @@
+{
+  "name": "mcp-execution",
+  "version": "0.13.0",
+  "description": "Generate a typed TypeScript SDK from an MCP server and script against it. Needs the mcp-execution server, its CLI and a script runtime installed.",
+  "author": {
+    "name": "bug-ops",
+    "url": "https://github.com/bug-ops"
+  },
+  "homepage": "https://github.com/bug-ops/mcp-execution",
+  "repository": "https://github.com/bug-ops/mcp-execution",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["mcp", "codegen", "typescript", "sdk"]
+}

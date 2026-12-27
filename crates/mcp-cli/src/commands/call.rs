@@ -8,6 +8,7 @@
 //! With `--from-config`, a generated package of that name is compared with the definition first:
 //! a package made from another definition refuses the call before anything starts.
 
+use crate::redaction::restore_references;
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -159,8 +160,10 @@ async fn check_package(server: &ResolvedServer, servers_dir: Option<&Path>) -> R
         Err(MetadataReadError::NotFound) => return without_package(),
         Err(MetadataReadError::SchemaMismatch { .. }) => None,
         Err(error) => {
+            // One line: the report puts a source on lines of its own.
             return Err(CoreError::InvalidArgument(format!(
-                "cannot use {METADATA_FILE_NAME} of '{id}': {error}"
+                "cannot use {METADATA_FILE_NAME} of '{id}': {:#}",
+                anyhow::Error::new(error)
             ))
             .into());
         }
@@ -255,7 +258,10 @@ fn report_failure(message: fmt::Arguments<'_>) {
 fn server_message(text: Option<&ServerText>) -> String {
     text.map_or_else(String::new, |t| {
         let cut = if t.truncated { ", truncated" } else { "" };
-        format!("; server message{cut}: {}", escape_display(&t.text))
+        format!(
+            "; server message{cut}: {}",
+            escape_display(&restore_references(&t.text))
+        )
     })
 }
 

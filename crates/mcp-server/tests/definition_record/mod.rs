@@ -1,6 +1,6 @@
 //! Makes a package through the server's two tools over stdio and reads the definition it recorded.
 //!
-//! The introspected server is a second `mcp-execution`, so the tests need no other binary.
+//! The introspected server is a second `mcp-execution-server`, so the tests need no other binary.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
@@ -13,7 +13,7 @@ use mcp_execution_core::metadata::read_server_metadata;
 use mcp_execution_core::provenance::DefinitionFingerprint;
 use serde_json::{Value, json};
 
-const SERVER_BIN: &str = env!("CARGO_BIN_EXE_mcp-execution");
+const SERVER_BIN: &str = env!("CARGO_BIN_EXE_mcp-execution-server");
 
 /// The arguments the tests pass to the introspected server.
 const ARGS: [&str; 2] = ["--log-format", "text"];
@@ -54,12 +54,13 @@ pub fn recorded(env: &Value) -> DefinitionFingerprint {
     let home = tempfile::tempdir().unwrap();
     let mut child = Command::new(SERVER_BIN)
         .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("USERPROFILE", home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn mcp-execution");
+        .expect("spawn mcp-execution-server");
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let _child = KillOnDrop(child);

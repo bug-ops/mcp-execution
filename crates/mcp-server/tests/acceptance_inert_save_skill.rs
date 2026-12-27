@@ -18,14 +18,15 @@ const MARKER: &str = "BODY-SECRET-MARKER-c40a";
 
 /// Calls `save_skill` once for server `acme` and returns the response.
 fn save_skill(home: &Path, content: &str) -> Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution-server"))
         .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("USERPROFILE", home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn mcp-execution");
+        .expect("spawn mcp-execution-server");
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
     let (tx, rx) = mpsc::channel();

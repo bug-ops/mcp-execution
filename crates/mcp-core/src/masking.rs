@@ -1,7 +1,7 @@
 //! Which parts of a server definition are credentials (ADR-786, section 5).
 //!
 //! [`DefinitionFingerprint`](crate::provenance::DefinitionFingerprint) hashes what these rules
-//! keep. They are a stored format under its domain tag: changing a rule, its order or a word
+//! keep, and `server approve` of the CLI shows by the same rules what it may not print. They are a stored format under its domain tag: changing a rule, its order or a word
 //! alters recorded digests and is a breaking change. Golden vectors pin the result.
 
 use std::ops::Range;
@@ -52,36 +52,102 @@ pub enum Piece<'a> {
 /// Masks an argument, which is a credential as a whole after a credential flag, unless it is a
 /// web URL of a host without userinfo or connection parameters.
 pub fn mask_argument<'a>(previous: Option<&str>, argument: &'a str) -> Vec<Piece<'a>> {
-    if !argument.starts_with('-')
-        && previous.is_some_and(is_credential_flag)
-        && !is_endpoint_url(argument)
-    {
-        vec![Piece::Marker]
-    } else {
-        text(argument)
-    }
+    pieces(argument, argument_credentials(previous, argument))
 }
 
 /// Masks the value of an environment variable.
 pub fn mask_env_value<'a>(name: &str, value: &'a str) -> Vec<Piece<'a>> {
-    if is_credential_name(name) && !is_endpoint_url(value) {
-        vec![Piece::Marker]
-    } else {
-        text(value)
-    }
+    pieces(value, env_credentials(name, value))
 }
 
 /// Masks a `url` field, read as one URL.
 pub fn mask_url(url: &str) -> Vec<Piece<'_>> {
-    let mut ranges = Vec::new();
-    url_ranges(url, 0, &mut ranges);
-    pieces(url, ranges)
+    pieces(url, url_credentials(url))
 }
 
-fn text(value: &str) -> Vec<Piece<'_>> {
+/// The byte ranges of the argument `argument` that are credentials, merged and in order.
+///
+/// `previous` is the argument before it. A range can be empty. These are the ranges that
+/// [`DefinitionFingerprint`](crate::provenance::DefinitionFingerprint) replaces by a marker.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::argument_credentials;
+///
+/// assert_eq!(argument_credentials(Some("--token"), "abc"), [0..3]);
+/// assert_eq!(argument_credentials(None, "--api-key=abc"), [10..13]);
+/// assert!(argument_credentials(None, "serve").is_empty());
+/// ```
+#[must_use]
+pub fn argument_credentials(previous: Option<&str>, argument: &str) -> Vec<Range<usize>> {
+    if !argument.starts_with('-')
+        && previous.is_some_and(is_credential_flag)
+        && !is_endpoint_url(argument)
+    {
+        std::iter::once(0..argument.len()).collect()
+    } else {
+        text_credentials(argument)
+    }
+}
+
+/// The byte ranges of the value of the environment variable or header `name` that are
+/// credentials, merged and in order.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::env_credentials;
+///
+/// assert_eq!(env_credentials("API_KEY", "abc"), [0..3]);
+/// assert!(env_credentials("LOG_LEVEL", "debug").is_empty());
+/// ```
+#[must_use]
+pub fn env_credentials(name: &str, value: &str) -> Vec<Range<usize>> {
+    if is_credential_name(name) && !is_endpoint_url(value) {
+        std::iter::once(0..value.len()).collect()
+    } else {
+        text_credentials(value)
+    }
+}
+
+/// The byte ranges of a `url` field that are credentials, merged and in order.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::url_credentials;
+///
+/// assert_eq!(url_credentials("https://u:p@h/mcp"), [8..11]);
+/// ```
+#[must_use]
+pub fn url_credentials(url: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    url_ranges(url, 0, &mut ranges);
+    merged(ranges)
+}
+
+/// The byte ranges of `url` that the userinfo step alone masks.
+///
+/// A range that holds `/`, `?`, `#` or `\` can hide the host that the client would reach.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::url_userinfo;
+///
+/// assert_eq!(url_userinfo("https://u:p/w@h"), [8..13]);
+/// assert!(url_userinfo("https://h/p?token=x").is_empty());
+/// ```
+#[must_use]
+pub fn url_userinfo(url: &str) -> Vec<Range<usize>> {
+    userinfo_ranges(url).collect()
+}
+
+fn text_credentials(value: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     text_ranges(value, &mut ranges);
-    pieces(value, ranges)
+    merged(ranges)
 }
 
 /// The words of a name, as section 5.1 splits it.
@@ -362,8 +428,8 @@ fn is_host_and_port(text: &str) -> bool {
         || is_port(&text[text.find(':').unwrap_or(text.len())..])
 }
 
-/// Merges ranges that overlap or touch and cuts `value` into kept text and markers.
-fn pieces(value: &str, mut ranges: Vec<Range<usize>>) -> Vec<Piece<'_>> {
+/// Merges ranges that overlap or touch.
+fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.sort_unstable_by_key(|range| range.start);
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {
@@ -372,10 +438,14 @@ fn pieces(value: &str, mut ranges: Vec<Range<usize>>) -> Vec<Piece<'_>> {
             _ => merged.push(range),
         }
     }
+    merged
+}
 
-    let mut pieces = Vec::with_capacity(merged.len() * 2 + 1);
+/// Cuts `value` into kept text and one marker for each of the merged `ranges`.
+fn pieces(value: &str, ranges: Vec<Range<usize>>) -> Vec<Piece<'_>> {
+    let mut pieces = Vec::with_capacity(ranges.len() * 2 + 1);
     let mut kept_from = 0;
-    for range in merged {
+    for range in ranges {
         if kept_from < range.start {
             pieces.push(Piece::Kept(&value[kept_from..range.start]));
         }
@@ -391,6 +461,10 @@ fn pieces(value: &str, mut ranges: Vec<Range<usize>>) -> Vec<Piece<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(value: &str) -> Vec<Piece<'_>> {
+        pieces(value, text_credentials(value))
+    }
 
     /// `#` stands for the marker, as in the tables of ADR-786.
     fn rendered(pieces: &[Piece<'_>]) -> String {
