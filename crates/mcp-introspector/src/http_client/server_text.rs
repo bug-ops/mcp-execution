@@ -312,20 +312,20 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_with_a_backslash_does_not_come_back_as_a_scope() {
-        let secret = r#"{\"key\":\"abc123\"}"#;
+    fn a_key_with_a_backslash_does_not_come_back_as_a_scope() {
+        let key = r#"{\"key\":\"abc123\"}"#;
         let headers = HashMap::from([(
             HeaderName::from_static("x-api-key"),
-            HeaderValue::from_str(secret).unwrap(),
+            HeaderValue::from_str(key).unwrap(),
         )]);
-        let secrets = RequestSecrets::new(&reqwest::Client::new(), "https://h/mcp", None, &headers);
+        let request = RequestSecrets::new(&reqwest::Client::new(), "https://h/mcp", None, &headers);
 
-        let text = secrets.challenge_text(format!(
-            r#"Bearer error="insufficient_scope", scope="{secret}""#
+        let text = request.challenge_text(format!(
+            r#"Bearer error="insufficient_scope", scope="{key}""#
         ));
 
-        assert!(!text.contains("abc123"), "{text}");
-        assert_eq!(BearerChallenge::parse(&text).unwrap().scope, None, "{text}");
+        assert!(!text.contains("abc123"));
+        assert_eq!(BearerChallenge::parse(&text).unwrap().scope, None);
     }
 
     #[test]
