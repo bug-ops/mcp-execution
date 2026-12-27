@@ -206,7 +206,8 @@ pub struct ServerFlags {
     ///
     /// Needs an https URL and a server that offers a hybrid group over TLS 1.3; there is no
     /// fallback. This covers the key exchange only: certificates are still verified with
-    /// classical signatures.
+    /// classical signatures. Without this flag a classical key exchange is accepted and
+    /// reported with a warning.
     ///
     /// HTTP/SSE only: conflicts with a server command. Conflicts with `--from-config`: set
     /// "requirePostQuantum": true in the `mcp.json` entry instead.
@@ -490,6 +491,9 @@ pub enum Commands {
     ///
     /// List, validate and approve the MCP servers registered in Claude Code (local, project and
     /// user scope) and in ~/.claude/mcp.json.
+    ///
+    /// Claude Code's managed policy (managed-mcp.json, allowedMcpServers, deniedMcpServers) is
+    /// not enforced: a server denied there can still be started by name or by flags.
     Server {
         /// Server management action
         #[command(subcommand)]
@@ -499,8 +503,9 @@ pub enum Commands {
     /// Validate runtime environment for MCP tool execution.
     ///
     /// Checks that a supported Node.js (24.7.0+, not 25) is installed (without one, Bun and then
-    /// Deno are probed and `run` is reported to still need Node.js) and that an MCP configuration
-    /// exists, and makes generated TypeScript files executable (Unix only).
+    /// Deno are probed and `run` is reported to still need Node.js), names the servers configured
+    /// in Claude Code (local, project .mcp.json and user scope) and in ~/.claude/mcp.json without
+    /// starting them, and makes generated TypeScript files executable (Unix only).
     #[command(after_long_help = "Examples:\n  mcp-execution-cli setup")]
     Setup,
 

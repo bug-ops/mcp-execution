@@ -287,14 +287,16 @@ pub async fn run(action: ServerAction, output_format: OutputFormat) -> Result<Ex
     }
 }
 
-fn view(registry: &ServerRegistry, source: &SourceRef) -> SourceView {
+/// `source` as output names it.
+pub fn source_view(registry: &ServerRegistry, source: &SourceRef) -> SourceView {
     SourceView {
         scope: source.scope,
         file: registry.display_path(&source.file),
     }
 }
 
-fn source_reports(registry: &ServerRegistry) -> Vec<SourceReport> {
+/// Every place searched for servers, and whether it was read.
+pub fn source_reports(registry: &ServerRegistry) -> Vec<SourceReport> {
     registry
         .sources()
         .map(|(source, state)| {
@@ -307,10 +309,22 @@ fn source_reports(registry: &ServerRegistry) -> Vec<SourceReport> {
                 }
             };
             SourceReport {
-                source: view(registry, source),
+                source: source_view(registry, source),
                 state,
                 reason,
             }
+        })
+        .collect()
+}
+
+/// Every name a readable source holds, with what selecting it yields. Starts nothing.
+pub fn selected_servers(registry: &ServerRegistry) -> Vec<(String, Box<Selected>)> {
+    registry
+        .names()
+        .into_iter()
+        .filter_map(|name| match registry.select(name) {
+            Selection::Found(selected) => Some((name.to_string(), selected)),
+            Selection::Unreadable { .. } | Selection::NotFound => None,
         })
         .collect()
 }
@@ -324,14 +338,7 @@ fn source_reports(registry: &ServerRegistry) -> Vec<SourceReport> {
 /// on the remote server per invocation. A refused entry starts nothing and sends nothing.
 async fn list_servers(output_format: OutputFormat) -> Result<ExitCode> {
     let registry = ServerRegistry::load()?;
-    let selected: Vec<(String, Box<Selected>)> = registry
-        .names()
-        .into_iter()
-        .filter_map(|name| match registry.select(name) {
-            Selection::Found(selected) => Some((name.to_string(), selected)),
-            Selection::Unreadable { .. } | Selection::NotFound => None,
-        })
-        .collect();
+    let selected = selected_servers(&registry);
     let sources = source_reports(&registry);
 
     // An empty list must not stand for a configuration that could not be read.
@@ -346,11 +353,11 @@ async fn list_servers(output_format: OutputFormat) -> Result<ExitCode> {
     // Each status check may include a full MCP introspection attempt; run them concurrently so
     // `list`'s total latency is bounded by the slowest single check, not their sum.
     let checks = selected.into_iter().map(|(name, selected)| {
-        let source = view(&registry, &selected.source);
+        let source = source_view(&registry, &selected.source);
         let shadows = selected
             .shadows
             .iter()
-            .map(|shadow| view(&registry, shadow))
+            .map(|shadow| source_view(&registry, shadow))
             .collect();
         async move {
             ServerEntry {
@@ -437,11 +444,11 @@ async fn show_server_info(server: String, output_format: OutputFormat) -> Result
             .written
             .as_ref()
             .map_or_else(String::new, build_command_string),
-        source: view(&registry, &selected.source),
+        source: source_view(&registry, &selected.source),
         shadows: selected
             .shadows
             .iter()
-            .map(|shadow| view(&registry, shadow))
+            .map(|shadow| source_view(&registry, shadow))
             .collect(),
     };
 

@@ -109,8 +109,8 @@ configs keep working unchanged.
 Set `"requirePostQuantum": true` on an `http` or `sse` entry to accept only a
 post-quantum hybrid TLS key exchange; the URL must be `https://`, and a server
 without a hybrid group is refused. The default, `false`, offers a hybrid group
-first and accepts a classical one. Certificates are verified with classical
-signatures in both modes.
+first and accepts a classical one, with one warning per connection that used
+it. Certificates are verified with classical signatures in both modes.
 
 ## What Does Generation Produce?
 

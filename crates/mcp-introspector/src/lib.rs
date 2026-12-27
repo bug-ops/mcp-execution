@@ -51,6 +51,8 @@ mod process_tree;
 mod server_stderr;
 mod session;
 mod skills;
+#[cfg(test)]
+mod test_log;
 
 // Shared with `mcp-execution-server`'s request stream; not part of this crate's API.
 #[doc(hidden)]
@@ -1343,10 +1345,11 @@ pub(crate) async fn connect_http_client(
         Transport::Http { key_exchange, .. } | Transport::Sse { key_exchange, .. } => *key_exchange,
         _ => KeyExchangePolicy::default(),
     };
-    let client = build_http_client(policy, None).map_err(|source| Error::ConnectionFailed {
-        server: server_id.clone(),
-        source,
-    })?;
+    let client =
+        build_http_client(server_id, policy, None).map_err(|source| Error::ConnectionFailed {
+            server: server_id.clone(),
+            source,
+        })?;
     let transport = StreamableHttpClientTransport::with_client(
         CheckedHttpClient::new(client),
         StreamableHttpClientTransportConfig::with_uri(url)
@@ -1752,14 +1755,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_warns_about_cleartext_credentials_without_printing_them() {
-        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = Arc::clone(&logs);
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || CapturedLog(Arc::clone(&sink)))
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let (log, _guard) = CapturedLog::capture();
         // Port 9 has no listener: the warning precedes the connection attempt.
         let config = ServerConfig::builder()
             .http_transport("http://dummy-user:dummy-pass@0.0.0.0:9/mcp".to_string())
@@ -1771,23 +1767,10 @@ mod tests {
         let result = connect_http_client(&ServerId::new("cleartext").unwrap(), &config).await;
 
         assert!(result.is_err());
-        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let logs = log.text();
         assert!(logs.contains("headers=Authorization, X-Api-Key"), "{logs}");
         for secret in ["dummy-user", "dummy-pass", "dummy-value"] {
             assert!(!logs.contains(secret), "{logs}");
-        }
-    }
-
-    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
         }
     }
 
@@ -1802,6 +1785,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_log::CapturedLog;
 
     // ── listing hints and digest mapping ─────────────────────────────────────
 

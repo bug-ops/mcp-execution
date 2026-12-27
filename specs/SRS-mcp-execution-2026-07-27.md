@@ -652,8 +652,8 @@ scope that holds it wins, with no fallback (#786).
 
 **FR-019**: The system shall validate that the local runtime is ready to
 execute generated tools: Node.js is present and at least version 24.7.0 and not on the 25 line,
-generated `.ts` files are executable (on Unix), and `~/.claude/mcp.json`
-exists.
+generated `.ts` files are executable (on Unix), and it shall report the
+configured servers of every source of FR-001 by name and source.
 
 - *Rationale*: surfaces the most common first-run failure modes before a
   developer tries to execute generated output.
@@ -662,12 +662,19 @@ exists.
 - *Acceptance criteria*:
   1. `setup` fails with a clear error if `node --version` is missing or
      below 24.7.0 or on the 25 line.
-  2. On Unix, every `.ts` file under `~/.claude/servers/` is made
+  2. On Unix, every `.ts` file under the servers directory (`servers` under
+     `CLAUDE_CONFIG_DIR` when set, else `~/.claude/servers/`) is made
      executable, and the count of files changed is reported.
   3. On non-Unix platforms, `setup` reports `servers_dir_found: false` and
      `files_made_executable: 0` unconditionally, never attempting a
      permission-bit operation that doesn't apply.
-- *Dependencies*: none
+  4. `setup` starts no configured server and prints no part of a definition.
+     It says that no server is configured only when no source holds one and
+     every source could be read.
+  5. A source that cannot be read is a warning: the other checks run and the
+     exit status does not change. Only a `~/.claude/mcp.json` that cannot be
+     inspected is an error (#819).
+- *Dependencies*: FR-001
 
 **FR-020**: The system shall generate a shell completion script for
 bash, zsh, fish, powershell, and elvish.
@@ -1248,7 +1255,7 @@ written) and the in-memory-only session table in `mcp-execution-server`
 | FR-016 | Test (unit, drift scenarios) | Missing file → `StaleMetadata`; extra file → non-fatal warning | Passing |
 | FR-017 | Test (unit, symlink scenarios incl. dangling) | Every documented rejection case confirmed | Passing |
 | FR-018 | Test (integration, `server` subcommand) | Time-boxed vs. full-timeout behavior distinguished | Passing |
-| FR-019 | Test (integration, `setup`) | Node version gate; Unix executable-bit behavior; non-Unix zeroed report | Passing |
+| FR-019 | Test (integration, `setup`) | Node version gate; Unix executable-bit behavior; non-Unix zeroed report; configured servers by name and source (`acceptance_setup_servers`) | Passing |
 | FR-020 | Test (unit) | Valid completion script per shell | Passing |
 | FR-021 | Test (regression, CWE-150-adjacent) | Control-sequence-bearing server name escaped in Text/Pretty output | Passing |
 | FR-022 | Test (unit, pinned-shape guard) | `IntrospectServerParams` destructure has no HTTP/SSE field | Passing |
