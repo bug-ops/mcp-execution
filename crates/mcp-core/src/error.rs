@@ -105,6 +105,29 @@ impl fmt::Display for ResourceKind {
     }
 }
 
+/// Why a server that asks for a sign-in has no usable credential.
+///
+/// Carried by [`Error::SignInRequired`], so that a caller can tell the causes apart without
+/// reading the message.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::{Error, ServerId, SignInReason};
+///
+/// let err = Error::SignInRequired {
+///     server: ServerId::new("github").unwrap(),
+///     reason: SignInReason::NotSignedIn,
+/// };
+/// assert!(err.to_string().contains("sign-in required"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignInReason {
+    /// No sign-in exists for this server.
+    NotSignedIn,
+}
+
 /// Main error type for MCP Code Execution.
 ///
 /// All errors in the system use this type, providing consistent error handling
@@ -124,6 +147,36 @@ pub enum Error {
         /// Underlying error cause
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// The server rejected the request with an OAuth challenge and there is no credential
+    /// it accepts.
+    ///
+    /// The message is complete by itself, because some callers print only that. It holds no
+    /// text the server sent.
+    #[error(
+        "sign-in required for MCP server '{server}': set an `Authorization` header with a \
+         credential the server accepts"
+    )]
+    SignInRequired {
+        /// The server that asks for the sign-in
+        server: ServerId,
+        /// Why there is no usable credential
+        reason: SignInReason,
+    },
+
+    /// The server refused the request for lack of scope. It is reported only when the user
+    /// sends no credential in an `Authorization` header or in the URL; a key in another header
+    /// may still be what the server judged.
+    #[error(
+        "insufficient scope for MCP server '{server}'{}",
+        .scope.as_ref().map_or_default(|scope| format!(", it requires: \"{scope}\""))
+    )]
+    InsufficientScope {
+        /// The server that refused the request
+        server: ServerId,
+        /// The scope the server asks for, when it names one made of RFC 6749 scope characters
+        scope: Option<String>,
     },
 
     /// Security policy violation.

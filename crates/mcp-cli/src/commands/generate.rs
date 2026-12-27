@@ -7,7 +7,8 @@
 //! 3. Saves files to `~/.claude/servers/{server-id}/` directory
 
 use super::common::{
-    ServerSource, ServersDir, SkillsDir, derive_server_id_from_path_or_name, resolve_server_config,
+    ServerSource, ServersDir, SkillsDir, connection_error, derive_server_id_from_path_or_name,
+    resolve_server_config,
 };
 use crate::formatters::{escape_display, write_stdout};
 use crate::registry::WrittenDefinition;
@@ -195,7 +196,9 @@ async fn discover_server_info(
     let mut server_info = introspector
         .discover_server(server_id, server_config)
         .await
-        .context("failed to introspect MCP server")?;
+        .map_err(|error| {
+            connection_error(error, || "failed to introspect MCP server".to_string())
+        })?;
 
     info!(
         "Discovered {} from server '{}'",

@@ -68,7 +68,7 @@ pub use hex::lower_hex;
 pub use masking::{argument_credentials, env_credentials, url_credentials, url_userinfo};
 
 // Re-export error types
-pub use error::{Error, ResourceKind, Result};
+pub use error::{Error, ResourceKind, Result, SignInReason};
 
 // Re-export domain types
 pub use types::{

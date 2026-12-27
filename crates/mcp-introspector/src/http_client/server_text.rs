@@ -8,6 +8,7 @@ use http::{HeaderName, HeaderValue};
 use rmcp::model::{ErrorData, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_client::{StreamableHttpError, StreamableHttpPostResponse};
 
+use super::challenge::BearerChallenge;
 use super::error_reply;
 
 /// Shorter parts of a request are not looked for: they match ordinary words.
@@ -83,6 +84,27 @@ impl RequestSecrets {
         }
     }
 
+    /// A `WWW-Authenticate` value. One that repeats the request is cut to what tells the kind
+    /// of refusal: a server that names its metadata often repeats the path of the request.
+    fn challenge_text(&self, header: String) -> String {
+        let challenge = BearerChallenge::parse(&header);
+        // Looked for apart from the header, where its quoted pairs would hide it.
+        let scope_repeats = challenge
+            .as_ref()
+            .and_then(|challenge| challenge.scope.as_ref())
+            .is_some_and(|scope| self.repeated_in(&scope.value));
+        if !scope_repeats && !self.repeated_in(&header) {
+            return header;
+        }
+        match challenge {
+            Some(mut challenge) => {
+                challenge.scope = challenge.scope.filter(|_| !scope_repeats);
+                challenge.reduced(WITHHELD)
+            }
+            None => WITHHELD.to_owned(),
+        }
+    }
+
     /// Withholds the message and data of `error` if either repeats the request.
     fn withhold(&self, error: &mut ErrorData) -> bool {
         let repeats = self.repeated_in(&error.message)
@@ -113,11 +135,11 @@ impl RequestSecrets {
                 E::UnexpectedContentType(found.map(|found| self.header_text(found)))
             }
             E::AuthRequired(mut error) => {
-                error.www_authenticate_header = self.header_text(error.www_authenticate_header);
+                error.www_authenticate_header = self.challenge_text(error.www_authenticate_header);
                 E::AuthRequired(error)
             }
             E::InsufficientScope(mut error) => {
-                error.www_authenticate_header = self.header_text(error.www_authenticate_header);
+                error.www_authenticate_header = self.challenge_text(error.www_authenticate_header);
                 error.required_scope = error.required_scope.map(|scope| self.header_text(scope));
                 E::InsufficientScope(error)
             }
@@ -260,6 +282,59 @@ mod tests {
 
         assert!(secrets.repeated_in("bad token-1234"));
         assert!(!secrets.repeated_in("unsupported version 2025-06-18"));
+    }
+
+    #[test]
+    fn a_challenge_that_repeats_the_path_still_tells_the_refusal() {
+        let secrets = secrets("https://h/tenant-42/mcp");
+        let header = r#"Bearer error="insufficient_scope", scope="a:read", resource_metadata="https://h/.well-known/x/tenant-42/mcp""#;
+
+        let text = secrets.challenge_text(header.to_owned());
+
+        assert!(!text.contains("tenant-42"), "{text}");
+        let challenge = BearerChallenge::parse(&text).unwrap();
+        assert!(challenge.insufficient_scope, "{text}");
+        assert_eq!(challenge.kept_scope(), Some("a:read"), "{text}");
+    }
+
+    #[test]
+    fn a_scope_that_repeats_the_request_is_dropped() {
+        let secrets = secrets("https://h/mcp?k=sk-secret");
+
+        for scope in ["sk-secret", r"sk-\secret"] {
+            let header = format!(r#"Bearer error="insufficient_scope", scope="{scope}""#);
+
+            let text = secrets.challenge_text(header);
+
+            assert!(!text.contains("sk-"), "{text}");
+            assert_eq!(BearerChallenge::parse(&text).unwrap().scope, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_secret_with_a_backslash_does_not_come_back_as_a_scope() {
+        let secret = r#"{\"key\":\"abc123\"}"#;
+        let headers = HashMap::from([(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_str(secret).unwrap(),
+        )]);
+        let secrets = RequestSecrets::new(&reqwest::Client::new(), "https://h/mcp", None, &headers);
+
+        let text = secrets.challenge_text(format!(
+            r#"Bearer error="insufficient_scope", scope="{secret}""#
+        ));
+
+        assert!(!text.contains("abc123"), "{text}");
+        assert_eq!(BearerChallenge::parse(&text).unwrap().scope, None, "{text}");
+    }
+
+    #[test]
+    fn another_challenge_that_repeats_the_request_is_withheld_whole() {
+        let secrets = secrets("https://h/tenant-42/mcp");
+
+        let text = secrets.challenge_text(r#"Basic realm="tenant-42""#.to_owned());
+
+        assert_eq!(text, WITHHELD);
     }
 
     #[test]

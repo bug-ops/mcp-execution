@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Args;
 use mcp_execution_core::ServerId;
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
@@ -26,7 +26,8 @@ use mcp_execution_skill::scripts::{self, ScriptListing};
 use serde::{Deserialize, Serialize};
 
 use super::common::{
-    PackageDirectory, ServerSource, SkillsDir, read_generated_metadata_async, resolve_server_config,
+    PackageDirectory, ServerSource, SkillsDir, connection_error, read_generated_metadata_async,
+    resolve_server_config,
 };
 use super::generate::{ServerIdOrigin, generated_location, name_override};
 use crate::cli::ServerFlags;
@@ -323,7 +324,11 @@ pub async fn run(args: DriftArgs, format: OutputFormat) -> Result<ExitCode> {
     let Discovery { info, hints, .. } = Introspector::new()
         .discover(server_id.clone(), server.config())
         .await
-        .with_context(|| format!("failed to connect to server '{server_id}'"))?;
+        .map_err(|error| {
+            connection_error(error, || {
+                format!("failed to connect to server '{server_id}'")
+            })
+        })?;
 
     let live: Vec<ToolDigestEntry<'_>> = info.tools.iter().map(ToolInfo::digest_entry).collect();
     let provenance = &recorded.provenance;

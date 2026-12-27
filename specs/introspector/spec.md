@@ -245,14 +245,45 @@ results of a `Session` as well.
     status with a JSON-RPC body cannot be told apart from another reply here,
     so it is treated the same way.
   - The values of `WWW-Authenticate` and `Content-Type` in an error are withheld
-    under the same condition.
+    under the same condition. A withheld `Bearer` challenge keeps its scheme,
+    `error="insufficient_scope"` and a `scope` that repeats nothing and may be
+    shown, because a server often names the request path in its metadata URL
+    (#787).
   - Limits: only whole parts are found, so with `/x-${TOKEN}/mcp` or a cookie
     header of several values a server repeating only the token is not detected;
     parts under 6 bytes are not looked for; a server that transforms what
     it repeats is not detected; tool results are data and are not examined;
     `rmcp` logs an unexpected `Content-Type` value before the crate sees it. The
     other way round, an ordinary part of 6 bytes or more, such as the path
-    segment `github`, also hides every server message that contains it.
+    segment `github`, also hides every server message that contains it. The
+    limit on whole parts covers the kept `scope`: one that repeats only a piece
+    of a part, such as `sk-1:read` for the path segment `x-sk-1`, is kept.
+
+### Sign-in required and insufficient scope (#787)
+
+`rmcp` reports every 401 and 403 that carries `WWW-Authenticate` as an OAuth
+refusal, so the crate reads the challenge itself (`http_client/challenge.rs`,
+`http_client/sign_in.rs`):
+
+| Refusal of the handshake, `tools/list` or `tools/call` | Error |
+|---|---|
+| 401 with a `Bearer` challenge | `SignInRequired { reason: NotSignedIn }` |
+| 403 with a `Bearer` challenge whose `error` is `insufficient_scope` | `InsufficientScope`, with the `scope` when it may be shown |
+| anything else | unchanged (`ConnectionFailed`) |
+
+- The scheme and parameter names are matched without case, and a `Bearer`
+  challenge is found after another one in the same header value. `rmcp` hands on
+  the first `WWW-Authenticate` line only, so a `Bearer` challenge on a later line
+  is not seen.
+- With an `Authorization` header from the user, or userinfo in the URL, the
+  rejection stays the ordinary error. Any other header does not count.
+- A `scope` may be shown when it was written without a backslash and holds
+  only RFC 6749 scope characters and spaces. It is cut to 500 characters.
+- The handshake covers `initialize` and `notifications/initialized`. `rmcp`
+  reports a refusal of the second only as a closed channel, so
+  `CheckedHttpClient` notes the refusal where the reply arrives. A request on an
+  open connection is read from the error `rmcp` returns for it.
+- The refused message is not sent again, and no further request is made.
 
 ### Replies that do not decode
 
@@ -283,6 +314,7 @@ returns `ToolCallOutcome::RpcError` and the session stays usable.
 | An HTTP or SSE reply over its limit | `ConnectionFailed` |
 | An SSE reply that does not decode | `ConnectionFailed` in discovery, `ToolCallOutcome::RpcError` for a tool call |
 | `RequireHybrid` and no hybrid group on the server | `ConnectionFailed` |
+| A `Bearer` challenge, and no credential of the user's (#787) | `SignInRequired` or `InsufficientScope` |
 | Accumulated tool count > `MAX_TOOL_COUNT` during paging | `ResourceLimitExceeded { resource: ResourceKind::ToolCount { server_id }, .. }` |
 | Single tool's name/description/schema exceeds its bound | `ResourceLimitExceeded { resource: ResourceKind::ToolNameLength \| DescriptionLength { tool_name } \| InputSchemaSize { tool_name } \| OutputSchemaSize { tool_name }, .. }` |
 | Tool name fails `ToolName::new`'s invariant (e.g. contains `/`, empty) | `ValidationError { field: "tool name", reason }` — hard-fails the *entire* `discover_server` call via `?`-propagation, exactly like an oversized name/description/schema above: a single malformed tool name is not skipped-with-a-warning while the rest of the server's tools are returned (#287) |

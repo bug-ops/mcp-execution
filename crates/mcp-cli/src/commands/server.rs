@@ -4,7 +4,7 @@
 //! resolves, so what `list` shows and what a command starts cannot differ.
 
 use crate::actions::ServerAction;
-use crate::commands::common::refuse_inside_run;
+use crate::commands::common::{is_sign_in_refusal, refuse_inside_run};
 use crate::formatters::{error_chain, escape_error_text, quote_exact};
 use crate::registry::approval::hides_the_host;
 use crate::registry::approval::{DefinitionDigest, shown_header, shown_url};
@@ -722,15 +722,23 @@ async fn validate_command(server_name: String, output_format: OutputFormat) -> R
                 server_name,
                 escape_error_text(&e.to_string())
             );
-            let message = if matches!(server_config.transport(), Transport::Stdio { .. }) {
-                format!(
-                    "Server '{server_name}' command exists but failed to respond to MCP protocol"
-                )
-            } else {
-                format!("Server '{server_name}' endpoint failed to respond to MCP protocol")
-            };
-            invalid(command, message)
+            invalid(
+                command,
+                discovery_failure(&server_name, server_config.transport(), &e),
+            )
         }
+    }
+}
+
+/// What `server validate` says about a discovery that failed. A refusal that the user can act on
+/// is reported as it is; its message holds no server text but the sanitized scope.
+fn discovery_failure(server_name: &str, transport: &Transport, error: &CoreError) -> String {
+    match error {
+        _ if is_sign_in_refusal(error) => error.to_string(),
+        _ if matches!(transport, Transport::Stdio { .. }) => {
+            format!("Server '{server_name}' command exists but failed to respond to MCP protocol")
+        }
+        _ => format!("Server '{server_name}' endpoint failed to respond to MCP protocol"),
     }
 }
 
