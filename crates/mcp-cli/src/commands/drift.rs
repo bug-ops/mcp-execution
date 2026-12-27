@@ -337,7 +337,7 @@ pub async fn run(args: DriftArgs, format: OutputFormat) -> Result<ExitCode> {
             &provenance.config_fingerprint,
             &provenance.tool_digest,
             &recorded.tools,
-            &ConfigFingerprint::compute(server.config()),
+            &ConfigFingerprint::compute(server.written()),
             &live,
         ),
     };

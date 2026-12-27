@@ -17,8 +17,8 @@ Complete examples and guides for generating a typed TypeScript SDK from an MCP s
 Skills can be generated dynamically using the `mcp-execution-server` MCP tools:
 
 ```bash
-# Start the mcp-execution-server and use generate_skill/save_skill tools
-mcp-execution
+# Start the MCP server and use the generate_skill/save_skill tools
+mcp-execution-server
 
 # Or use the mcp-execution-cli to generate files first
 mcp-execution-cli generate --from-config github
@@ -40,7 +40,8 @@ mcp-execution-cli generate docker \
 
 ### 3. For Configuration
 
-Use [mcp.json.example](./mcp.json.example) as a template for your MCP server configuration:
+A server registered in Claude Code needs no entry here: `--from-config` finds it, see
+[Configured Servers](../README.md#configured-servers). For any other server, use [mcp.json.example](./mcp.json.example) as a template for your MCP server configuration:
 
 ```bash
 # Copy example to Claude Code directory
@@ -222,7 +223,7 @@ mcp-execution-cli introspect docker \
 
 ### Workflow 4: Using MCP Server Tools
 
-The `mcp-execution` binary provides an MCP server with 5 tools for SDK generation:
+The `mcp-execution-server` binary provides an MCP server with 5 tools for SDK generation:
 
 Add to your `mcp.json`:
 
@@ -230,7 +231,7 @@ Add to your `mcp.json`:
 {
   "mcpServers": {
     "mcp-execution": {
-      "command": "mcp-execution"
+      "command": "mcp-execution-server"
     }
   }
 }

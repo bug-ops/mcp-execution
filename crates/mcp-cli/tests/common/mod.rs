@@ -322,6 +322,7 @@ impl Sandbox {
             .env(mcp_execution_core::helper_protocol::CLI_PATH_ENV, CLI_BIN)
             .env_remove(mcp_execution_core::helper_protocol::HELPER_ENV)
             .env_remove(mcp_execution_core::helper_protocol::HELPER_TOKEN_ENV)
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("RUST_LOG")
             .env_remove("RUST_BACKTRACE")
             .env_remove("RUST_LIB_BACKTRACE")

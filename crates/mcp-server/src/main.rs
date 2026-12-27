@@ -13,7 +13,7 @@
 //! Run the server via stdio transport:
 //!
 //! ```bash
-//! mcp-execution
+//! mcp-execution-server
 //! ```
 //!
 //! Or configure in `~/.claude/mcp.json`:
@@ -22,7 +22,7 @@
 //! {
 //!   "mcpServers": {
 //!     "mcp-execution": {
-//!       "command": "mcp-execution"
+//!       "command": "mcp-execution-server"
 //!     }
 //!   }
 //! }
@@ -62,10 +62,9 @@ use tokio_util::sync::PollSemaphore;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
-/// Command-line arguments for the `mcp-execution` server binary.
+/// Command-line arguments for the `mcp-execution-server` binary.
 #[derive(Parser)]
 #[command(
-    name = "mcp-execution",
     version,
     about = "MCP server that generates a typed TypeScript SDK from MCP servers",
     long_about = None
@@ -567,7 +566,10 @@ async fn run(args: ServerArgs) -> Result<Stopped> {
     // Registered before the first request, so no server is spawned unwatched.
     let termination = termination_signal()?;
 
-    tracing::info!("Starting mcp-execution v{}", env!("CARGO_PKG_VERSION"));
+    tracing::info!(
+        "Starting mcp-execution-server v{}",
+        env!("CARGO_PKG_VERSION")
+    );
 
     // Wire stdio through a size-bounded codec instead of `stdio()` directly: the
     // default transport's read path bypasses the codec's max-length check entirely.
@@ -1499,25 +1501,25 @@ mod tests {
 
     #[test]
     fn test_server_args_log_format_default_unset() {
-        let args = ServerArgs::parse_from(["mcp-execution"]);
+        let args = ServerArgs::parse_from(["mcp-execution-server"]);
         assert_eq!(args.log_format, None);
     }
 
     #[test]
     fn test_server_args_log_format_json_parses() {
-        let args = ServerArgs::parse_from(["mcp-execution", "--log-format", "json"]);
+        let args = ServerArgs::parse_from(["mcp-execution-server", "--log-format", "json"]);
         assert_eq!(args.log_format, Some(LogFormat::Json));
     }
 
     #[test]
     fn test_server_args_log_format_case_insensitive() {
-        let args = ServerArgs::parse_from(["mcp-execution", "--log-format", "JSON"]);
+        let args = ServerArgs::parse_from(["mcp-execution-server", "--log-format", "JSON"]);
         assert_eq!(args.log_format, Some(LogFormat::Json));
     }
 
     #[test]
     fn test_server_args_log_format_invalid_rejected_by_clap() {
-        let result = ServerArgs::try_parse_from(["mcp-execution", "--log-format", "xml"]);
+        let result = ServerArgs::try_parse_from(["mcp-execution-server", "--log-format", "xml"]);
         assert!(result.is_err());
     }
 
@@ -1550,11 +1552,9 @@ mod tests {
     fn test_server_args_command_name_matches_installed_binary() {
         use clap::CommandFactory;
 
-        // `CARGO_PKG_NAME` is `mcp-execution-server`, but the installed binary (see
-        // `crates/mcp-server/Cargo.toml`'s `[[bin]]`) is `mcp-execution` -- `#[command(name =
-        // ...)]` on `ServerArgs` must override clap's default so `--help`/error output names
-        // the binary users actually run.
-        assert_eq!(ServerArgs::command().get_name(), "mcp-execution");
+        // Registry clients start a `cargo` package by its crate name (#880).
+        assert_eq!(ServerArgs::command().get_name(), env!("CARGO_PKG_NAME"));
+        assert_eq!(env!("CARGO_BIN_NAME"), env!("CARGO_PKG_NAME"));
     }
 
     #[test]
@@ -1615,7 +1615,7 @@ mod tests {
         );
 
         tracing::subscriber::with_default(subscriber, || {
-            tracing::info!("Starting mcp-execution v0.0.0-test");
+            tracing::info!("Starting mcp-execution-server v0.0.0-test");
             tracing::warn!(
                 "invalid value for MCP_EXECUTION_LOG_FORMAT (expected 'text' or 'json'), falling back to text"
             );

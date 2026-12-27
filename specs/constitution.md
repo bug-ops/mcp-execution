@@ -115,7 +115,7 @@ related:
   `#![forbid(unsafe_code)]`, so adding unsafe code there needs a visible change at the
   crate root (#811). Elsewhere the exceptions are `#[expect(unsafe_code, reason = "...")]`
   on the process and signal handling of `mcp-execution-cli`, on the signal disposition query of
-  the `mcp-execution` server binary and on tests (such as those wrapping edition-2024
+  the `mcp-execution-server` binary and on tests (such as those wrapping edition-2024
   `env::set_var`). `clippy::unwrap_used`/`expect_used` are denied outside tests
   (`clippy.toml` exempts `#[cfg(test)]` code; integration tests, benches and
   examples carry a file-level `#![expect]`), and `.cargo/config.toml` sets

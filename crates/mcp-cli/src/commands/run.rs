@@ -29,7 +29,7 @@ use serde::Serialize;
 use tokio::io::AsyncReadExt as _;
 
 use super::common::{ServersDir, SkillsDir, refuse_inside_run};
-use crate::formatters::format_output;
+use crate::formatters::{error_chain, format_output};
 use crate::runner::CANCEL_GRACE;
 use crate::runtime::budget::OutputBudget;
 use crate::runtime::dirs::{RunId, RuntimeDirs, ensure_private_dir};
@@ -668,9 +668,10 @@ async fn save_if_planned(save_plan: Option<SavePlan>, report: &mut RunReport) ->
             exit_code
         }
         Err(error) => {
-            report
-                .notices
-                .push(format!("script succeeded; save failed: {error}"));
+            report.notices.push(format!(
+                "script succeeded; save failed: {}",
+                error_chain(&error.into())
+            ));
             ExitCode::ERROR
         }
     }

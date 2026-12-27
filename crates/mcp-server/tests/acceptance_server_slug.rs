@@ -30,14 +30,15 @@ fn server_slug_schema_is_a_bounded_lowercase_pattern_string() {
 
 fn tool_response(tool: &str, arguments: &Value) -> Value {
     let home = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution-server"))
         .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("USERPROFILE", home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn mcp-execution");
+        .expect("spawn mcp-execution-server");
 
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");

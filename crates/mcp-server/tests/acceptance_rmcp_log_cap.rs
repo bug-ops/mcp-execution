@@ -16,15 +16,16 @@ const SENTINEL: &str = "SENTINEL-rmcp-cap-7f3a";
 
 fn stderr_for(rust_log: &str) -> String {
     let home = tempfile::tempdir().expect("temp home");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution-server"))
         .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("USERPROFILE", home.path())
         .env("RUST_LOG", rust_log)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn mcp-execution");
+        .expect("spawn mcp-execution-server");
 
     let mut stdin = child.stdin.take().expect("stdin");
     writeln!(stdin, "{SENTINEL} is not json").expect("write malformed line");
@@ -49,15 +50,16 @@ fn specific_rmcp_transport_directive_still_reaches_the_peer_line() {
 /// Like [`stderr_for`], but completes the MCP handshake, which `rmcp` reports at INFO.
 fn handshake_stderr_for(rust_log: &str) -> String {
     let home = tempfile::tempdir().expect("temp home");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution-server"))
         .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("USERPROFILE", home.path())
         .env("RUST_LOG", rust_log)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn mcp-execution");
+        .expect("spawn mcp-execution-server");
 
     let mut stdin = child.stdin.take().expect("stdin");
     for message in [

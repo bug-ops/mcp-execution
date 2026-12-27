@@ -137,7 +137,7 @@ pub enum DryRunMode {
 pub struct HelperConfig {
     /// Directory of generated servers. The preload resolves `mcp:<id>` imports against it; the
     /// helper reads each server's recorded `_meta.json` there for dry-run suggestions and
-    /// resolves servers themselves through `~/.claude/mcp.json`.
+    /// resolves server names itself, as `call` does.
     pub servers_dir: PathBuf,
     /// Per-call timeout for the whole run (`run` passes `min(run timeout, DEFAULT_CALL_TIMEOUT)`).
     pub call_timeout: CallTimeout,

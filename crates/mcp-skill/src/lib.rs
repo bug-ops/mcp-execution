@@ -36,7 +36,7 @@ mod stale;
 mod template;
 pub mod types;
 
-pub use context::build_skill_context;
+pub use context::{build_skill_context, build_skill_context_in};
 pub use inert::to_inert_skill_text;
 pub use output_path::{OutputPathError, resolve_skill_output_path, skill_directory_name};
 pub use parser::{
@@ -48,11 +48,11 @@ pub use template::{
     CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md, server_entry_example,
 };
 pub use types::{
-    GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH, MAX_SKILL_DESCRIPTION_LENGTH,
-    MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH, MAX_USE_CASE_HINTS, SaveSkillParams,
-    SaveSkillResult, ServersDirText, ServersDirTextError, SkillCategory, SkillDescription,
-    SkillDescriptionError, SkillDirectoryMismatch, SkillMetadata, SkillName, SkillNameError,
-    SkillTool, ToolExample,
+    ClaudeDirText, ClaudeDirTextError, GenerateSkillParams, GenerateSkillResult,
+    MAX_SERVER_ID_LENGTH, MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH,
+    MAX_USE_CASE_HINT_LENGTH, MAX_USE_CASE_HINTS, SaveSkillParams, SaveSkillResult, ServersDirText,
+    ServersDirTextError, SkillCategory, SkillDescription, SkillDescriptionError,
+    SkillDirectoryMismatch, SkillMetadata, SkillName, SkillNameError, SkillTool, ToolExample,
 };
 
 /// Compiles the README examples as doctests.

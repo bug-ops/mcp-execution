@@ -135,10 +135,38 @@ cargo add mcp-execution-skill         # SKILL.md generation
 
 ## Usage
 
+### Configured Servers
+
+`--from-config <NAME>`, `server list`, `server info` and `server validate` find a server where it is registered. The scopes, highest first:
+
+1. Claude Code's local scope (`~/.claude.json`, keyed by project)
+2. project scope (`.mcp.json` in this directory or a parent; the closest wins)
+3. Claude Code's user scope (`.claude.json`)
+4. `~/.claude/mcp.json`
+
+The first scope that holds the name wins, with no fallback: when a file of that scope or a higher one cannot be read, the name fails. `server list` shows where each server comes from and what it shadows. `${VAR}` and `${VAR:-default}` expand in entries of the first three scopes, not in `~/.claude/mcp.json`.
+
+When `CLAUDE_CONFIG_DIR` is set (to an absolute path), `.claude.json`, the user settings, the default `servers/` and `skills/` directories and the text of generated skills follow it. `~/.claude/mcp.json` does not move.
+
+#### Approving a Project Server
+
+A `.mcp.json` file comes with a repository, so its servers start only after you approve them:
+
+```bash
+mcp-execution-cli server approve github
+```
+
+The command shows the definition, asks, and records its digest outside the repository; any edit of the entry voids the approval. It needs a terminal (standard input and standard error), is refused inside `run` and has no `--yes`. An approved server starts in the directory of its `.mcp.json`. A project server that Claude Code has rejected or disabled stays blocked; servers you registered yourself in local or user scope stay callable.
+
+The prompt hides nothing in the arguments or the environment. A part that looks like a credential must be exactly `${NAME}` (in arguments and headers also `Bearer ${NAME}` or `Basic ${NAME}`), or be empty, digits, `true` or `false`. Otherwise the entry cannot be approved: move the value into a variable, or register the server in local scope. Literal values in URLs and headers are shown as `<hidden>`, and a URL whose hidden part could conceal the host is refused.
+
+> [!WARNING]
+> Managed policy is not enforced: `managed-mcp.json`, `allowedMcpServers` and `deniedMcpServers` have no effect on this command line program ([#871](https://github.com/bug-ops/mcp-execution/issues/871)).
+
 ### Generate TypeScript Tools
 
 ```bash
-# 1. Configure MCP server in ~/.claude/mcp.json
+# 1. Register the MCP server in Claude Code, or in ~/.claude/mcp.json
 # 2. Generate tools
 mcp-execution-cli generate --from-config github
 
@@ -183,7 +211,7 @@ mcp-execution-cli call --from-config github -- create_issue '{"owner":"myorg","r
 
 `call` accepts the same server flags as `generate` (`--from-config`, `--http`, `--sse` or a command) and prints the result as one compact JSON line within the output budget. An empty success prints nothing. A tool error exits 3, a non-object or malformed JSON argument exits 2 without echoing it.
 
-A generated server records a digest of the definition it was made from (command, arguments, environment, URL, header names). Only recognised credentials are left out of the digest; put any other secret in a variable with a credential name, such as `DB_PASSWORD`. An `http`, `https`, `ws` or `wss` URL without userinfo or connection parameters (`;password=…`) and a container image such as `auth-mcp:1.0` are not treated as credentials, so a change of them is detected, and a secret in such a URL's host name, path or query (under a name that is not a credential word) does enter the digest. An image without registry whose name ends in a credential word, such as `vault-key:1.0`, is read as a secret, so a change of its tag is not detected. When the `mcp.json` entry of that name has changed since, `call --from-config` and generated code refuse the call before anything starts and ask you to run `generate` again. For a server generated into another directory, pass `--servers-dir` to `call --from-config`; a directory without that server's package is refused.
+A generated server records a digest of the definition it was made from (command, arguments, environment, URL, header names). Only recognised credentials are left out of the digest; put any other secret in a variable with a credential name, such as `DB_PASSWORD`. An `http`, `https`, `ws` or `wss` URL without userinfo or connection parameters (`;password=…`) and a container image such as `auth-mcp:1.0` are not treated as credentials, so a change of them is detected, and a secret in such a URL's host name, path or query (under a name that is not a credential word) does enter the digest. An image without registry whose name ends in a credential word, such as `vault-key:1.0`, is read as a secret, so a change of its tag is not detected. When the definition registered under that name has changed since, `call --from-config` and generated code refuse the call before anything starts and ask you to run `generate` again. For a server generated into another directory, pass `--servers-dir` to `call --from-config`; a directory without that server's package is refused.
 
 A generated tool file also runs directly with Node.js, one JSON object as the argument. This bypasses the call journal, dry run and output budget, so prefer `call` and `run`:
 
@@ -353,7 +381,7 @@ mcp-execution-cli completions bash
 ```
 
 > [!TIP]
-> Use `--from-config` to load server settings from `~/.claude/mcp.json` instead of manual arguments.
+> Use `--from-config` to load a [configured server](#configured-servers) instead of manual arguments.
 
 ## Upgrading to 1.0
 

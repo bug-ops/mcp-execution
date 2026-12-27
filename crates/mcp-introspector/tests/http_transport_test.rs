@@ -484,9 +484,10 @@ async fn test_discover_server_http_rejects_an_oversized_json_reply() {
     );
 }
 
-/// A non-success reply keeps only a 64 KiB diagnostic prefix (issue #782).
+/// The body of a non-success reply can repeat a secret of the request, so none of it reaches
+/// the error (issue #888). The status does.
 #[tokio::test]
-async fn test_discover_server_http_keeps_a_bounded_prefix_of_an_error_body() {
+async fn test_discover_server_http_keeps_no_error_body() {
     let router = Router::new().route(
         "/mcp",
         axum::routing::post(|| async {
@@ -496,5 +497,6 @@ async fn test_discover_server_http_keeps_a_bounded_prefix_of_an_error_body() {
 
     let cause = discovery_failure_cause(router).await;
 
-    assert_eq!(cause.matches('~').count(), 64 * 1024);
+    assert!(cause.contains("HTTP 400 Bad Request"), "{cause}");
+    assert!(!cause.contains('~'), "{cause}");
 }

@@ -92,6 +92,7 @@ fn run_generate(root: &Path, observed: &Path) -> (Output, String) {
         .arg(observed)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .expect("run mcp-execution-cli");
 

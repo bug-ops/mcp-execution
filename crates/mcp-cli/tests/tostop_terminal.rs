@@ -1,8 +1,8 @@
 //! A stdio server may log to standard error on a terminal with `stty tostop`, although it is not
 //! in the terminal's foreground process group. Without `tostop` it keeps the terminal itself.
 //!
-//! The CLI runs under `sh -c` on a pseudo-terminal created by `fixtures/pty_driver.py` (Python 3
-//! is needed).
+//! The CLI runs as the foreground job on a pseudo-terminal created by `fixtures/pty_driver.py`
+//! (Python 3 is needed).
 //!
 //! Unix only: terminals.
 
@@ -45,18 +45,19 @@ fn run_echo_call(sb: &Sandbox) -> String {
     )
 }
 
-/// Runs the CLI with `args` as the foreground job of a shell on a new terminal, after `setup`,
-/// and returns what the terminal showed.
+/// Runs the CLI with `args` as the foreground job on a new terminal, after `setup`, and returns
+/// what the terminal showed.
 ///
-/// Job control gives the CLI a process group that is not orphaned, as in an interactive shell:
-/// the kernel stops such a group with `SIGTTOU`, while an orphaned one only gets `EIO`.
+/// The driver's job control gives the CLI a process group that is not orphaned, as in an
+/// interactive shell: the kernel stops such a group with `SIGTTOU`, while an orphaned one only
+/// gets `EIO`.
 fn on_terminal(sb: &Sandbox, setup: &str, args: &str) -> String {
-    let shell = format!("set -m; {setup}; '{CLI_BIN}' {args}; echo rc=$?");
+    let job = format!("{setup}; exec '{CLI_BIN}' {args}");
     let mut cmd = sb.command_for("python3");
-    cmd.args(["-I", DRIVER, &shell]);
+    cmd.args(["-I", DRIVER, "--job", &job]);
     let out = run_with_watchdog(&mut cmd, None, WATCHDOG);
     assert_eq!(out.code, Some(0), "pty driver failed: {}", out.stderr);
-    assert!(out.stdout.contains("rc=0"), "{}", out.stdout);
+    assert!(out.stdout.contains("DRIVER-EXIT 0"), "{}", out.stdout);
     out.stdout
 }
 

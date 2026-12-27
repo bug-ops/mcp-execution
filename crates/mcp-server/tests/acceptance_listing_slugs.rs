@@ -20,14 +20,15 @@ const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","param
 const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
 
 fn tool_response(home: &Path, tool: &str, arguments: &Value) -> Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-execution-server"))
         .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("USERPROFILE", home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn mcp-execution");
+        .expect("spawn mcp-execution-server");
 
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");

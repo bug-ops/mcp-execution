@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::context::{distinct_mcp_name, skill_field};
 use crate::inert::{first_command_form, first_mention_form, first_placeholder};
 use crate::parser::frontmatter_block;
-use crate::types::{GenerateSkillResult, ServersDirText, SkillDescription};
+use crate::types::{ClaudeDirText, GenerateSkillResult, ServersDirText, SkillDescription};
 
 /// Errors that can occur during template rendering.
 ///
@@ -117,8 +117,8 @@ impl LoadTimeCatalog {
 
 /// The `mcp.json` text that registers `server_id`, with a placeholder for the server's command.
 ///
-/// `mcp-execution-cli call` and `run` start a server only from such an entry, so a generated skill
-/// and the CLI's warning show the same one.
+/// `mcp-execution-cli call` and `run` start a server that Claude Code has registered, else such an
+/// entry, so a generated skill and the CLI's warning show the same one.
 ///
 /// # Examples
 ///
@@ -152,27 +152,52 @@ pub struct WorkflowPaths {
 }
 
 impl WorkflowPaths {
-    /// `None` means the default directory, written with a literal `~`.
-    pub fn new(server_id: &ServerSlug, servers_dir: Option<&ServersDirText>) -> Self {
+    /// Without a `servers_dir` the servers are under `claude_dir`, and without that under
+    /// `~/.claude`, written with a literal `~`. The commands need no flag for either, since the
+    /// CLI reads `CLAUDE_CONFIG_DIR` itself.
+    pub fn new(
+        server_id: &ServerSlug,
+        servers_dir: Option<&ServersDirText>,
+        claude_dir: Option<&ClaudeDirText>,
+    ) -> Self {
         let mut run = "mcp-execution-cli run".to_string();
         let mut call = format!("mcp-execution-cli call --from-config {server_id}");
+        let in_root = |root: &Path| {
+            let catalog = root.join(server_id.as_str()).join(CATALOG_FILE_NAME);
+            (
+                catalog.display().to_string(),
+                root.join("").display().to_string(),
+            )
+        };
+        let claude_dir = claude_dir.map(|dir| Path::new(dir.as_str()));
+        let saved_script = claude_dir.map_or_else(
+            || format!("~/.claude/skills/{server_id}/scripts/<name>.ts"),
+            |dir| {
+                let script = dir
+                    .join("skills")
+                    .join(server_id.as_str())
+                    .join("scripts")
+                    .join("<name>.ts");
+                format!("'{}'", script.display())
+            },
+        );
         let (catalog_path, servers_root) = servers_dir.map_or_else(
             || {
-                (
-                    format!("~/.claude/servers/{server_id}/{CATALOG_FILE_NAME}"),
-                    "~/.claude/servers/".to_string(),
+                claude_dir.map_or_else(
+                    || {
+                        (
+                            format!("~/.claude/servers/{server_id}/{CATALOG_FILE_NAME}"),
+                            "~/.claude/servers/".to_string(),
+                        )
+                    },
+                    |dir| in_root(&dir.join("servers")),
                 )
             },
             |dir| {
                 let flag = format!("--servers-dir '{}'", dir.as_str());
                 run = format!("{run} {flag}");
                 call = format!("{call} {flag}");
-                let root = Path::new(dir.as_str());
-                let catalog = root.join(server_id.as_str()).join(CATALOG_FILE_NAME);
-                (
-                    catalog.display().to_string(),
-                    root.join("").display().to_string(),
-                )
+                in_root(Path::new(dir.as_str()))
             },
         );
         Self {
@@ -180,7 +205,7 @@ impl WorkflowPaths {
             call_command: call,
             run_command: format!("{run} script.ts"),
             // `run --save` writes under the default skills directory, whatever `--output` was.
-            saved_run_command: format!("{run} ~/.claude/skills/{server_id}/scripts/<name>.ts"),
+            saved_run_command: format!("{run} {saved_script}"),
             save_command: format!("{run} --save <name> script.ts"),
             servers_root,
         }
@@ -479,8 +504,12 @@ pub fn render_skill_md(
     )]
     let listing = serde_json::to_value(Listing::new(context)).expect("Listing is infallible");
     value["listing"] = listing;
-    WorkflowPaths::new(&context.server_id, context.servers_dir.as_ref())
-        .insert_into(&context.server_id, &mut value);
+    WorkflowPaths::new(
+        &context.server_id,
+        context.servers_dir.as_ref(),
+        context.claude_dir.as_ref(),
+    )
+    .insert_into(&context.server_id, &mut value);
 
     // The frontmatter `name:` above is YAML-safe via `to_yaml_block`, but the body's
     // `# {{{skill_name}}}` heading is a separate splice point with a separate safety
@@ -579,6 +608,7 @@ mod tests {
             warnings: vec![],
             use_case_hints: vec![],
             servers_dir: None,
+            claude_dir: None,
         }
     }
 
@@ -1224,12 +1254,41 @@ mod tests {
             "mcp-execution-cli scripts list --server manual1",
             "mcp-execution-cli run ~/.claude/skills/manual1/scripts/<name>.ts",
             "mcp-execution-cli run --save <name> script.ts",
-            "the `manual1` entry under `mcpServers` in `~/.claude/mcp.json`",
+            "the server Claude Code has registered as `manual1`, else the `manual1` entry under \
+             `mcpServers` in `~/.claude/mcp.json`",
             r#"{"mcpServers":{"manual1":{"command":"<server command>","args":[]}}}"#,
         ] {
             assert!(rendered.contains(expected), "{expected}: {rendered}");
             assert!(context.generation_prompt.contains(expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn a_moved_claude_directory_is_named_wherever_the_default_would_be() {
+        let dir = std::env::current_dir().unwrap().join("work claude");
+        let claude_dir = ClaudeDirText::new(&dir).unwrap();
+        let server = ServerSlug::new("acme").unwrap();
+        let context =
+            crate::build_skill_context_in(&server, &[], None, None, None, Some(&claude_dir));
+        let at_load = render_skill_md(&context, CatalogInsertion::AtLoad).unwrap();
+
+        let catalog = dir.join("servers").join("acme").join(CATALOG_FILE_NAME);
+        let skill = dir.join("skills").join("acme");
+        let script = skill.join("scripts").join("<name>.ts");
+        for text in [&at_load, &context.generation_prompt] {
+            assert!(!text.contains("~/.claude/servers"), "{text}");
+            assert!(!text.contains("~/.claude/skills"), "{text}");
+            assert!(text.contains(&catalog.display().to_string()), "{text}");
+            assert!(
+                text.contains(&format!("run '{}'", script.display())),
+                "{text}"
+            );
+            assert!(!text.contains("--servers-dir"), "{text}");
+        }
+        assert_eq!(
+            context.default_output_path_hint,
+            skill.join("SKILL.md").display().to_string()
+        );
     }
 
     /// The header the skill shows must be one `run --save` accepts once its blanks are filled.

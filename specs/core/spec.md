@@ -644,9 +644,9 @@ pub struct ToolDigest(String);        // 64 lowercase hex chars (SHA-256)
 pub struct ToolEntryDigest(String);   // same form, one tool entry; derives Eq + Ord (#688)
 pub struct ToolDigestEntry<'a> { name: &'a str, description: &'a str, input_schema: &'a Value, output_schema: Option<&'a Value>, annotations: Option<&'a ToolAnnotations> } // #[non_exhaustive], pub fields, `new(name, description, input_schema)`
 pub struct DigestFormatError { value: String } // not exactly 64 lowercase hex chars
-impl GenerationProvenance { pub fn capture(config: &ServerConfig, tools: &[ToolDigestEntry<'_>]) -> Self; }
-impl ConfigFingerprint { pub fn compute(config: &ServerConfig) -> Self; }
-impl DefinitionFingerprint { pub fn compute(config: &ServerConfig) -> Self; pub fn as_str(&self) -> &str; }
+impl GenerationProvenance { pub fn capture(definition: &(impl AsRef<Transport> + ?Sized), tools: &[ToolDigestEntry<'_>]) -> Self; }
+impl ConfigFingerprint { pub fn compute(definition: &(impl AsRef<Transport> + ?Sized)) -> Self; }
+impl DefinitionFingerprint { pub fn compute(definition: &(impl AsRef<Transport> + ?Sized)) -> Self; pub fn as_str(&self) -> &str; }
 impl TryFrom<String> for DefinitionFingerprint; // Error = DigestFormatError
 impl ToolDigest { pub fn compute(entries: &[ToolDigestEntry<'_>]) -> Self; }
 impl ToolEntryDigest { pub fn compute(entry: &ToolDigestEntry<'_>) -> Self; pub fn as_str(&self) -> &str; }
@@ -684,6 +684,9 @@ rules, digest input and domain tag `mcp-execution:definition-fingerprint:v1` are
 [[../decisions/ADR-786-claude-code-server-sources]] section 5;
 changing any of them makes calls through existing packages fail until they are generated again. The masking rules live
 in the private module `masking` (`src/masking.rs`).
+
+The same module tells the CLI's approval prompt which byte ranges of a text it masks: `argument_credentials`,
+`env_credentials`, `url_credentials` and `url_userinfo`, `#[doc(hidden)]` and workspace-internal (#786).
 
 #### What provenance does and does not answer
 
@@ -734,18 +737,24 @@ is never hashed**, so a retitle is not drift (the title matters only through the
 existing). The entry domain tag is `mcp-execution:tool-entry:v2` (was `v1`): the preimage changed, so
 every digest recorded before this change differs, which the schema-version bump already makes moot.
 
-`GenerationProvenance::capture(config, tools)` stamps `jiff::Timestamp::now()` and computes both digests
-from the same `ServerConfig`/tool list a `generate` call is generating from, so the recorded
+`GenerationProvenance::capture(definition, tools)` stamps `jiff::Timestamp::now()` and computes both digests
+from the same definition and tool list a `generate` call is generating from, so the recorded
 digest can never drift from the emitted files — see [[../codegen/spec]].
+
+The three functions take anything that lends a `Transport` (`Transport` itself, `ServerConfig`, and the CLI's
+written definition), so a caller can digest a definition as written instead of the one it connects with (#786).
+The digest input and the golden vectors are unchanged.
 
 ### `home` module (`src/home.rs`, #634, #637, #604)
 
 ```rust
 pub struct HomeDir(PathBuf);                       // always absolute
-pub enum HomeDirError { Unknown, NotAbsolute { path: PathBuf }, UnsupportedUserHome { path: PathBuf } }   // thiserror
+pub enum HomeDirError { Unknown, NotAbsolute { path: PathBuf }, UnsupportedUserHome { path: PathBuf }, RelativeClaudeConfigDir }   // thiserror
+pub struct ClaudeDir { /* the Claude Code directory and its `.claude.json` */ }
+impl ClaudeDir { pub fn resolve() -> Result<Self, HomeDirError>; pub fn as_path(&self) -> &Path; pub fn override_dir(&self) -> Option<&Path>; pub fn global_config(&self) -> &Path }
 pub fn expand_home(path: &Path) -> Result<PathBuf, HomeDirError>;
-pub struct ServersDir(PathBuf);                    // default ~/.claude/servers
-pub struct SkillsDir(PathBuf);                     // default ~/.claude/skills
+pub struct ServersDir(PathBuf);                    // default servers/ of ClaudeDir
+pub struct SkillsDir(PathBuf);                     // default skills/ of ClaudeDir
 impl HomeDir { pub fn from_env() -> Result<Self, HomeDirError>; pub fn as_path(&self) -> &Path }
 impl ServersDir { pub fn resolve(Option<PathBuf>) -> Result<Self, HomeDirError>; pub fn server(&self, &ServerId) -> PathBuf; pub fn as_path(&self) -> &Path }
 impl SkillsDir  { pub fn resolve(Option<PathBuf>) -> Result<Self, HomeDirError>; pub fn skill(&self, &ServerId) -> PathBuf; pub fn as_path(&self) -> &Path }
@@ -765,7 +774,12 @@ through it.
   is rejected with `UnsupportedUserHome { path }` (#647): the user database is never consulted, and its text ("a '~name' path (another user's home directory) is not supported; use '~/...' or an absolute path, or './~name' for a directory with that literal name") never echoes the path. `./~name` is returned unchanged. The CLI runner maps it to `INVALID_INPUT` for the options the CLI expands itself;
   `mcp-files` wraps it in the typed `FilesError::HomeDirectory { source }` (#657), which the CLI classifier maps to `INVALID_INPUT` for `UnsupportedUserHome` as well. `x/~` and `.~` are returned unchanged. A path without a leading `~` never reads the home, so an absolute path works
   when the home is unusable.
-- **`ServersDir` / `SkillsDir`.** `resolve(None)` is the default location under the home; `resolve(Some(p))` is
+- **`ClaudeDir` (#786).** The only reader of `CLAUDE_CONFIG_DIR`. Unset or empty: the directory is `~/.claude` and the
+  global configuration is `~/.claude.json`. Set to an absolute path: both are inside it (`<dir>/.claude.json`). A
+  relative value is `RelativeClaudeConfigDir`, whose text names the variable and never the value.
+  `~/.claude/mcp.json` is this project's own file and does not move; explicit directory options win.
+  `override_dir` is the directory only when the variable moved it, for text that writes the default as `~/.claude`.
+- **`ServersDir` / `SkillsDir`.** `resolve(None)` is `servers/` or `skills/` of `ClaudeDir`; `resolve(Some(p))` is
   `expand_home(p)`. `server()` / `skill()` join a `ServerId`, which rejects separators and `..`, so the result cannot leave
   the base.
 
@@ -1423,7 +1437,7 @@ digest, so it is Ask First and lands only with a schema bump.
 | `ServerId`, `ToolName`, `ServerSlug`, `ServerIdError`, `ServerIdSlugError`, `ToolNameError`, `MAX_SERVER_ID_LENGTH` | typed identifiers | The validated server id of `NFR-COM-035` is built here; the slug rule excludes the Windows reserved device names (#696) |
 | `ServerConfig`, `ServerConfigBuilder`, `Transport`, `KeyExchangePolicy` | configuration | Validation runs at construction |
 | `validate_server_config`, `validate_url_scheme`, the `MAX_ARG_*`, `MAX_ENV_*`, `MAX_HEADER_*`, `MAX_URL_LEN` bounds | validation | The bound values are documented limits (`NFR-COM-040`) |
-| `HomeDir`, `HomeDirError`, `ServersDir`, `SkillsDir`, `expand_home` | directories | One resolution of home, servers and skills directories |
+| `HomeDir`, `HomeDirError`, `ClaudeDir`, `ServersDir`, `SkillsDir`, `expand_home` | directories | One resolution of home, Claude Code, servers and skills directories |
 | `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `ConfinementTarget`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_existing`, `resolve_confined_path`, `write_confined_file` | path confinement | Shared by `mcp-execution-skill` and `mcp-execution-server` |
 | `REDACTED_PLACEHOLDER`, `RedactedItems`, `RedactedMapValues`, `RedactedUrl`, `redact_urls_in_text` | redaction | Hand-written `Debug` discipline of the workspace |
 | module `annotations` | tool annotations | `Hint`, `AnnotationTitle`, `ToolAnnotations` (`not_stated()`, no `Default`) |

@@ -8,7 +8,7 @@
 )]
 
 use mcp_execution_core::{Error, ResourceKind, ServerConfig, ServerId};
-use mcp_execution_introspector::{Introspector, ServerInfo};
+use mcp_execution_introspector::{Introspector, ServerInfo, ServerSkills};
 use std::assert_matches;
 use std::error::Error as _;
 use std::os::unix::fs::PermissionsExt;
@@ -118,5 +118,40 @@ async fn a_handshake_reply_over_the_line_cap_fails_connect_with_the_cause() {
             resource: ResourceKind::ResponseLine { .. },
             ..
         })
+    );
+}
+
+const SKILLS_SERVER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/skills":{}}},"serverInfo":{"name":"sh","version":"1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"method":"skills/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":' "$id"
+      cat "$0.result"
+      printf '}\n' ;;
+  esac
+done
+"#;
+
+#[tokio::test]
+async fn a_dropped_skills_reply_keeps_the_tools_and_names_the_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = script_config(dir.path(), SKILLS_SERVER);
+    let nested = format!("{}1{}", r#"{"a":"#.repeat(200), "}".repeat(200));
+    std::fs::write(dir.path().join("server.sh.result"), nested).unwrap();
+
+    let found = Introspector::new()
+        .discover_with_skills(ServerId::new("sh").unwrap(), &config)
+        .await
+        .unwrap();
+
+    assert_eq!(found.discovery.info.tools.len(), 1);
+    assert_matches!(
+        found.skills,
+        ServerSkills::Unavailable { reason } if reason.contains("recursion limit")
     );
 }

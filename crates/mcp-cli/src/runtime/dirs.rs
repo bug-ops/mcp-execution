@@ -379,7 +379,8 @@ pub(crate) fn create_private_file(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-fn ensure_private_dir_blocking(path: &Path) -> Result<()> {
+/// Blocking form of [`ensure_private_dir`].
+pub(crate) fn ensure_private_dir_blocking(path: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

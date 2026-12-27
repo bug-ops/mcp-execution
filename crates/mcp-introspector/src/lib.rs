@@ -50,6 +50,7 @@ mod process_tree;
 #[cfg(unix)]
 mod server_stderr;
 mod session;
+mod skills;
 
 // Shared with `mcp-execution-server`'s request stream; not part of this crate's API.
 #[doc(hidden)]
@@ -58,6 +59,7 @@ pub use codec::{DecodedFrame, RecoveringCodec};
 #[doc(hidden)]
 pub use process_tree::{ProcessTree, kill_spawned_processes};
 pub use session::{CallTimeout, ServerText, Session, ToolCall, ToolCallOutcome};
+pub use skills::{ServerSkills, SkillDiscovery, SkillInfo};
 
 use futures_util::StreamExt;
 use futures_util::stream::{self, Stream};
@@ -78,8 +80,10 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::async_rw::{JsonRpcMessageCodec, JsonRpcMessageCodecError};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
@@ -214,7 +218,7 @@ const HTTP_MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
 /// Cap on a complete `application/json` reply of the HTTP transport.
 const HTTP_MAX_JSON_RESPONSE_SIZE: usize = 16 * 1024 * 1024;
 
-/// Cap on the diagnostic prefix kept of a non-success HTTP response body.
+/// Cap on the prefix read of a non-success HTTP response body; it reaches no error (#888).
 const HTTP_MAX_ERROR_RESPONSE_SIZE: usize = 64 * 1024;
 
 /// Information about an MCP server.
@@ -612,8 +616,8 @@ impl Introspector {
     /// leaving the request to time out (issue #834).
     ///
     /// Over HTTP and SSE, an `application/json` reply is capped at 16 MiB, an SSE event at
-    /// 16 MiB, and the diagnostic prefix kept of an error body at 64 KiB. A reply over a cap
-    /// fails the request.
+    /// 16 MiB, and the prefix read of an error body at 64 KiB; that body reaches no error. A
+    /// reply over a cap fails the request.
     ///
     /// # Examples
     ///
@@ -671,8 +675,55 @@ impl Introspector {
     /// # Ok(())
     /// # }
     /// ```
-    #[tracing::instrument(skip_all, fields(server_id = %server_id))]
     pub async fn discover(&self, server_id: ServerId, config: &ServerConfig) -> Result<Discovery> {
+        self.discover_on_one_connection(server_id, config, SkillsQuery::Skip)
+            .await
+            .map(|found| found.discovery)
+    }
+
+    /// Like [`discover`](Self::discover), but also asks a server that declares the Skills
+    /// extension for its skills, over the same connection.
+    ///
+    /// Only names and descriptions are read, never skill content. A listing that fails, is
+    /// malformed or exceeds the discover timeout is reported as
+    /// [`ServerSkills::Unavailable`] and the tools are still returned. At most 100 skills are
+    /// kept.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`discover_server`](Self::discover_server); the skills listing adds none.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use mcp_execution_core::{ServerConfig, ServerId};
+    /// use mcp_execution_introspector::Introspector;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = ServerConfig::builder().command("server".to_string()).build()?;
+    /// let found = Introspector::new()
+    ///     .discover_with_skills(ServerId::new("demo")?, &config)
+    ///     .await?;
+    /// println!("{:?}", found.skills);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn discover_with_skills(
+        &self,
+        server_id: ServerId,
+        config: &ServerConfig,
+    ) -> Result<SkillDiscovery> {
+        self.discover_on_one_connection(server_id, config, SkillsQuery::List)
+            .await
+    }
+
+    #[tracing::instrument(name = "discover", skip_all, fields(server_id = %server_id))]
+    async fn discover_on_one_connection(
+        &self,
+        server_id: ServerId,
+        config: &ServerConfig,
+        skills: SkillsQuery,
+    ) -> Result<SkillDiscovery> {
         tracing::info!("Discovering MCP server: {}", server_id);
 
         // Defense in depth: since #313, `ServerConfig` can only be obtained already validated
@@ -684,10 +735,10 @@ impl Introspector {
 
         let discovery = match config.transport() {
             Transport::Stdio { command, .. } => {
-                discover_via_stdio_process(&server_id, command, config).await?
+                discover_via_stdio_process(&server_id, command, config, skills).await?
             }
             Transport::Http { .. } | Transport::Sse { .. } => {
-                discover_via_http(&server_id, config).await?
+                discover_via_http(&server_id, config, skills).await?
             }
             _ => return Err(Error::InvalidArgument("unsupported transport".to_string())),
         };
@@ -699,11 +750,21 @@ impl Introspector {
             counted(info.tools.len(), "tool", "tools")
         );
 
-        Ok(Discovery {
-            info,
-            hints: discovery.hints,
+        Ok(SkillDiscovery {
+            discovery: Discovery {
+                info,
+                hints: discovery.hints,
+            },
+            skills: discovery.skills,
         })
     }
+}
+
+/// Whether a discovery also asks the server for its skills.
+#[derive(Debug, Clone, Copy)]
+enum SkillsQuery {
+    Skip,
+    List,
 }
 
 /// Server name, version, and feature-support flags extracted from an MCP
@@ -739,10 +800,27 @@ struct DiscoveryResult {
     peer_meta: PeerMeta,
     /// Listing freshness hints, most conservative across pages.
     hints: ListingHints,
+    /// What the server said about its skills; `NotOffered` when it was not asked.
+    skills: ServerSkills,
+}
+
+/// The program to start for `command`: a relative one that names a directory is looked up
+/// from an absolute `cwd` on every platform, as Unix does by itself and Windows does not.
+///
+/// The join happens here and not before [`ServerConfig`] is built, because validation refuses
+/// metacharacters that a directory name such as `proj (copy)` may contain. A bare name stays a
+/// `PATH` lookup, and a relative `cwd` leaves the program as it is.
+fn program_path<'a>(command: &'a str, cwd: Option<&Path>) -> Cow<'a, Path> {
+    match cwd {
+        Some(cwd) if cwd.is_absolute() && command.contains(std::path::is_separator) => {
+            Cow::Owned(cwd.join(command))
+        }
+        _ => Cow::Borrowed(Path::new(command)),
+    }
 }
 
 /// Spawns the MCP server subprocess of a stdio transport, with piped stdin/stdout so it can
-/// be driven over stdio.
+/// be driven over stdio. The program is resolved by [`program_path`].
 ///
 /// The returned [`ProcessTree`] stops the server and everything it started when dropped. That
 /// covers the case where the future owning it is dropped half way, e.g. a caller racing
@@ -762,10 +840,11 @@ pub(crate) fn spawn_introspection_child(
     // `command` comes from the caller's `Transport::Stdio { command, .. }` destructure, so a
     // missing command is unrepresentable here — no `config.command().unwrap_or_default()`
     // fallback (and its empty-string sentinel) needed.
-    let mut command = tokio::process::Command::new(command);
+    let cwd = config.cwd().map(PathBuf::as_path);
+    let mut command = tokio::process::Command::new(&*program_path(command, cwd));
     command.args(config.args());
     command.envs(config.env());
-    if let Some(cwd) = config.cwd() {
+    if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
     command.stdin(Stdio::piped());
@@ -811,11 +890,12 @@ async fn discover_via_stdio_process(
     server_id: &ServerId,
     command: &str,
     config: &ServerConfig,
+    skills: SkillsQuery,
 ) -> Result<DiscoveryResult> {
     let mut child = spawn_introspection_child(server_id, command, config)?;
     let stdio = take_child_stdio(server_id, &mut child)?;
 
-    let discovery = discover_via_stdio(server_id, config, stdio).await;
+    let discovery = discover_via_stdio(server_id, config, stdio, skills).await;
 
     // The server is spawned solely for this discovery round-trip, so its tree is stopped and
     // the leader reaped here, regardless of outcome.
@@ -1098,6 +1178,7 @@ async fn list_discovery(
     server_id: &ServerId,
     config: &ServerConfig,
     client: &rmcp::service::RunningService<RoleClient, ()>,
+    skills: SkillsQuery,
 ) -> Result<DiscoveryResult> {
     // List tools page by page, bounded by the discover timeout overall and bailing out early
     // if the accumulated count exceeds MAX_TOOL_COUNT (see `list_tools_bounded`'s docs).
@@ -1113,10 +1194,16 @@ async fn list_discovery(
     // Extract name, version, and capabilities from the MCP handshake result.
     let peer_meta = extract_peer_meta(config, client.peer_info().as_deref());
 
+    let skills = match skills {
+        SkillsQuery::Skip => ServerSkills::NotOffered,
+        SkillsQuery::List => skills::list_server_skills(server_id, config, client).await,
+    };
+
     Ok(DiscoveryResult {
         tools: tool_list,
         peer_meta,
         hints,
+        skills,
     })
 }
 
@@ -1136,16 +1223,27 @@ async fn discover_via_stdio(
     server_id: &ServerId,
     config: &ServerConfig,
     transport: (tokio::process::ChildStdout, tokio::process::ChildStdin),
+    skills: SkillsQuery,
 ) -> Result<DiscoveryResult> {
     let watch = ReplyWatch::any_lost_reply();
     let discovery = async {
         let halves = stdio_halves(transport, watch.clone());
         let client = connect_bounded(server_id, config, ().serve(halves)).await?;
-        list_discovery(server_id, config, &client).await
+        list_discovery(server_id, config, &client, skills).await
     }
     .await;
     // The transport failure a dropped line causes says nothing; the dropped line does.
-    discovery.map_err(|error| watch.lost().map_or(error, |lost| lost.to_error(server_id)))
+    let lost = watch.lost().map(|lost| lost.to_error(server_id));
+    match (discovery, lost) {
+        (Ok(mut found), Some(lost)) => {
+            if let ServerSkills::Unavailable { reason } = &mut found.skills {
+                *reason = skills::failure_reason(&lost);
+            }
+            Ok(found)
+        }
+        (Ok(found), None) => Ok(found),
+        (Err(error), lost) => Err(lost.unwrap_or(error)),
+    }
 }
 
 /// Builds the bounded sink/stream pair over a child's stdio.
@@ -1187,9 +1285,13 @@ pub(crate) fn stdio_halves(
 /// header, which rmcp rejects as `StreamableHttpError::ReservedHeaderConflict`),
 /// or [`Error::ResourceLimitExceeded`] if the accumulated tool count exceeds
 /// [`MAX_TOOL_COUNT`].
-async fn discover_via_http(server_id: &ServerId, config: &ServerConfig) -> Result<DiscoveryResult> {
+async fn discover_via_http(
+    server_id: &ServerId,
+    config: &ServerConfig,
+    skills: SkillsQuery,
+) -> Result<DiscoveryResult> {
     let client = connect_http_client(server_id, config).await?;
-    list_discovery(server_id, config, &client).await
+    list_discovery(server_id, config, &client, skills).await
 }
 
 /// Connects an rmcp client over Streamable HTTP, bounded by the connect timeout.
@@ -1556,6 +1658,24 @@ fn fallback_server_name(config: &ServerConfig) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn program_path_joins_only_a_relative_path_to_an_absolute_cwd() {
+        let cwd = std::env::temp_dir().join("proj (copy)");
+        let absolute = cwd.join("bin").join("server").display().to_string();
+
+        for command in ["./server", "bin/server"] {
+            assert_eq!(program_path(command, Some(&cwd)), cwd.join(command));
+        }
+        for (command, cwd) in [
+            ("server", Some(cwd.as_path())),
+            (absolute.as_str(), Some(cwd.as_path())),
+            ("./server", Some(Path::new("relative"))),
+            ("./server", None),
+        ] {
+            assert_eq!(program_path(command, cwd).as_os_str(), command, "{cwd:?}");
+        }
+    }
+
     #[test]
     fn capture_annotations_treats_an_empty_object_like_absent_annotations() {
         assert_eq!(capture_annotations(None, None), None);

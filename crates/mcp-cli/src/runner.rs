@@ -46,6 +46,7 @@ struct RedactingWriter<W>(W);
 impl<W: Write> Write for RedactingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let text = String::from_utf8_lossy(buf);
+        let text = crate::redaction::restore_references(&text);
         self.0
             .write_all(mcp_execution_core::redact_urls_in_text(&text).as_bytes())?;
         // The whole input was consumed and forwarded (redaction only ever

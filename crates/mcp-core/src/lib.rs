@@ -64,6 +64,9 @@ pub use category::{UNCATEGORIZED, compare_categories};
 #[doc(hidden)]
 pub use hex::lower_hex;
 
+#[doc(hidden)]
+pub use masking::{argument_credentials, env_credentials, url_credentials, url_userinfo};
+
 // Re-export error types
 pub use error::{Error, ResourceKind, Result};
 
@@ -83,7 +86,7 @@ pub use command::{
 };
 
 // Re-export home-directory resolution
-pub use home::{HomeDir, HomeDirError, ServersDir, SkillsDir, expand_home};
+pub use home::{ClaudeDir, HomeDir, HomeDirError, ServersDir, SkillsDir, expand_home};
 
 // Re-export path helpers shared by confinement checks
 pub use path::{

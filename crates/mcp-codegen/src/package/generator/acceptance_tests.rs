@@ -8,7 +8,7 @@ use mcp_execution_core::metadata::{
     MAX_METADATA_FILE_BYTES, METADATA_FILE_NAME, ResultTypeOrigin, ServerMetadata,
 };
 use mcp_execution_core::untrusted::MAX_UNTRUSTED_FIELD_LEN;
-use mcp_execution_core::{ServerId, ToolName};
+use mcp_execution_core::{ServerConfig, ServerId, ToolName};
 use mcp_execution_introspector::{
     MAX_SCHEMA_SIZE_BYTES, MAX_TOOL_COUNT, MAX_TOOL_DESCRIPTION_LEN, MAX_TOOL_NAME_LEN,
     ServerCapabilities,

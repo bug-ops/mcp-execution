@@ -48,14 +48,15 @@ fn introspect_server_reaps_its_child_when_started_with_sigchld_ignored() {
             "-e",
             "$SIG{CHLD} = 'IGNORE'; exec @ARGV or die \"exec: $!\"",
         ])
-        .arg(env!("CARGO_BIN_EXE_mcp-execution"))
+        .arg(env!("CARGO_BIN_EXE_mcp-execution-server"))
         .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("RUST_LOG", "warn")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn mcp-execution through perl");
+        .expect("spawn mcp-execution-server through perl");
 
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");

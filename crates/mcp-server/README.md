@@ -8,30 +8,42 @@
 
 MCP server that generates a typed TypeScript SDK from MCP servers, leaning on the calling model's natural language understanding for tool categorization.
 
+mcp-name: io.github.bug-ops/mcp-execution
+
 ## Installation
 
-```bash
-cargo install mcp-execution-server
-```
+The server generates the SDK; calling the generated tools needs the command line program and a
+script runtime too. Install all three:
 
-The install uses the `Cargo.lock` shipped with the release, so dependency fixes arrive with a new release.
+1. The server and the command line program:
 
-Pre-built `mcp-execution` binaries are attached to each
+   ```bash
+   cargo install --locked mcp-execution-server mcp-execution-cli
+   ```
+
+2. A script runtime: Node.js 24.7.0 or newer (not the end-of-life 25 line). Generated tool files
+   also run under Bun and Deno, but `mcp-execution-cli run` needs Node.js. Check the setup with
+   `mcp-execution-cli setup`.
+
+`--locked` installs the dependency versions shipped with the release, so dependency fixes arrive
+with a new release.
+
+> [!IMPORTANT]
+> `cargo install` needs Rust 1.100 or later.
+
+Pre-built binaries are attached to each
 [GitHub release](https://github.com/bug-ops/mcp-execution/releases/latest) as
-`mcp-execution-<platform>.tar.gz` (`.zip` on Windows), for `linux`, `macos` and `windows` on
-`amd64` and `arm64`.
+`mcp-execution-server-<platform>.tar.gz` (`.zip` on Windows), for `linux`, `macos` and `windows`
+on `amd64` and `arm64`. Releases up to 0.13.0 name the server binary and its archives
+`mcp-execution`.
 
 Or build from the workspace root:
 
 ```bash
-# Build from workspace root
 cargo build --release -p mcp-execution-server
 
-# Binary: target/release/mcp-execution
+# Binary: target/release/mcp-execution-server
 ```
-
-> [!IMPORTANT]
-> Requires Rust 1.100 or later.
 
 ## Usage
 
@@ -39,14 +51,14 @@ cargo build --release -p mcp-execution-server
 
 ```bash
 # Direct execution
-mcp-execution
+mcp-execution-server
 
 # Or via cargo
 cargo run -p mcp-execution-server
 ```
 
 > [!NOTE]
-> The `mcp-execution` binary parses its command-line arguments: `--help`/`--version` are
+> The `mcp-execution-server` binary parses its command-line arguments: `--help`/`--version` are
 > supported, and unknown arguments now exit with code 2 instead of being silently ignored.
 > `--log-format {text,json}` selects the diagnostic log format written to stderr (default
 > `text`); it falls back to the `MCP_EXECUTION_LOG_FORMAT` environment variable when the flag
@@ -61,7 +73,7 @@ Add to `~/.claude/mcp.json`:
 {
   "mcpServers": {
     "mcp-execution": {
-      "command": "mcp-execution"
+      "command": "mcp-execution-server"
     }
   }
 }
@@ -87,9 +99,12 @@ async fn main() -> anyhow::Result<()> {
 
 ## MCP Tools
 
+Every tool carries a title and read-only and destructive annotations.
+
 ### `introspect_server`
 
-Connect to an MCP server and discover its tools.
+*Introspect MCP server.* Connect to an MCP server and discover its tools. It starts the command it
+is given.
 
 ```json
 {
@@ -101,11 +116,12 @@ Connect to an MCP server and discover its tools.
 }
 ```
 
-`cwd` is optional. For a server registered in `~/.claude/mcp.json`, pass its command, arguments, `cwd` and every environment entry unchanged; only a credential value (under a name such as token, key or password, and not an `http(s)` or `ws(s)` URL without userinfo or connection parameters) may differ. The generated server records this definition, and a later call by name is refused when it differs from the registered entry.
+`cwd` is optional. For a server registered in the host's configuration (local, project or user
+scope) or in `~/.claude/mcp.json`, pass its command, arguments, `cwd` and every environment entry unchanged; only a credential value (under a name such as token, key or password, and not an `http(s)` or `ws(s)` URL without userinfo or connection parameters) may differ. The generated server records this definition, and a later call by name is refused when it differs from the registered entry.
 
 ### `save_categorized_tools`
 
-Generate TypeScript files using Claude's categorization.
+*Generate TypeScript SDK.* Generate TypeScript files using the model's categorization.
 
 ```json
 {
@@ -123,19 +139,25 @@ Generate TypeScript files using Claude's categorization.
 
 ### `list_generated_servers`
 
-List all servers with generated SDK files. `generated_at` is an RFC 3339 timestamp; a fraction of a
+*List generated SDKs.* List all servers with generated SDK files. `generated_at` is an RFC 3339 timestamp; a fraction of a
 second drops its trailing zeros, as in `expires_at` of `introspect_server`.
 
 ### `generate_skill`
 
-Analyze generated files and return context for SKILL.md generation. A server id containing `---` is refused, because no skill for it could be saved. With a custom `servers_dir`, the result carries it back as the `servers_dir` key.
+*Prepare skill context.* Analyze generated files and return context for SKILL.md generation. A server id containing `---` is refused, because no skill for it could be saved. With a custom `servers_dir`, the result carries it back as the `servers_dir` key.
 
 ### `save_skill`
 
-Save generated SKILL.md content to the filesystem. Content a host would act on when it loads the skill is refused: a load-time command (also one that forms once placeholders are substituted), any `---` inside the frontmatter, and frontmatter keys that change what the host may do or substitute (such as `hooks`, `allowed-tools` or `arguments`). Keep the frontmatter to `name` and `description`.
+*Save skill file.* Save generated SKILL.md content to the filesystem. Content a host would act on when it loads the skill is refused: a load-time command (also one that forms once placeholders are substituted), any `---` inside the frontmatter, and frontmatter keys that change what the host may do or substitute (such as `hooks`, `allowed-tools` or `arguments`). Keep the frontmatter to `name` and `description`.
 
 > [!NOTE]
 > Sessions expire automatically after 30 minutes with lazy cleanup.
+
+## Served Skill
+
+The server offers one skill, `generate-tool-sdk`, which describes how to use its tools. A client
+with the Skills extension lists and reads it through `skills/list` and `skills/get`; any client can
+read it as the resource `skill://generate-tool-sdk/SKILL.md`.
 
 ## Workflow
 

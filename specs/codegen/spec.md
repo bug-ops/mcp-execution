@@ -72,8 +72,9 @@ impl<'a> PackageGenerator<'a> {
     // tool name). Parsing is internal, so ObservedShapes stays out of the public API. Without
     // this call the output is unchanged. See [[#13.8 Observed result shapes (#587)]].
     pub fn with_observed_shapes(self, jsonl: &str) -> Self;
-    pub fn generate(&self, server_info: &ServerInfo, server_config: &ServerConfig) -> Result<GeneratedCode>;
-    pub fn generate_with_categories(&self, server_info: &ServerInfo, server_config: &ServerConfig, categorizations: &HashMap<String, ToolCategorization>) -> Result<GeneratedCode>;
+    // `definition` is what `_meta.json` records as provenance: the CLI passes the definition as written (#786).
+    pub fn generate(&self, server_info: &ServerInfo, definition: &(impl AsRef<Transport> + ?Sized)) -> Result<GeneratedCode>;
+    pub fn generate_with_categories(&self, server_info: &ServerInfo, definition: &(impl AsRef<Transport> + ?Sized), categorizations: &HashMap<String, ToolCategorization>) -> Result<GeneratedCode>;
 }
 pub struct ToolCategorization { pub category: String, pub keywords: Vec<String>, pub short_description: String }
 
@@ -112,8 +113,8 @@ of the sanitizers documented below, run **before** rendering.
 ## 3. Input Contract
 
 `generate`/`generate_with_categories` accept `&ServerInfo` (from
-[[../introspector/spec]]), `&ServerConfig` (issue #468 — the config used to connect to and
-introspect the server, consumed only to stamp `_meta.json`'s `provenance` field; see
+[[../introspector/spec]]), a server definition (`&impl AsRef<Transport>`, issue #468 — a `ServerConfig`, or the
+definition as written that the CLI passes (#786); consumed only to stamp `_meta.json`'s `provenance` field; see
 [[../core/spec#provenance module (src/provenance.rs)]]), and an optional `HashMap<String, ToolCategorization>`
 keyed by the tool's **raw** name (`ToolInfo.name`), not its
 display-sanitized `typescript_name` — every lookup in
@@ -556,7 +557,7 @@ already exceed the cap for large servers.
   from that one conversion at the same degrade stage (FR-032.11, issue #295's single-walk rule).
 - An object schema with no properties renders `{ [key: string]: unknown }` when
   `additionalProperties` is absent or `true`, and `Record<string, never>` when it is `false`.
-- Two `generate`/`generate_with_categories` calls against identical `ServerInfo`/`ServerConfig`
+- Two `generate`/`generate_with_categories` calls against identical `ServerInfo` and definition
   input agree on `_meta.json`'s `provenance.config_fingerprint`, `provenance.definition` and `provenance.tool_digest` —
   only `provenance.generated_at` differs between runs (issue #468). `_meta.json`'s digest is
   computed from `server_info.tools`, not from the generated `.ts` files' content, so it does

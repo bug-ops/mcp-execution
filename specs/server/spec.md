@@ -104,13 +104,18 @@ impl PendingGeneration {
 
 ## 3. MCP Tools Exposed
 
+The server crate installs one executable, `mcp-execution-server`, named after the crate (#880): registry metadata
+identifies a `cargo` package by name only, so a client starts the binary by that name. It replaces the earlier
+`mcp-execution` (breaking for `mcp.json` entries and release archive contents). The state directory, the
+`[mcp-execution <token>]` notice prefix, digest domains and SDK header text are unchanged.
+
 | Tool | Purpose | Cancellation-aware? |
 |---|---|---|
 | [[#introspect_server]] | Connect to a target server, discover tools, return a session id | Yes (races discovery) |
 | [[#save_categorized_tools]] | Generate + export TypeScript from a prior session's categorization | Checkpoints only (C1-C3), never races the export |
 | [[#list_generated_servers]] | Enumerate previously-generated servers under `~/.claude/servers` | Yes (races the scan) |
 | [[#generate_skill]] | Scan a generated server's tools, return an LLM-facing SKILL.md generation prompt | Yes (races the scan) |
-| [[#save_skill]] | Write Claude-composed SKILL.md content, confined to `~/.claude/skills/{server_id}/` | Checkpoints only (S1-S2), never races the write |
+| [[#save_skill]] | Write model-composed SKILL.md content, confined to `~/.claude/skills/{server_id}/` | Checkpoints only (S1-S2), never races the write |
 
 Since issue #404, every `#[tool]` handler observes client-issued
 cancellation in some form — either by racing its longest-running await
@@ -122,10 +127,26 @@ irreversible section it deliberately never races
 lock-wait/write was reverted because it reopened a data-loss race or could
 make a cancelled response lie about whether a write had landed).
 
+### Tool titles and annotations (#882)
+
+Every tool has a `title` and behaviour annotations, so a host can tell a listing from a call that runs a command or
+replaces files. `tests/acceptance_server_surface.rs` pins them over `tools/list`.
+
+| Tool | title | readOnlyHint | destructiveHint | openWorldHint | Reason |
+|---|---|---|---|---|---|
+| `introspect_server` | Introspect MCP server | false | true | true | starts a caller-supplied command |
+| `save_categorized_tools` | Generate TypeScript SDK | false | true | false | replaces the server's generated directory |
+| `list_generated_servers` | List generated SDKs | true | false | false | lists only |
+| `generate_skill` | Prepare skill context | true | false | false | reads generated files, writes nothing |
+| `save_skill` | Save skill file | false | true | false | can overwrite a skill file |
+
+`serverInfo` carries the crate name, its version, the title `MCP Execution` and the repository URL as `websiteUrl`.
+No tool description and no server instruction names a vendor's assistant: the server is meant for any MCP host.
+
 `get_info()` (`ServerHandler`) pins `protocol_version` to `2025-06-18` as
 the fallback used for negotiation against clients requesting an
-unrecognized version, enables the tools capability, and provides an
-`instructions` string describing the introspect→categorize→save workflow.
+unrecognized version, declares tools, resources and the Skills extension, and provides an
+`instructions` string describing the introspect→categorize→save workflow and the prerequisite below.
 `supported_protocol_versions()` and `discover()` are not overridden, so
 rmcp's defaults apply: the server advertises every protocol version the
 SDK knows (`ProtocolVersion::KNOWN_VERSIONS`), not just `2025-06-18`
@@ -133,6 +154,20 @@ SDK knows (`ProtocolVersion::KNOWN_VERSIONS`), not just `2025-06-18`
 issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
 `initialize`: negotiation falls back to an initialize-capable version
 (ADR-529).
+
+### Prerequisite of the generated tools (#881)
+
+Every generated tool calls `mcp-execution-cli` and needs a script runtime, which installing the server alone does not
+give. The server instructions and the `prerequisites` field of the `save_categorized_tools` result carry one fixed text
+that names both and the command `cargo install --locked mcp-execution-server mcp-execution-cli`.
+
+### Served skill (#784)
+
+One skill, `generate-tool-sdk`, at `skill://generate-tool-sdk/SKILL.md`, describes how to use the five tools. Its text
+is compiled in from `crates/mcp-server/skills/generate-tool-sdk/SKILL.md`; its frontmatter holds only `name` and
+`description`. `skills/list`, `skills/get`, `resources/list` and `resources/read` agree on URI, bytes and digest
+(`sha256:`, from rmcp's `skill-digest` feature). `skills/get` and `resources/read` answer any other URI with
+`invalid_params` (-32602). The server declares no directory reads.
 
 ### `introspect_server`
 
@@ -156,7 +191,7 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
 - The `command`, `args`, `env` and `cwd` descriptions ask for the registered command, arguments, working directory and
   every environment entry unchanged; only a credential value may differ, that is one under a credential name that is not
   an endpoint URL, an `http`, `https`, `ws` or `wss` URL of a host without userinfo or connection parameters (#786, #872). The package records a definition fingerprint, and a later call by name is refused
-  when the `~/.claude/mcp.json` entry differs ([[../cli/spec]]).
+  when the configured entry of that name differs ([[../cli/spec]]).
 - `cwd` (#870) is optional and passed to `ServerConfigBuilder::cwd` as written, so it enters the fingerprint as the
   registered entry has it. It gets the validation the CLI's `--cwd` and an `mcp.json` `cwd` get, from
   `ServerConfigBuilder::build`; a directory that does not exist fails the connection.
@@ -190,8 +225,9 @@ issue #381). rmcp never echoes a no-initialize version (`2026-07-28`) via
 ### `save_categorized_tools`
 
 `SaveCategorizedToolsParams { session_id: Uuid, categorized_tools: Vec<CategorizedTool> }`
-→ `SaveCategorizedToolsResult { files_generated, output_dir, categories: HashMap<String,usize>, warnings: Vec<String> }`,
-returned only when the whole package was written; a failure is an MCP error (#823).
+→ `SaveCategorizedToolsResult { files_generated, output_dir, categories: HashMap<String,usize>, warnings: Vec<String>, prerequisites: String }`,
+returned only when the whole package was written; a failure is an MCP error (#823). `prerequisites` is the fixed text of
+[[#Prerequisite of the generated tools (#881)]].
 
 `warnings` is always present. It holds one entry only when the server lists no tools and
 `~/.claude/skills/{server_id}/SKILL.md` exists: the stale-skill warning of `mcp_execution_skill::stale_skill`
@@ -372,7 +408,9 @@ skipped silently): generation only creates slug-named directories, and `Generate
 ### Default directories (#634)
 
 The production defaults come from the core `ServersDir`/`SkillsDir` resolvers (core spec, `home` module), through
-`servers_base_dir()` / `skills_base_dir()`, which return `Result<PathBuf, McpError>`. When the home directory is unknown or
+`servers_base_dir()` / `skills_base_dir()`, which return `Result<PathBuf, McpError>`. With `CLAUDE_CONFIG_DIR` set,
+both follow it (#786, core spec); a relative value is an MCP internal error that names the variable and never its
+value. The paths written as `~/.claude/...` below are those defaults without the variable. When the home directory is unknown or
 relative the tool fails with an MCP internal error `cannot resolve the default directory: <HomeDirError text>` and writes
 nothing; there is no `./.claude` fallback. Client-facing error text never contains a raw home path (#653): paths go through
 `sanitize_path_for_error` (`~/.claude/servers/<id>`), including "Server directory not found" and "No tools are recorded"; the
@@ -435,6 +473,11 @@ mirroring the wire-format-change precedent `default_output_path_hint`'s rename s
 A client sending `"use_case_hints": []` also sees a small `generation_prompt` shape change: the
 previously emitted, fully-empty `### Use Case Hints` wrapped block no longer appears (issue #473
 moved the gate from `if let Some(hints)` to `if !use_case_hints.is_empty()`).
+
+With `CLAUDE_CONFIG_DIR` set, the context is built with `build_skill_context_in`, so the prompt, `claude_dir` and
+`default_output_path_hint` name that directory instead of `~/.claude` (#786, [[../skill/spec]]), with a custom
+`servers_dir` too. A relative value, or one that cannot be written verbatim into a skill, is an internal error before
+anything is scanned; it does not carry the value and there is no fallback to `~/.claude`.
 
 ### `save_skill`
 
@@ -670,17 +713,12 @@ the event.
 
 ## 9. Logging & CLI Surface (`main.rs`, binary only)
 
-Issue #399: the `mcp-execution` binary parses argv via a minimal
+Issue #399: the `mcp-execution-server` binary parses argv via a minimal
 `#[derive(Parser)]` struct (`ServerArgs`), where before it ignored argv
-entirely. `#[command(name = "mcp-execution")]` overrides clap's
-`CARGO_PKG_NAME`-derived default (`mcp-execution-server`, the crate name,
-not the installed binary — see `crates/mcp-server/Cargo.toml`'s `[[bin]]`),
-so `--help`/error output names the binary users actually run. This is a
-deliberate, low-risk behavior change: no in-repo `mcp.json` entry passes
-this server any arguments today, but the binary now honors `--help`/
-`--version` (both written to stdout, harmless since the process exits
-immediately after) and rejects unknown arguments with exit code 2, rather
-than silently ignoring them.
+entirely. It honors `--help`/`--version` (both written to stdout, harmless
+since the process exits immediately after) and rejects unknown arguments with
+exit code 2, rather than silently ignoring them. The binary name, clap's
+`CARGO_PKG_NAME`-derived default and the crate name are the same (#880).
 
 `ServerArgs` carries one flag, `--log-format {text,json}` — typed as
 `Option<mcp_execution_core::cli::LogFormat>` via the same
@@ -788,9 +826,9 @@ environment's fault — I/O failure, task join error, serialization failure).
 
 - **Consumes**: `mcp-introspector::Introspector`/`ServerInfo`,
   `mcp-codegen::PackageGenerator`, `mcp-files::FilesBuilder`/
-  `FileSystem`, `mcp-skill::{scan_tools_directory, build_skill_context,
+  `FileSystem`, `mcp-skill::{scan_tools_directory, build_skill_context_in, ClaudeDirText,
   resolve_skill_output_path, extract_skill_metadata,
-  stale_skill, MAX_TOOL_FILES}`, `mcp-core::{ServerConfig, ServerId,
+  stale_skill, MAX_TOOL_FILES}` (`extract_skill_metadata` also reads the frontmatter of the served skill, §3), `mcp-core::{ServerConfig, ServerId,
   sanitize_path_for_error, ServerSlug, ServerIdSlugError,
   untrusted::*, confinement::{ConfinementError,
   resolve_confined_path, resolve_confined_existing}}` (the `confinement::*`
@@ -936,6 +974,7 @@ Breaking changes before the tag: `IntrospectServerParams::output_dir`, `PendingG
 the `output_dir` arguments of `PendingGeneration::new` and `resolve_output_dir` are removed (#799), and the
 `generate_skill` response no longer carries `categories` (#835). `ToolGenerationError`, the `errors` and `success`
 fields of `SaveCategorizedToolsResult`, and `SaveSkillResult::success` with its `new` argument are removed (#823).
+`SaveCategorizedToolsResult` gained `prerequisites` (#881).
 
 ## 16. See Also
 

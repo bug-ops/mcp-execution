@@ -60,8 +60,9 @@ fn signal_during_introspection(signal: &str, code: i32) {
     std::fs::write(&script, "echo $$ > \"$1\"\nexec sleep 60\n").unwrap();
 
     let mut server = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
+        Command::new(env!("CARGO_BIN_EXE_mcp-execution-server"))
             .env("HOME", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -117,8 +118,9 @@ fn sigint_stops_the_introspected_server() {
 fn sigterm_ends_a_server_blocked_on_a_full_stderr_pipe() {
     let home = tempfile::tempdir().unwrap();
     let mut server = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_mcp-execution"))
+        Command::new(env!("CARGO_BIN_EXE_mcp-execution-server"))
             .env("HOME", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env("TOKIO_WORKER_THREADS", "1")
             .env_remove("RUST_LOG")
             .stdin(Stdio::piped())

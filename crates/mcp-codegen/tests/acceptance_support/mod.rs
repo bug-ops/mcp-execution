@@ -185,7 +185,8 @@ pub fn run_node(
         .arg(script)
         .current_dir(cwd)
         .env("HOME", home)
-        .env("USERPROFILE", home);
+        .env("USERPROFILE", home)
+        .env_remove("CLAUDE_CONFIG_DIR");
     if let Some(argument) = argument {
         command.arg(argument);
     }

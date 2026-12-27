@@ -372,11 +372,12 @@ shared between this BRD and the SRS for traceability.
 ### CLI Server Configuration Management
 
 - **FR-018**: As a developer, I need to list, inspect, and validate the MCP
-  servers configured in `~/.claude/mcp.json` without running full generation,
-  so that I can check my configuration quickly.
+  servers I registered in Claude Code or in `~/.claude/mcp.json` without running
+  full generation, so that I can check my configuration quickly.
   - *Acceptance criteria*: `mcp-execution-cli server list/info/validate`
-    read `~/.claude/mcp.json` as the single source of truth and report each
-    entry's availability.
+    read the local, project and user scope of Claude Code and `~/.claude/mcp.json`,
+    report where each entry comes from and its availability, and start no
+    project server that was not approved (#786).
   - *Priority*: Should
 - **FR-019**: As a developer, I need to verify my local machine is ready to
   execute generated tools (Node.js present and new enough, generated files
@@ -648,7 +649,7 @@ shared between this BRD and the SRS for traceability.
   - *Status*: API freeze implemented (#673 to #680); the semver promise binds from the 1.0.0 tag, which is not
     released (#669, #747)
 - **FR-048**: As a user and as a script author, I need the command-line contract (commands, flags, exit codes and
-  `--format json` output) and the tool schemas of the `mcp-execution` server to be stable within a major version,
+  `--format json` output) and the tool schemas of the `mcp-execution-server` binary to be stable within a major version,
   so that my scripts, CI jobs and skills keep working.
   - *Acceptance criteria*: the documented commands, flags, exit-code values and JSON field sets change only in a
     major release; results go to stdout and diagnostics to stderr; human-readable formats are not promised.
@@ -718,6 +719,8 @@ evidenced. See [[NFR-mcp-execution-2026-07-27#5. Usability]].
 - Security hardening: command-injection defense, resource-exhaustion (CWE-400)
   bounds, prompt-injection defense, debug-redaction, path confinement.
 - Publishing of seven library crates to crates.io at one workspace version.
+- Listing of the MCP server in the official MCP Registry as a `cargo` package and as a plugin bundle
+  ([[decisions/ADR-884-distribution-channels]]).
 - **Implemented in the script-first work:** the script-first capabilities FR-030 to
   FR-046: typed results and lossless types, a typed catalog, slimmer tool
   files, tool annotations in `_meta.json` version 3, quiet single-call output,
@@ -780,10 +783,12 @@ evidenced. See [[NFR-mcp-execution-2026-07-27#5. Usability]].
 |--------|-----------|------|--------|
 | MCP servers (any, via `rmcp` SDK) | Read | Tool schemas, server handshake metadata | Exists |
 | `~/.claude/mcp.json` | Read | Server connection configuration | Exists |
+| `.claude.json`, `.mcp.json`, Claude Code settings | Read | Servers registered in Claude Code, their approval state | Added by #786 |
 | `~/.claude/servers/{id}/` (Claude Code) | Write | Generated TypeScript tools | Exists |
 | `~/.claude/skills/{id}/` (Claude Code) | Write | Generated `SKILL.md` | Exists |
 | Node.js / `tsx` / `deno` (generated-code execution runtime) | N/A (consumed externally) | Executes generated `.ts` files | Exists, not bundled |
 | crates.io / docs.rs | Write (publish) | Library crate distribution | Exists |
+| Official MCP Registry | Write (publish) | `server.json` entry of the MCP server | Added by #883 |
 | GitHub Actions CI, Codecov | N/A | Build/test/lint/coverage automation | Exists |
 | `cargo-deny` advisory/license/source database | Read | Supply-chain policy enforcement | Exists |
 

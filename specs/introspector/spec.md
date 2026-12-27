@@ -38,7 +38,12 @@ pub struct Introspector; // stateless; derives Debug, Default
 impl Introspector {
     pub const fn new() -> Self;
     pub async fn discover_server(&self, server_id: ServerId, config: &ServerConfig) -> Result<ServerInfo>;
+    pub async fn discover_with_skills(&self, server_id: ServerId, config: &ServerConfig) -> Result<SkillDiscovery>;
 }
+
+pub struct SkillDiscovery { pub discovery: Discovery, pub skills: ServerSkills } // #[non_exhaustive]
+pub enum ServerSkills { NotOffered, Listed { skills: Vec<SkillInfo>, truncated: bool }, Unavailable { reason: String } } // #[non_exhaustive]
+pub struct SkillInfo { /* private: name, description */ } // new(&str, &str) sanitizes; name(), description()
 
 pub struct ServerInfo { pub id: ServerId, pub name: String, pub version: String, pub tools: Vec<ToolInfo>, pub capabilities: ServerCapabilities }
 pub struct ToolInfo { pub name: ToolName, pub description: String, pub input_schema: serde_json::Value, pub output_schema: Option<serde_json::Value>, pub annotations: Option<ToolAnnotations> /* #[serde(default, skip_serializing_if = "Option::is_none")] */ }
@@ -179,7 +184,7 @@ cannot silently loosen them (#226, #390, #782):
 | Setting | Value | Applies to |
 |---|---|---|
 | `max_json_response_size` | 16 MiB | a complete `application/json` reply, including a JSON-RPC error body |
-| `max_error_response_size` | 64 KiB | the diagnostic prefix kept of a non-success response body |
+| `max_error_response_size` | 64 KiB | the prefix read of a non-success response body; it reaches no error (#888) |
 | `max_sse_event_size` | 16 MiB | one SSE event |
 
 A reply over a limit fails the request with `ConnectionFailed`; this covers tool
@@ -211,6 +216,32 @@ results of a `Session` as well.
   or that URL carries userinfo (which the client sends as `Authorization`),
   `connect_http_client` logs a WARN naming the server and the header names,
   never the values (#810). The connection is not refused.
+- Neither the request URL nor what a server sends back may put a secret of the
+  request into an error or the log (#888). `CheckedHttpClient` applies this to
+  every request (`http_client/server_text.rs`):
+  - `reqwest::Error` loses its URL, so neither `Display` nor `Debug` of a
+    `ConnectionFailed` chain holds the path or query. The server id and the
+    socket cause stay. The redirect debug line holds the status and hop count
+    only.
+  - A response body that `rmcp` would quote (a non-success status, or a reply
+    that is no JSON-RPC message) is withheld whole. The status stays.
+  - A JSON-RPC error, in a direct reply or an SSE event, keeps its code. Its
+    message and data are withheld if either repeats part of the request: the
+    URL's path, a path segment, the userinfo or the `Basic` credential made of
+    it, the query, a query value or a key without one, or a value or token of a
+    configured header. Path, segments, userinfo and query
+    values are looked for as sent and percent-decoded. A non-success
+    status with a JSON-RPC body cannot be told apart from another reply here,
+    so it is treated the same way.
+  - The values of `WWW-Authenticate` and `Content-Type` in an error are withheld
+    under the same condition.
+  - Limits: only whole parts are found, so with `/x-${TOKEN}/mcp` or a cookie
+    header of several values a server repeating only the token is not detected;
+    parts under 6 bytes are not looked for; a server that transforms what
+    it repeats is not detected; tool results are data and are not examined;
+    `rmcp` logs an unexpected `Content-Type` value before the crate sees it. The
+    other way round, an ordinary part of 6 bytes or more, such as the path
+    segment `github`, also hides every server message that contains it.
 
 ### Replies that do not decode
 
@@ -271,6 +302,31 @@ returns `ToolCallOutcome::RpcError` and the session stays usable.
   (e.g. containing `..` or a path separator) now fails outright instead of
   silently producing an unvalidated value, closing a gap that predates this
   invariant.
+
+### Relative program of a stdio server (#786)
+
+`spawn_introspection_child`, the one place where discovery and sessions start a process, joins a relative `command`
+that contains a path separator to an absolute `cwd` of the config, on every platform. Unix does so by itself; Windows
+would look the program up from the caller's directory. The join is not made when the config is built, because
+validation refuses metacharacters that a directory name may contain. A bare program name stays a `PATH` lookup, and a
+relative `cwd` leaves the program as written.
+
+### Skills listing (#784)
+
+`discover_with_skills` lists, over the same connection and after the tools, the skills of a server that declares the
+`io.modelcontextprotocol/skills` extension. `discover` and `discover_server` send no skills request. Only `name` and
+`description` of the frontmatter are read; `skills/get` and `resources/read` are never sent and nothing is stored.
+
+| Outcome | `ServerSkills` |
+|---|---|
+| Extension not declared (no request is sent) | `NotOffered` |
+| Listing read | `Listed { skills, truncated }` |
+| Error reply, malformed reply, dropped line or no reply within `discover_timeout` | `Unavailable { reason }`; the tools are still returned |
+
+Bounds: 100 skills (`truncated` when the server offered more), name 64 and description 1024 characters, all text
+through `sanitize_untrusted_text`. A page that repeats the previous cursor ends the listing, and at most 101 pages are
+read. `reason` is one line of the error and its causes, URL secrets redacted and capped at
+`MAX_UNTRUSTED_FIELD_LEN`; it may quote the server. A failure of the connection or of tool discovery stays an error.
 
 ### Process trees
 
@@ -473,7 +529,8 @@ protocol-version decision record.
 
 | Item | Kind | Notes |
 |------|------|-------|
-| `Introspector` | entry point | `connect`, `discover`, `discover_server` |
+| `Introspector` | entry point | `connect`, `discover`, `discover_server`, `discover_with_skills` |
+| `SkillDiscovery`, `ServerSkills`, `SkillInfo` | skills listing | [[#Skills listing (#784)]]; `SkillInfo` has private fields |
 | `ServerInfo`, `ToolInfo`, `ServerCapabilities`, `Discovery`, `ListingHints`, `CacheScope` | result types | Public fields, `#[non_exhaustive]`; built with `new` or `Default` |
 | `Session`, `CallTimeout`, `ToolCall`, `ToolCallOutcome`, `ServerText` | call API | The one MCP client of the workspace ([[#10. `Session` and `discover` (as built)]]) |
 | `MAX_TOOL_COUNT` (re-export), `MAX_TOOL_NAME_LEN`, `MAX_TOOL_DESCRIPTION_LEN`, `MAX_SERVER_NAME_LEN`, `MAX_SERVER_VERSION_LEN`, `MAX_SCHEMA_SIZE_BYTES` | bounds | Root of the CWE-400 bound cascade |
@@ -494,7 +551,7 @@ from a public signature.
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
 `#[non_exhaustive]`: `CacheScope`, `ToolCallOutcome`, `ServerInfo`, `ToolInfo`, `ServerCapabilities`, `Discovery`,
-`ListingHints`, `ToolCall`, `ServerText`. `ServerInfo`, `ToolInfo`, `Discovery`, `ToolCall` and `ServerText` have a
+`ListingHints`, `ToolCall`, `ServerText`, `SkillDiscovery`, `ServerSkills`. `ServerInfo`, `ToolInfo`, `Discovery`, `ToolCall` and `ServerText` have a
 `new` constructor with the required fields (optional fields are `pub` and set afterwards); `ServerCapabilities`
 implements `Default`.
 

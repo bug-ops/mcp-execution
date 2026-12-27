@@ -48,7 +48,7 @@ related:
 
 ```rust
 // crate root re-exports
-pub use context::build_skill_context;
+pub use context::{build_skill_context, build_skill_context_in};
 pub use output_path::{OutputPathError, resolve_skill_output_path, skill_directory_name};
 pub use inert::to_inert_skill_text; // section 5a
 pub use parser::{MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES,
@@ -56,7 +56,7 @@ pub use parser::{MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES,
     extract_skill_metadata, scan_tools_directory};
 pub use stale::{StaleSkill, stale_skill}; // section 8a
 pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md};
-pub use types::{GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH,
+pub use types::{ClaudeDirText, ClaudeDirTextError, GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH,
     MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH,
     MAX_USE_CASE_HINTS, SaveSkillParams, SaveSkillResult, ServersDirText, ServersDirTextError,
     SkillCategory, SkillDescription, SkillDescriptionError, SkillDirectoryMismatch, SkillMetadata,
@@ -101,6 +101,14 @@ pub async fn scan_tools_directory(dir: &Path) -> Result<ScanResult, ScanError>;
 pub struct ScanResult { pub tools: Vec<ParsedToolFile>, pub warnings: Vec<String> }
 
 pub fn build_skill_context(server_id: &ServerSlug, tools: &[ParsedToolFile], use_case_hints: Option<&[String]>, custom_name: Option<&SkillName>, servers_dir: Option<&ServersDirText>) -> GenerateSkillResult;
+pub fn build_skill_context_in(/* the same five */, claude_dir: Option<&ClaudeDirText>) -> GenerateSkillResult; // #786
+
+pub struct ClaudeDirText(String); // the directory CLAUDE_CONFIG_DIR gives, as a skill can name it, section 6
+impl ClaudeDirText {
+    pub fn new(dir: &Path) -> Result<Self, ClaudeDirTextError>; // no filesystem access
+    pub fn as_str(&self) -> &str;
+}
+pub enum ClaudeDirTextError { NotAbsolute, NotPlainText } // #[non_exhaustive]
 
 pub struct SkillDescription(String); // not blank, <= MAX_SKILL_DESCRIPTION_LENGTH chars, kept as given (#722)
 impl SkillDescription {
@@ -222,6 +230,10 @@ logs.
 
 **Servers directory (#715).** The fifth parameter, `servers_dir: Option<&ServersDirText>`, names a custom servers
 directory in the prompt and in the render (section 6). `None` leaves both byte-identical to the default text.
+
+**Claude configuration directory (#786).** `build_skill_context_in` takes `claude_dir: Option<&ClaudeDirText>`, the
+directory `CLAUDE_CONFIG_DIR` gives. The crate does not read the environment; callers pass it. `build_skill_context`
+is the same call with `None`, which means `~/.claude`.
 
 `select_example_tools` prioritizes tools whose name starts with `create`,
 `list`, `get`, `search`, `update` (in that order), one per not-yet-seen
@@ -416,7 +428,7 @@ can join into a load-time command.
 **Catalog insertion (FR-043.8).** The second parameter, `CatalogInsertion`, selects `Static` (the
 body points at `catalog.ts`) or `AtLoad`. With `AtLoad` the body ends with the section
 "## Catalog at load", holding the one line `` !`mcp-execution-cli catalog --server=<id>` `` and a
-static pointer to `~/.claude/servers/<id>/catalog.ts`, and the frontmatter gains
+static pointer to `~/.claude/servers/<id>/catalog.ts` (under the moved directory, if any), and the frontmatter gains
 `allowed-tools: Bash(mcp-execution-cli catalog --server=<id>)`. Both are built from the validated
 `ServerSlug` only. The section is last, so a host that shortens a long skill drops it first, and the
 body is complete and correct when nothing is inserted. `AtLoad` output is not valid `save_skill`
@@ -461,6 +473,18 @@ Known limits:
 `servers_dir` key. The key is present only for a custom directory; absent or `null` reads as `None`; a string that
 `ServersDirText::new` refuses fails the whole value. A result that was serialized and deserialized renders
 byte-identically, and `AtLoad` stays refused for a custom directory.
+
+**Moved Claude configuration directory (#786).** A context built with `Some(claude_dir)` names, in the render, the
+generation prompt and `default_output_path_hint`:
+
+- the catalog path and the "keep scripts outside" directory under `<claude_dir>/servers`, unless a servers directory is
+  given, which wins;
+- the saved-script command as `mcp-execution-cli run '<claude_dir>/skills/<id>/scripts/<name>.ts'`;
+- no `--servers-dir` flag for it, since the CLI reads the variable itself. `AtLoad` stays allowed for the same reason.
+
+`ClaudeDirText::new` applies the rule of `ServersDirText::new`; a directory it refuses is not replaced by `~/.claude`.
+`GenerateSkillResult` keeps it in a private field serialized as `claude_dir`, present only when given. Without it the
+output is byte-identical to the default.
 
 Renders `GenerateSkillResult` through the embedded `skill-md.hbs` template
 with triple-stash interpolation (no HTML-escaping needed/wanted). The YAML
@@ -750,6 +774,7 @@ in `output_path`, distinct from `ParentTraversal`; see §8),
 error as `source`.
 
 `ServersDirTextError`: `NotAbsolute`, `Unresolvable`, `NotPlainText` (§6); no message carries the path.
+`ClaudeDirTextError`: `NotAbsolute`, `NotPlainText` (§6); no message carries the path.
 
 `SkillDescriptionError`: `Empty`, `TooLong { len, limit }` (§2); neither carries the text.
 
@@ -812,10 +837,11 @@ is public (#678). The never-constructed `RegistrationFailed` is removed (#691).
   4. `mcp-execution-cli run script.ts`, importing from `mcp:<id>` by TypeScript name;
   5. `mcp-execution-cli run --save <name> script.ts` with the header it needs (§13); a test fills the shown header
      and parses it with `parse_header`.
-- **Server entry (#791).** `call` and `run` start a server only from the `~/.claude/mcp.json` entry named by the
-  server id, and generation records no command (arguments, environment and headers may hold secrets). The workflow
-  therefore states the requirement and shows `server_entry_example(&ServerSlug) -> String`, a public function. The
-  CLI `skill` command adds a warning with the same text when `mcp.json` has no usable entry of that name.
+- **Server entry (#791).** `call` and `run` resolve the server id by name (a Claude Code registration or an entry of
+  `~/.claude/mcp.json`, [[../cli/spec]], #786), and generation records no command (arguments, environment and headers
+  may hold secrets). The workflow therefore states the requirement and shows
+  `server_entry_example(&ServerSlug) -> String`, a public function, for `mcp.json`. The CLI `skill` command adds a
+  warning when the id does not resolve to a server that may be started, with the same example when no source holds it.
 - **Tool names (#790).** Where the MCP name and the TypeScript name differ, the listing shows
   `` `createItem` (MCP name `create_item`) `` and the prompt shows `**create_item** (TypeScript name: createItem)`.
   An MCP name outside `[A-Za-z0-9_.-]` is shown quoted, like `display_identifier` shows a TypeScript name.
@@ -1033,6 +1059,7 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 | `build_skill_context`, `render_skill_md`, `extract_skill_metadata`, `scan_tools_directory` | skill pipeline | `build_skill_context` takes `Option<&SkillName>` and `Option<&ServersDirText>` (breaking, #715); `render_skill_md` takes a `CatalogInsertion` (breaking, #615) |
 | `CatalogInsertion`, `to_inert_skill_text`, `ensure_no_delimiter` | inert-text and render options | §5a, §6 |
 | `ServersDirText`, `ServersDirTextError` | validated servers directory | §6 (#715); serde and `JsonSchema` as a string (#724) |
+| `build_skill_context_in`, `ClaudeDirText`, `ClaudeDirTextError` | moved Claude configuration directory | §6 (#786); serde and `JsonSchema` as a string |
 | `SkillDescription`, `SkillDescriptionError` | validated description | §2 (#722); serde and `JsonSchema` as a string |
 | `SkillName`, `SkillNameError`, `SkillDirectoryMismatch` | validated names | Server ids are `mcp_execution_core::ServerSlug` in `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `build_skill_context`, `resolve_skill_output_path` and `skill_directory_name`; `ParsedToolFile::server_id` is a `ServerId` (its producer is `ServerMetadata::server_id`) |
 | `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `SaveSkillResult`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample` | tool parameter and result types | Also the schema of the `mcp-execution` server tools (`NFR-COM-066`) |
@@ -1044,13 +1071,13 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 
 ### Foreign types (`NFR-COM-044`)
 
-`schemars::JsonSchema` and `serde` implementations on the parameter and result types, `SkillDescription` and
-`ServersDirText`. No `handlebars` type is public
+`schemars::JsonSchema` and `serde` implementations on the parameter and result types, `SkillDescription`,
+`ServersDirText` and `ClaudeDirText`. No `handlebars` type is public
 (`TemplateError` boxes its source, #678).
 
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
-`#[non_exhaustive]`: the errors `OutputPathError`, `ScriptError`, `ServersDirTextError`, `SkillDescriptionError`,
+`#[non_exhaustive]`: the errors `ClaudeDirTextError`, `OutputPathError`, `ScriptError`, `ServersDirTextError`, `SkillDescriptionError`,
 `SkillNameError`, `TemplateError`, `ScanError`, `SkillMetadataError`; the parameter types `GenerateSkillParams` and `SaveSkillParams` (built by deserialization);
 the results and records `GenerateSkillResult`, `SaveSkillResult`, `SkillCategory`, `SkillTool`, `ToolExample`,
 `SkillMetadata`, `ScanResult`, `ParsedToolFile`, `ParsedParameter`; the script types `ToolRef`, `ScriptParameter`,

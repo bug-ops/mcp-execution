@@ -15,7 +15,7 @@ for package in mcp-execution-cli mcp-execution-server; do
   cargo build --locked --release --target "$target" --package "$package"
 done
 
-for binary in mcp-execution-cli.exe mcp-execution.exe; do
+for binary in mcp-execution-cli.exe mcp-execution-server.exe; do
   path="target/$target/release/$binary"
   test -f "$path"
   if grep -aqi 'vcruntime140' "$path"; then

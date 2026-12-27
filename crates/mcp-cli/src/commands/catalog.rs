@@ -13,7 +13,7 @@ use mcp_execution_core::cli::ExitCode;
 use mcp_execution_core::metadata::CATALOG_FILE_NAME;
 use mcp_execution_core::untrusted::{sanitize_untrusted_text, wrap_untrusted_block};
 use mcp_execution_core::{
-    BoundedBytes, ServerId, ServerSlug, ServersDir, open_regular_file, read_bounded,
+    BoundedBytes, HomeDirError, ServerId, ServerSlug, ServersDir, open_regular_file, read_bounded,
     sanitize_path_for_error,
 };
 use mcp_execution_skill::to_inert_skill_text;
@@ -70,7 +70,11 @@ struct Excerpt {
 pub fn run(args: CatalogArgs) -> ExitCode {
     let server = ServerId::from(args.server);
     let output = ServersDir::resolve(args.servers_dir.clone()).map_or_else(
-        |_| {
+        |error| {
+            // The default directory is not the one the variable asks for, so none is named.
+            if matches!(error, HomeDirError::RelativeClaudeConfigDir) {
+                return format!("No catalog could be inserted here: {error}.");
+            }
             // An unresolved path is only named: opened, it would be relative to the working
             // directory.
             let named = args

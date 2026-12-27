@@ -7,14 +7,15 @@ use crate::inert::to_inert_skill_text;
 use crate::parser::ParsedToolFile;
 use crate::template::WorkflowPaths;
 use crate::types::{
-    GenerateSkillResult, MAX_SKILL_DESCRIPTION_LENGTH, MAX_USE_CASE_HINTS, ServersDirText,
-    SkillCategory, SkillDescription, SkillName, SkillTool, ToolExample,
+    ClaudeDirText, GenerateSkillResult, MAX_SKILL_DESCRIPTION_LENGTH, MAX_USE_CASE_HINTS,
+    ServersDirText, SkillCategory, SkillDescription, SkillName, SkillTool, ToolExample,
 };
 use mcp_execution_core::untrusted::{
     MAX_UNTRUSTED_FIELD_LEN, is_bare_identifier, sanitize_untrusted_text, wrap_untrusted_block,
 };
 use mcp_execution_core::{ServerSlug, UNCATEGORIZED, compare_categories, counted};
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 /// The one route by which a server- or caller-supplied field enters a skill or its prompt: one
 /// bounded line that a loading host treats as text.
@@ -22,7 +23,9 @@ pub fn skill_field(raw: &str) -> String {
     to_inert_skill_text(&sanitize_untrusted_text(raw, MAX_UNTRUSTED_FIELD_LEN))
 }
 
-/// Build skill generation context from parsed tools.
+/// Build skill generation context from parsed tools, for a skill under `~/.claude`.
+///
+/// Same as [`build_skill_context_in`] without a moved Claude configuration directory.
 ///
 /// # Arguments
 ///
@@ -74,12 +77,60 @@ pub fn build_skill_context(
     custom_name: Option<&SkillName>,
     servers_dir: Option<&ServersDirText>,
 ) -> GenerateSkillResult {
+    build_skill_context_in(
+        server_id,
+        tools,
+        use_case_hints,
+        custom_name,
+        servers_dir,
+        None,
+    )
+}
+
+/// Build skill generation context from parsed tools, naming the Claude configuration directory
+/// the files are in.
+///
+/// The arguments are those of [`build_skill_context`]. `claude_dir` is the directory
+/// `CLAUDE_CONFIG_DIR` gives: the skill, the prompt and
+/// `default_output_path_hint` then name it in place of `~/.claude`, so that a reader is not sent
+/// to files of another configuration. `None` means `~/.claude`. This crate does not read the
+/// environment, so the caller passes it.
+///
+/// A given `servers_dir` still decides where the servers are.
+///
+/// # Panics
+///
+/// Does not panic in practice, as [`build_skill_context`].
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::ServerSlug;
+/// use mcp_execution_skill::{ClaudeDirText, build_skill_context_in};
+///
+/// let dir = std::env::current_dir().unwrap().join("work-claude");
+/// let claude_dir = ClaudeDirText::new(&dir).unwrap();
+/// let server_id = ServerSlug::new("github").unwrap();
+/// let context = build_skill_context_in(&server_id, &[], None, None, None, Some(&claude_dir));
+///
+/// assert!(context.default_output_path_hint.starts_with(claude_dir.as_str()));
+/// assert!(!context.generation_prompt.contains("~/.claude/servers"));
+/// ```
+#[must_use]
+pub fn build_skill_context_in(
+    server_id: &ServerSlug,
+    tools: &[ParsedToolFile],
+    use_case_hints: Option<&[String]>,
+    custom_name: Option<&SkillName>,
+    servers_dir: Option<&ServersDirText>,
+    claude_dir: Option<&ClaudeDirText>,
+) -> GenerateSkillResult {
     let tool_count = tools.len();
 
     // Group tools by category
     let categories = group_by_category(tools);
 
-    let paths = WorkflowPaths::new(server_id, servers_dir);
+    let paths = WorkflowPaths::new(server_id, servers_dir, claude_dir);
 
     // Select representative examples
     let example_tools = select_example_tools(&paths, tools, 5);
@@ -97,7 +148,17 @@ pub fn build_skill_context(
 
     // Build default output path hint (display-only; see
     // `GenerateSkillResult::default_output_path_hint`)
-    let default_output_path_hint = format!("~/.claude/skills/{server_id}/SKILL.md");
+    let default_output_path_hint = claude_dir.map_or_else(
+        || format!("~/.claude/skills/{server_id}/SKILL.md"),
+        |dir| {
+            Path::new(dir.as_str())
+                .join("skills")
+                .join(server_id.as_str())
+                .join("SKILL.md")
+                .display()
+                .to_string()
+        },
+    );
 
     // Sanitized/capped once here so both the prompt and `GenerateSkillResult::use_case_hints`
     // (SKILL.md's deterministically rendered "Use Cases" section, issue #473) see the same
@@ -139,6 +200,7 @@ pub fn build_skill_context(
         warnings: hint_warnings,
         use_case_hints: sanitized_hints,
         servers_dir: servers_dir.cloned(),
+        claude_dir: claude_dir.cloned(),
     }
 }
 
@@ -793,7 +855,7 @@ mod tests {
     use serde_json::json;
 
     fn default_paths() -> WorkflowPaths {
-        WorkflowPaths::new(&ServerSlug::new("test").unwrap(), None)
+        WorkflowPaths::new(&ServerSlug::new("test").unwrap(), None, None)
     }
 
     fn create_test_tool(name: &str, category: Option<&str>) -> ParsedToolFile {

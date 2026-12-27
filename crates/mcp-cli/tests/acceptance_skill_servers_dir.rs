@@ -99,3 +99,43 @@ fn skill_help_states_which_servers_directories_are_refused() {
     assert!(help.contains("single quote"), "{help}");
     assert!(help.contains("mention"), "{help}");
 }
+
+fn with_claude_dir(sb: &Sandbox, claude: &std::path::Path, args: &[&str]) -> common::Out {
+    let mut command = sb.command();
+    command.env("CLAUDE_CONFIG_DIR", claude).args(args);
+    common::run_with_watchdog(&mut command, None, common::WATCHDOG)
+}
+
+#[test]
+fn skill_names_the_directory_claude_config_dir_gives() {
+    if !require_node("skill_names_the_directory_claude_config_dir_gives") {
+        return;
+    }
+    let sb = Sandbox::new();
+    let claude = sb.root.join("work claude");
+    let generated = with_claude_dir(&sb, &claude, &["generate", "--from-config", "fixture"]);
+    assert_eq!(generated.code, Some(0), "generate: {}", generated.stderr);
+
+    let out = with_claude_dir(&sb, &claude, &["skill", "--server", "fixture"]);
+
+    assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
+    let written = claude.join("skills").join("fixture").join("SKILL.md");
+    let text = std::fs::read_to_string(written).unwrap();
+    let catalog = claude.join("servers").join("fixture").join("catalog.ts");
+    assert!(text.contains(&format!("`{}`", catalog.display())), "{text}");
+    assert!(!text.contains("~/.claude/servers"), "{text}");
+    assert!(!text.contains("~/.claude/skills"), "{text}");
+}
+
+#[test]
+fn skill_refuses_a_claude_config_dir_it_cannot_name_before_writing() {
+    let sb = Sandbox::new();
+    let claude = sb.root.join("o'brien");
+
+    let out = with_claude_dir(&sb, &claude, &["skill", "--server", "fixture"]);
+
+    assert_eq!(out.code, Some(2), "stderr: {}", out.stderr);
+    assert!(out.stderr.contains("CLAUDE_CONFIG_DIR"), "{}", out.stderr);
+    assert!(!out.stderr.contains("brien"), "{}", out.stderr);
+    assert!(!claude.exists(), "nothing may be written");
+}

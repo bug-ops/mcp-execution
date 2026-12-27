@@ -7,6 +7,7 @@
 
 use crate::clock::{Clock, SystemClock};
 use crate::output_dir::{OutputDirError, relative_subpath, resolve_output_dir};
+use crate::served_skill;
 use crate::state::{StateError, StateManager};
 use crate::types::{
     CategorizedTool, GeneratedServerInfo, IntrospectServerParams, IntrospectServerResult,
@@ -26,8 +27,8 @@ use mcp_execution_core::{
 use mcp_execution_files::{ExportOptions, FilesBuilder, FilesError, ReplacePolicy};
 use mcp_execution_introspector::{Introspector, ToolInfo};
 use mcp_execution_skill::{
-    GenerateSkillParams, GenerateSkillResult, MAX_TOOL_FILES, OutputPathError, SaveSkillParams,
-    SaveSkillResult, ScanError, ServersDirText, SkillName, build_skill_context,
+    ClaudeDirText, GenerateSkillParams, GenerateSkillResult, MAX_TOOL_FILES, OutputPathError,
+    SaveSkillParams, SaveSkillResult, ScanError, ServersDirText, SkillName, build_skill_context_in,
     ensure_no_delimiter, extract_skill_metadata, resolve_skill_output_path, scan_tools_directory,
     skill_directory_name, stale_skill,
 };
@@ -35,10 +36,12 @@ use rmcp::handler::server::ServerHandler;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, InitializeResult, ProtocolVersion,
-    ServerCapabilities,
+    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
+    InitializeResult, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
 };
-use rmcp::{ErrorData as McpError, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData as McpError, RoleServer, tool, tool_handler, tool_router};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -95,16 +98,23 @@ pub(crate) const MAX_KEYWORDS_LEN: usize = 500;
 /// [`MAX_SKILL_CONTENT_SIZE`]'s doc comment for why.
 pub(crate) const MAX_SHORT_DESCRIPTION_LEN: usize = 320;
 
+/// What running a generated tool needs besides this server (#881): every tool file calls the CLI.
+/// Named by the server instructions and by the `save_categorized_tools` result.
+const PREREQUISITES: &str = "Running the generated tools needs the mcp-execution-cli executable \
+     on PATH and a script runtime: Node.js 24.7 or later (not 25), or Bun or Deno for a single \
+     tool file. Install both executables with \
+     `cargo install --locked mcp-execution-server mcp-execution-cli`.";
+
 /// MCP server that generates a typed TypeScript SDK from MCP servers.
 ///
 /// This service helps generate a typed TypeScript SDK for other
-/// MCP servers. Claude provides the categorization intelligence through natural
+/// MCP servers. The calling model provides the categorization intelligence through natural
 /// language understanding - no separate LLM API needed.
 ///
 /// # Workflow
 ///
 /// 1. Call `introspect_server` to discover tools from a target MCP server
-/// 2. Claude analyzes the tools and assigns categories, keywords, descriptions
+/// 2. The model analyzes the tools and assigns categories, keywords, descriptions
 /// 3. Call `save_categorized_tools` to generate TypeScript files
 /// 4. Use `list_generated_servers` to see all generated servers
 ///
@@ -327,7 +337,13 @@ impl GeneratorService {
     // longer covers the async body, its `server_id` field is never recorded, and the
     // count drops to 1, failing the assertion.
     #[tool(
-        description = "Connect to an MCP server, discover its tools, and return metadata for categorization. Returns a session ID for use with save_categorized_tools."
+        title = "Introspect MCP server",
+        description = "Connect to an MCP server, discover its tools, and return metadata for categorization. Returns a session ID for use with save_categorized_tools.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
     )]
     #[tracing::instrument(skip_all, fields(server_id = tracing::field::Empty))]
     async fn introspect_server(
@@ -444,7 +460,13 @@ impl GeneratorService {
     /// same identity-checked [`Self::evict_export_lock`] the success path runs, so it can never evict a
     /// lock another call is holding.
     #[tool(
-        description = "Generate TypeScript SDK files using Claude's categorization. Requires session_id from a previous introspect_server call."
+        title = "Generate TypeScript SDK",
+        description = "Generate TypeScript SDK files from your categorization of the introspected tools. Requires session_id from a previous introspect_server call.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
     )]
     #[tracing::instrument(skip_all, fields(server_id = tracing::field::Empty))]
     async fn save_categorized_tools(
@@ -655,6 +677,7 @@ impl GeneratorService {
             output_dir: output_dir.display().to_string(),
             categories,
             warnings: self.stale_skill_warnings(pending),
+            prerequisites: PREREQUISITES.to_string(),
         })
     }
 
@@ -704,7 +727,13 @@ impl GeneratorService {
     /// over `base_dir`, plus a second `read_dir` per subdirectory), so a large directory tree
     /// can make it slow enough for cancellation to matter.
     #[tool(
-        description = "List all MCP servers that have generated TypeScript files in ~/.claude/servers/"
+        title = "List generated SDKs",
+        description = "List all MCP servers that have generated TypeScript files in the servers directory (~/.claude/servers/ by default, or servers/ under CLAUDE_CONFIG_DIR when that variable is set).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     #[tracing::instrument(skip_all, fields(base_dir = tracing::field::Empty))]
     async fn list_generated_servers(
@@ -782,7 +811,13 @@ impl GeneratorService {
     /// `output_path` parameter — despite the similar name, the two have incompatible semantics;
     /// omit `save_skill`'s `output_path` to use its default (issues #434, #436).
     #[tool(
-        description = "Analyze generated TypeScript files and return context for Claude to create a SKILL.md file. Returns a generation prompt that lists the tools by category."
+        title = "Prepare skill context",
+        description = "Analyze generated TypeScript files and return context for writing a SKILL.md file. Returns a generation prompt that lists the tools by category.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     #[tracing::instrument(skip_all, fields(server_id = tracing::field::Empty))]
     async fn generate_skill(
@@ -801,6 +836,10 @@ impl GeneratorService {
         let servers_dir =
             ServersDir::resolve(params.servers_dir).map_err(|error| home_dir_error(&error))?;
         let server_dir = servers_dir.as_path().join(params.server_id.as_str());
+        // `~/.claude` in place of a directory that cannot be named would send the reader to the
+        // files of another configuration. No message carries the value.
+        let claude_dir = ClaudeDirText::resolve()
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
 
         // Only a missing directory reads as not generated; one that cannot be inspected is
         // named as such (#841).
@@ -856,7 +895,7 @@ impl GeneratorService {
             return Err(no_tool_files_error(&server_dir));
         }
 
-        // Validate a custom skill name up front, before `build_skill_context` renders
+        // Validate a custom skill name up front, before `build_skill_context_in` renders
         // `generation_prompt`, so an oversized/blank name fails fast here instead of being
         // rendered and written to disk only for `extract_skill_metadata` to reject it later
         // (issue #413). Validating before rather than after also means an invalid name never
@@ -874,21 +913,22 @@ impl GeneratorService {
             .transpose()?;
 
         // Build context. The validated custom name (if any) is threaded straight into
-        // `build_skill_context` so it's the name actually embedded in `generation_prompt`, not
+        // `build_skill_context_in` so it's the name actually embedded in `generation_prompt`, not
         // just an after-the-fact override of `result.skill_name` that leaves the prompt still
         // instructing the stale `{server_id}` default (issue #435).
-        let mut result = build_skill_context(
+        let mut result = build_skill_context_in(
             &params.server_id,
             &scan_result.tools,
             params.use_case_hints.as_deref(),
             skill_name.as_ref(),
             named_servers_dir.as_ref(),
+            claude_dir.as_ref(),
         );
 
         // Surface non-fatal drift warnings (e.g. `.ts` files excluded for lacking
         // a sidecar entry) in the structured response, not just server-side
         // tracing output (issue #161). Extended, not overwritten: `result.warnings` may already
-        // carry `use_case_hints` sanitization warnings from `build_skill_context` itself (issue
+        // carry `use_case_hints` sanitization warnings from `build_skill_context_in` itself (issue
         // #473) — see `GenerateSkillResult::warnings`'s doc comment.
         result.warnings.extend(scan_result.warnings);
 
@@ -941,7 +981,13 @@ impl GeneratorService {
     /// this handler's blocking work small regardless of `content`'s overall
     /// size — not the 100KB content bound.
     #[tool(
-        description = "Save generated SKILL.md content to ~/.claude/skills/{server_id}/. Use after Claude generates skill content from generate_skill context."
+        title = "Save skill file",
+        description = "Save SKILL.md content to the skills directory of one server (~/.claude/skills/{server_id}/ by default, or skills/{server_id}/ under CLAUDE_CONFIG_DIR when that variable is set). Use after writing the content from generate_skill context.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
     )]
     #[tracing::instrument(skip_all, fields(server_id = tracing::field::Empty))]
     async fn save_skill(
@@ -1064,22 +1110,63 @@ impl GeneratorService {
 
 #[expect(
     clippy::unused_async_trait_impl,
-    reason = "`#[tool_handler]` generates the async dispatch, and rmcp has no non-async form"
+    reason = "rmcp's handler methods are async; the resource and skill ones answer without awaiting"
 )]
 #[tool_handler]
 impl ServerHandler for GeneratorService {
     fn get_info(&self) -> InitializeResult {
         let mut info = InitializeResult::default();
         info.protocol_version = ProtocolVersion::V_2025_06_18;
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        info.server_info = Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(
+        info.capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_skills()
+            .build();
+        info.server_info = Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+            .with_title("MCP Execution")
+            .with_website_url(env!("CARGO_PKG_REPOSITORY"));
+        info.instructions = Some(format!(
             "Generate a typed TypeScript SDK for MCP servers. \
              Use introspect_server to discover tools, then save_categorized_tools \
-             with your categorization."
-                .to_string(),
-        );
+             with your categorization. {PREREQUISITES}"
+        ));
         info
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult::with_all_items(vec![
+            served_skill::resource(),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        served_skill::read(&request.uri).map(Into::into)
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(ListSkillsResult::with_all_items(vec![
+            served_skill::skill().clone(),
+        ]))
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        served_skill::get(&request.uri)
     }
 }
 
@@ -3519,7 +3606,13 @@ while (my $line = <STDIN>) {
         keys.sort();
         assert_eq!(
             keys,
-            ["categories", "files_generated", "output_dir", "warnings"]
+            [
+                "categories",
+                "files_generated",
+                "output_dir",
+                "prerequisites",
+                "warnings"
+            ]
         );
 
         let repeat_params = SaveCategorizedToolsParams {

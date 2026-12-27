@@ -16,10 +16,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 [lints]
 workspace = true
 
-[[bin]]
-name = "mcp-execution"
-path = "src/main.rs"
-
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
@@ -30,7 +26,13 @@ mcp-execution-core = { workspace = true }
 mcp-execution-files = { workspace = true }
 mcp-execution-introspector = { workspace = true }
 mcp-execution-skill = { workspace = true }
-rmcp = { workspace = true, features = ["server", "transport-io", "macros"] }
+rmcp = { workspace = true, features = [
+    "server",
+    "transport-io",
+    "macros",
+    # `SkillResource::from_bytes`, which computes the digest of the served skill.
+    "skill-digest",
+] }
 schemars = { workspace = true, features = ["uuid1"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

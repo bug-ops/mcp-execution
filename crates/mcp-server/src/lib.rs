@@ -6,6 +6,9 @@
 //!
 //! # Architecture
 //!
+//! Besides its tools the server offers one skill, `generate-tool-sdk`, over the Skills extension
+//! (`skills/list`, `skills/get` and `resources/read`), which describes how to use them.
+//!
 //! The server implements five tools:
 //!
 //! 1. **`introspect_server`** - Connect to a target MCP server and discover its tools
@@ -56,6 +59,7 @@
 #[doc(hidden)]
 pub mod clock;
 mod output_dir;
+mod served_skill;
 pub mod service;
 #[doc(hidden)]
 pub mod state;

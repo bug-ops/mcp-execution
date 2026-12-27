@@ -8,6 +8,7 @@ fn redirected_logs_are_plain_text() {
     let output = Command::new(env!("CARGO_BIN_EXE_mcp-execution-cli"))
         .args(["introspect", "--http", "http://127.0.0.1:1"])
         .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("NO_COLOR")
         .env_remove("RUST_LOG")
         .env_remove("MCP_EXECUTION_LOG_FORMAT")
