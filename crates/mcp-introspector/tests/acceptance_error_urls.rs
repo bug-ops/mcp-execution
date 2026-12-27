@@ -98,7 +98,7 @@ fn chain(error: &Error) -> String {
 
 /// Discovers against a server that answers every request with `router`, and returns the error
 /// chain after checking that neither it nor the log holds the secret.
-async fn failure_without_secret(router: Router) -> String {
+async fn checked_failure(router: Router) -> String {
     let port = serve(router).await;
     let (log, _guard) = Log::capture();
 
@@ -124,7 +124,7 @@ async fn an_error_page_does_not_bring_the_url_back() {
     let router = Router::new()
         .fallback(|uri: Uri| async move { (StatusCode::NOT_FOUND, format!("Cannot POST {uri}")) });
 
-    let chain = failure_without_secret(router).await;
+    let chain = checked_failure(router).await;
 
     assert!(chain.contains("HTTP 404 Not Found"), "{chain}");
     assert!(!chain.contains("Cannot POST"), "{chain}");
@@ -135,7 +135,7 @@ async fn a_reply_that_is_no_message_does_not_bring_the_url_back() {
     let router =
         Router::new().fallback(|uri: Uri| async move { Json(json!({"seen": uri.to_string()})) });
 
-    failure_without_secret(router).await;
+    checked_failure(router).await;
 }
 
 #[tokio::test]
@@ -145,7 +145,7 @@ async fn a_json_rpc_error_of_a_refused_request_does_not_bring_the_url_back() {
         (StatusCode::BAD_REQUEST, Json(reply))
     });
 
-    let chain = failure_without_secret(router).await;
+    let chain = checked_failure(router).await;
 
     assert!(chain.contains("-32000"), "{chain}");
 }
@@ -160,7 +160,7 @@ async fn a_json_rpc_error_in_a_stream_does_not_bring_the_url_back() {
         )
     });
 
-    failure_without_secret(router).await;
+    checked_failure(router).await;
 }
 
 #[tokio::test]
@@ -173,7 +173,7 @@ async fn a_challenge_does_not_bring_the_url_back() {
         )
     });
 
-    failure_without_secret(router).await;
+    checked_failure(router).await;
 }
 
 /// Discovers, with the URL and configuration `config` makes of the port, against a server whose

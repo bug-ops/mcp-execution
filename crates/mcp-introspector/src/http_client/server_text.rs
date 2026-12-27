@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     fn a_path_segment_is_found_decoded() {
-        let secrets = secrets("http://h/s/sk%40se+cret%20one/mcp");
+        let secrets = secrets("https://h/s/sk%40se+cret%20one/mcp");
 
         for text in [
             "sk%40se+cret%20one",
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn userinfo_is_found_decoded() {
-        let secrets = secrets("http://the%40user:p%26ss%3Dword@h/");
+        let secrets = secrets("https://the%40user:p%26ss%3Dword@h/");
 
         for text in ["the%40user", "the@user", "p%26ss%3Dword", "p&ss=word"] {
             assert!(secrets.repeated_in(text), "{text}");
@@ -226,10 +226,10 @@ mod tests {
     fn the_basic_credential_of_the_userinfo_is_found() {
         for (uri, encoded) in [
             (
-                "http://user-name:p%40ss-word@h/",
+                "https://user-name:p%40ss-word@h/",
                 "dXNlci1uYW1lOnBAc3Mtd29yZA==",
             ),
-            ("http://user-token@h/", "dXNlci10b2tlbjo="),
+            ("https://user-token@h/", "dXNlci10b2tlbjo="),
         ] {
             let secrets = secrets(uri);
 
@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn a_query_key_without_a_value_is_found() {
-        let secrets = secrets("http://h/mcp?sk%40secret+one&ordinary_name=");
+        let secrets = secrets("https://h/mcp?sk%40secret+one&ordinary_name=");
 
         for text in ["sk%40secret+one", "sk@secret+one", "sk@secret one"] {
             assert!(secrets.repeated_in(text), "{text}");
@@ -256,7 +256,7 @@ mod tests {
             HeaderValue::from_static("2025-06-18"),
         )]);
         let client = reqwest::Client::new();
-        let secrets = RequestSecrets::new(&client, "http://h/mcp", Some("token-1234"), &headers);
+        let secrets = RequestSecrets::new(&client, "https://h/mcp", Some("token-1234"), &headers);
 
         assert!(secrets.repeated_in("bad token-1234"));
         assert!(!secrets.repeated_in("unsupported version 2025-06-18"));
