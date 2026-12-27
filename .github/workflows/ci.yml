@@ -40,6 +40,7 @@ jobs:
     outputs:
       run-checks: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'schedule' || steps.filter.outputs.code == 'true' || steps.filter.outputs.workflows == 'true' }}
       run-publish: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || steps.filter.outputs.manifests == 'true' }}
+      formal: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || steps.formal.outputs.formal == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,6 +71,14 @@ jobs:
               - 'server.json'
               - 'LICENSE*'
               - 'crates/*/LICENSE-*'
+
+      # The weekly run has no diff; formal.yml verifies nightly.
+      - name: Check paths of the formal verification
+        if: github.event_name != 'schedule'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: formal
+        with:
+          filters: .github/formal-filters.yml
 
   # Quick checks first - fail fast strategy
   check:
@@ -746,10 +755,136 @@ jobs:
           echo "Target directory size:"
           du -sh target/release/
 
+  # Formal verification (specs/formal/spec.md). formal-build runs project proof code, so nothing it
+  # reports is a verdict: the verdict is formal-verify, which re-checks the export on a fresh
+  # runner. The nightly run with more differential cases is in formal.yml.
+  formal-build:
+    name: formal-build
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    if: needs.changes.outputs.formal == 'true'
+    env:
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: formal/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json', 'formal/**/*.lean') }}
+          restore-keys: lake-${{ runner.os }}-
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - name: Build the Lean package
+        run: mise run formal:build
+      - name: Build and export the proofs
+        run: mise run formal:gate -- build --formal-dir formal --export-out "$RUNNER_TEMP/proofs.ndjson"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-proofs
+          path: ${{ runner.temp }}/proofs.ndjson
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Fresh runner: no cache, never builds or elaborates a proof module; the export lands in RUNNER_TEMP.
+  formal-verify:
+    name: formal-verify
+    needs: [changes, formal-build]
+    # Also after a failed build: the missing export then ends in a proof_failed event.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.formal == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A module listed in the trace only would otherwise be compared by the nightly run only.
+      - name: Check that the formal path filter covers the trace
+        shell: bash
+        run: |
+          mapfile -t patterns < <(sed -n "s/^  - '\(.*\)'$/\1/p" .github/formal-filters.yml)
+          mapfile -t paths < <(grep -oE '(crates|specs)/[^],[:space:]'"'"'"]+\.(rs|md)' formal/trace.yaml | sort -u)
+          if ((${#paths[@]} == 0)); then
+            echo "::error::no crates/ or specs/ path found in formal/trace.yaml"
+            exit 1
+          fi
+          for path in "${paths[@]}"; do
+            covered=false
+            for pattern in "${patterns[@]}"; do
+              # shellcheck disable=SC2053 # the unquoted pattern is a glob on purpose
+              [[ $path == $pattern ]] && covered=true
+            done
+            [[ $covered == true ]] || { echo "::error::$path of formal/trace.yaml is not in .github/formal-filters.yml"; exit 1; }
+          done
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean python uv
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: formal-proofs
+          path: ${{ runner.temp }}/formal-proofs
+      - name: Proof gate
+        run: mise run formal:gate -- verify --formal-dir formal --export "$RUNNER_TEMP/formal-proofs/proofs.ndjson" --emit-dir "$RUNNER_TEMP/formal-events"
+      - name: Upload gate event
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-events
+          path: ${{ runner.temp }}/formal-events
+          if-no-files-found: ignore
+
+  formal-diff:
+    name: formal-diff
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    if: needs.changes.outputs.formal == 'true'
+    env:
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: formal/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json', 'formal/**/*.lean') }}
+          restore-keys: lake-${{ runner.os }}-
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: formal-diff
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-mise
+        with:
+          install-args: lean
+      - name: Differential tests against the Lean oracle
+        run: mise run formal:diff
+        env:
+          PROPTEST_CASES: "2048"
+
   # All checks passed
   ci-success:
     name: CI Success
-    needs: [changes, check, security, lockfile-age, build, test, coverage, msrv, benchmark, publish-dry-run, linux-release, windows-release, semver, node-latest]
+    needs: [changes, check, security, lockfile-age, build, test, coverage, msrv, benchmark, publish-dry-run, linux-release, windows-release, semver, node-latest, formal-build, formal-verify, formal-diff]
     runs-on: ubuntu-latest
     if: always()
     permissions:

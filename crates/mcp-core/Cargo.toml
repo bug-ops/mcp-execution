@@ -33,10 +33,11 @@ unicode-security = { workspace = true }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 unicode-normalization = { workspace = true }
 
-# Only `confinement.rs`'s `write_confined_file` uses this, to pass `O_NOFOLLOW` to
-# `std::fs::OpenOptions::custom_flags` (issue #496).
+# Both are used by `confinement.rs` only: `rustix` for the walk's directory handles (#777), `libc`
+# for `O_NOFOLLOW` at the terminal opens (#496) and `O_SEARCH` on Apple.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 proptest = { workspace = true }

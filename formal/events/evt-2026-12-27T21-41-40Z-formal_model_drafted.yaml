@@ -1,0 +1,10 @@
+event: formal_model_drafted
+id: evt-2026-12-27T21-41-40Z-formal_model_drafted
+created: "2026-12-27T21:41:40Z"
+package: McpExec
+commit: "20c61cc49050ec29ab37fcd3d777ddbe32f76324"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [CONF-001, CONF-003]
+oracle_ops: [resolve, open_write]
+statements_sha256: "906cf73900ceb474d554ffb0eeaad794796473c5f8b00d7e9ace72348b72806d"

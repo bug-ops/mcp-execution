@@ -1,0 +1,14 @@
+event: oracle_divergence_found
+id: evt-2026-12-27T22-19-47Z-oracle_divergence_found
+created: "2026-12-27T22:19:47Z"
+package: McpExec
+commit: "20c61cc49050ec29ab37fcd3d777ddbe32f76324"
+dirty: true
+produced_by: tester
+requirements: [CONF-001]
+op: resolve
+input: "{\"segment\":\"s\",\"rel\":\"q\",\"target\":[\"dir\",\"..\"],\"tree\":\"empty\"}"
+code_output: "[\"ok\",[\"base\",\"s\",\"q\",\"..\"]]"
+model_output: "[\"err\",\"io\"]"
+verdict: model
+statements_sha256: "8fd7e1a9a5686812c1b3538779e4be0171901b70af663dab72a398c992f7886f"

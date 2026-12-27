@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+#MISE description="Run the lean-verify gate (args after --: build|verify ...; none runs both halves)"
+#MISE depends=["formal:fetch-gate", "formal:venv"]
+set -euo pipefail
+cd "$MISE_PROJECT_ROOT"
+PATH="$PWD/.local/formal-venv/bin:$PATH" bash .local/formal-gate/formal/scripts/check-gate.sh "$@"

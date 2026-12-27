@@ -1,0 +1,10 @@
+event: formal_model_drafted
+id: evt-2026-12-27T21-33-42Z-formal_model_drafted
+created: "2026-12-27T21:33:42Z"
+package: McpExec
+commit: "20c61cc49050ec29ab37fcd3d777ddbe32f76324"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [CONF-001, CONF-002, CONF-003, CONF-004, PROV-001, PROV-002, ENV-001]
+oracle_ops: [resolve, relative_target, relative_subpath, script_file_name, open_write, preimage_value, tool_entry_preimage, tool_digest_preimage, fingerprint_projection, env_name, forbidden_env_names]
+statements_sha256: "015354d437c8fee881fa12be945e027fa0127f2b873ff3387d396e36c4264d17"

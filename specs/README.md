@@ -144,6 +144,9 @@ adds a session-based, cancellation-aware, LLM-categorization workflow;
 `mcp-cli` is synchronous, scriptable, and (for `generate`) uncategorized by
 default.
 
+Requirements stated in Lean 4 that span several blocks (path confinement, provenance digests,
+environment variable names) are in [[formal/spec]], traced to `formal/trace.yaml`.
+
 ## End-to-End Data Flow
 
 Two entry points converge on the same lower pipeline:

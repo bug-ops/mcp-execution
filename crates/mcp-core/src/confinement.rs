@@ -9,6 +9,9 @@
 //! loop with their own error types; [`resolve_confined_path`] is that walk, extracted once so
 //! the two copies cannot silently drift apart.
 //!
+//! On Unix the walk goes from one open directory handle to the next; the private `dir_handle`
+//! submodule holds the calls that differ between platforms.
+//!
 //! The module also holds the symlink-safe terminal opens: [`open_confined_write`] for writing
 //! and [`open_regular_file`] for reading.
 //!
@@ -18,11 +21,15 @@
 //! is legitimate. Only the shared filesystem walk — segment resolution, the lenient intermediate
 //! walk, and the terminal-component check — lives here.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
+
+mod dir_handle;
+
+use dir_handle::{DirHandle, Entry, PlainName, path_entry};
 
 use crate::path::{sanitize_path_for_error, validate_path_segment};
 use crate::untrusted::sanitize_untrusted_inline;
@@ -41,18 +48,22 @@ use crate::untrusted::sanitize_untrusted_inline;
 /// assert_matches!(target, ConfinementTarget::File(_));
 /// ```
 ///
+/// **Precondition:** the name a variant holds must be one plain path component: no separator,
+/// root, `.` or `..`. [`resolve_confined_path`] does not check this, so the caller validates the
+/// name first. With any other name confinement is not promised (#914).
+///
 /// This is a closed set: adding a variant is a major change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfinementTarget<'a> {
     /// The caller publishes the directory itself (e.g. via an atomic staged rename), so the
-    /// resolved directory is confinement-checked and canonicalized but not created.
+    /// resolved directory is confinement-checked but not created.
     Directory(&'a OsStr),
     /// The caller writes the file itself, so the resolved path is confinement-checked but
-    /// neither created nor canonicalized. [`write_confined_file`] closes the symlink-planting
-    /// race at this exact terminal path between that check and the write itself (issue #496); a
-    /// plain [`tokio::fs::write`] does not. It does not defend against a symlink swapped in for a
+    /// neither created nor canonicalized. On Unix [`write_confined_file`] does not write through
+    /// a symlink at this exact terminal path, also one planted after that check (issue #496); a
+    /// plain [`tokio::fs::write`] does. It does not defend against a symlink swapped in for a
     /// parent directory after the check, nor a hardlink at the target — see its own doc comment
-    /// for the residual.
+    /// for the residual. The requirement `CONF-004` of `specs/formal/spec.md` states this.
     File(&'a OsStr),
 }
 
@@ -71,7 +82,7 @@ pub enum ConfinementTarget<'a> {
 /// use mcp_execution_core::{ConfinementError, resolve_confined_path};
 /// use std::path::Path;
 ///
-/// // Segment validation runs before any filesystem access, so this fails synchronously.
+/// // Segment validation runs before any filesystem access.
 /// let err = tokio::runtime::Builder::new_current_thread()
 ///     .build()
 ///     .unwrap()
@@ -153,47 +164,80 @@ pub enum ConfinementError {
     Io(#[from] std::io::Error),
 }
 
+impl ConfinementError {
+    fn escape(path: &Path) -> Self {
+        Self::Escape {
+            path: sanitize_path_for_error(path),
+        }
+    }
+
+    fn not_a_directory(path: &Path) -> Self {
+        Self::NotADirectory {
+            path: sanitize_path_for_error(path),
+        }
+    }
+
+    fn wrong_target_kind(path: &Path) -> Self {
+        Self::WrongTargetKind {
+            path: sanitize_path_for_error(path),
+        }
+    }
+}
+
 /// Resolves `segment`, then `relative_dirs`, then `target` (if any), confining every step to
 /// `base_dir/segment`.
 ///
 /// `segment` is validated as a single plain path component (see [`validate_path_segment`]) and
-/// pushed onto `base_dir` (canonicalized once, since `base_dir` itself is trusted, first-party
+/// looked up in `base_dir` (canonicalized once, since `base_dir` itself is trusted, first-party
 /// configuration rather than caller input). It is rejected outright if it already exists as a
 /// symlink, regardless of where it points, since a resolve-and-confine check alone would accept
 /// a symlink from a sibling directory that still resolves under `base_dir` (issue #217).
 ///
-/// `relative_dirs` must already be `..`-free and non-absolute — callers reject those shapes in
-/// their own pre-check before calling this function, since what an absent or empty path means
-/// differs by caller. Each of its components is confined to the resolved segment directory (not
-/// merely to `base_dir` as a whole) and created if missing; an existing symlink is followed only
-/// if it still resolves inside the segment directory.
+/// Each component of `relative_dirs` is confined to the segment directory (not merely to
+/// `base_dir` as a whole) and created if missing; an existing symlink is followed only if it
+/// resolves inside the segment directory. `.` is skipped, while `..`, a root and a prefix are
+/// rejected. A directory that already exists keeps the caller's spelling in the returned path,
+/// which matters on a case-insensitive filesystem; past a followed link the path is the resolved
+/// one.
 ///
 /// `target`, when supplied, names the walk's terminal component. It is confinement-checked but
-/// deliberately never created: a [`ConfinementTarget::Directory`] is resolved and canonicalized
-/// (the caller typically publishes it itself via an atomic staged rename), while a
-/// [`ConfinementTarget::File`] is checked but left exactly as constructed, uncanonicalized, since
-/// the caller is about to create it. `target: None` returns the walked `relative_dirs` chain
-/// itself. Either way the terminal component is rejected outright if it already exists as a
-/// symlink, dangling or not: a dangling symlink can't be resolved by `canonicalize`, but would
-/// still be followed by a subsequent write, so it is checked with `symlink_metadata` instead.
+/// deliberately never created, and the returned path is not canonicalized: the caller publishes a
+/// [`ConfinementTarget::Directory`] itself via an atomic staged rename and writes a
+/// [`ConfinementTarget::File`] itself. `target: None` returns the walked `relative_dirs` chain.
+/// An existing terminal symlink is rejected, dangling or not, since a later write would still
+/// follow it.
 ///
-/// Each component is created and confinement-checked one at a time (rather than via a single
-/// recursive create-and-canonicalize), so a symlink already present under `base_dir` when this
-/// call starts — whether at `segment` or at any deeper component — is resolved and rejected
-/// *before* this function creates anything under it or descends into it. This is a check against
-/// pre-existing state, not a concurrency guarantee: it does not defend against a symlink planted
-/// by a racing process between this function's checks and the caller's subsequent write (see
-/// [`write_confined_file`], which closes that gap for the write itself at the terminal path —
-/// though not against a parent directory swapped for a symlink after this function returns, nor
-/// a hardlink at the target; see its own doc comment for the residual).
+/// **Precondition:** the name in `target` must be one plain path component: no separator, root,
+/// `.` or `..`. This function does not check it, and with any other name the returned path is not
+/// promised to lie in `base_dir/segment` (#914). The confinement of `segment` and `relative_dirs`
+/// does not depend on it. `CONF-001` assumes it.
 ///
-/// Directory creation along the walk *is* safe against concurrent callers resolving the same
-/// not-yet-existing path: `ErrorKind::AlreadyExists` from creating `segment`'s own directory or
-/// any `relative_dirs` component is tolerated, and the entry left behind by the caller that won
-/// the race is then validated exactly as if it had already existed when this call started -
-/// rejected under the same rules (symlink, wrong kind) rather than trusted just because someone
-/// else created it (issue #491). This is the only race this function defends against; the
-/// terminal `target` component is still never created, per the paragraph above.
+/// # What holds while another process changes the tree
+///
+/// On Unix the walk holds an open handle on each directory it stands in and names one child of it
+/// at a time. It never creates a directory through a link, also one that appears during the call.
+/// As long as no real directory is moved during the call, every directory it creates is inside
+/// `base_dir/segment` when it is created. A directory that is renamed while the walk holds it
+/// takes what the walk creates in it along. The requirements `CONF-001` and `CONF-003` of
+/// `specs/formal/spec.md` state this; the model and the statements are in `formal/`.
+///
+/// On other platforms each step checks a path and then uses the path again, and a directory of
+/// `relative_dirs` that was already there is resolved as a whole to confirm that it lies in the
+/// segment directory. That is a check against the state the walk finds, not a concurrency
+/// guarantee.
+///
+/// On Unix targets other than Linux, Android and Apple platforms the walk needs read permission
+/// on each directory it goes through, not only search permission.
+///
+/// On every platform the returned path is a path, not a handle: what happens to the tree after
+/// this function returns is not covered. See [`write_confined_file`] for the write at the
+/// terminal path.
+///
+/// Concurrent callers may resolve the same not-yet-existing path: a directory that another caller
+/// created first is looked up and checked like any existing one (issue #491).
+///
+/// The walk runs on the blocking pool, so dropping the returned future does not stop a walk that
+/// already started.
 ///
 /// # Errors
 ///
@@ -201,7 +245,9 @@ pub enum ConfinementError {
 /// `segment`'s own directory already exists as a symlink, if the resolved path escapes
 /// `base_dir/segment` at any step, if a required directory could not be created, if a path
 /// component that must be a directory already exists as something else, or if `target`'s
-/// terminal component already exists as the wrong kind of entry.
+/// terminal component already exists as the wrong kind of entry. An entry that cannot be
+/// examined, for example in an unsearchable directory, is [`ConfinementError::Io`]: only "not
+/// found" counts as absent.
 ///
 /// # Examples
 ///
@@ -228,188 +274,240 @@ pub async fn resolve_confined_path(
     relative_dirs: &Path,
     target: Option<ConfinementTarget<'_>>,
 ) -> Result<PathBuf, ConfinementError> {
-    let component =
-        validate_path_segment(segment).ok_or_else(|| ConfinementError::InvalidSegment {
+    let base_dir = base_dir.to_path_buf();
+    let segment = segment.to_owned();
+    let relative_dirs = relative_dirs.to_path_buf();
+    let target = target.map(OwnedTarget::from);
+    tokio::task::spawn_blocking(move || {
+        let target = target.as_ref().map(OwnedTarget::as_target);
+        walk(&base_dir, &segment, &relative_dirs, target)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// [`ConfinementTarget`] holding its name, to move into the blocking task.
+#[derive(Debug)]
+enum OwnedTarget {
+    Directory(OsString),
+    File(OsString),
+}
+
+impl OwnedTarget {
+    fn as_target(&self) -> ConfinementTarget<'_> {
+        match self {
+            Self::Directory(name) => ConfinementTarget::Directory(name),
+            Self::File(name) => ConfinementTarget::File(name),
+        }
+    }
+}
+
+impl From<ConfinementTarget<'_>> for OwnedTarget {
+    fn from(target: ConfinementTarget<'_>) -> Self {
+        match target {
+            ConfinementTarget::Directory(name) => Self::Directory(name.to_owned()),
+            ConfinementTarget::File(name) => Self::File(name.to_owned()),
+        }
+    }
+}
+
+/// A directory the walk stands in, with the path that led there.
+#[derive(Debug)]
+struct Position {
+    dir: DirHandle,
+    path: PathBuf,
+}
+
+impl Position {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            dir: self.dir.try_clone()?,
+            path: self.path.clone(),
+        })
+    }
+}
+
+/// The blocking body of [`resolve_confined_path`].
+fn walk(
+    base_dir: &Path,
+    segment: &str,
+    relative_dirs: &Path,
+    target: Option<ConfinementTarget<'_>>,
+) -> Result<PathBuf, ConfinementError> {
+    let name = validate_path_segment(segment)
+        .and_then(PlainName::from_component)
+        .ok_or_else(|| ConfinementError::InvalidSegment {
             segment: sanitize_untrusted_inline(segment),
         })?;
 
-    tokio::fs::create_dir_all(base_dir)
-        .await
-        .map_err(|source| ConfinementError::CreateDir {
-            path: sanitize_path_for_error(base_dir),
-            source,
-        })?;
-    let canonical_root = tokio::fs::canonicalize(base_dir).await?;
+    std::fs::create_dir_all(base_dir).map_err(|source| ConfinementError::CreateDir {
+        path: sanitize_path_for_error(base_dir),
+        source,
+    })?;
+    let canonical_root = std::fs::canonicalize(base_dir)?;
+    let root = DirHandle::open(&canonical_root)?;
 
-    let segment_dir = resolve_segment_dir(&canonical_root, component).await?;
-
-    let mut current = segment_dir.clone();
-    for dir_component in relative_dirs.components() {
-        current.push(dir_component);
-        resolve_lenient_component(&mut current, &segment_dir).await?;
-    }
+    let path = canonical_root.join(name.as_os_str());
+    let (entry, _) = obtain(&root, name, &path)?;
+    let segment = match entry {
+        Entry::Dir(dir) => Position { dir, path },
+        Entry::Link => {
+            return Err(ConfinementError::SegmentIsSymlink {
+                path: sanitize_path_for_error(&path),
+            });
+        }
+        Entry::Other => return Err(ConfinementError::not_a_directory(&path)),
+    };
+    let end = walk_relative(&segment, relative_dirs)?;
 
     match target {
-        None => Ok(current),
-        Some(target) => resolve_terminal(current, &segment_dir, target).await,
+        None => Ok(end.path),
+        Some(target) => resolve_terminal(&end, &segment.path, target),
     }
 }
 
-/// Validates `segment_dir`, which is already known to exist (`meta` is its `symlink_metadata`),
-/// under [`resolve_segment_dir`]'s strict policy: rejected outright if it's a symlink (regardless
-/// of where it points), or if it exists as anything other than a directory.
-fn validate_existing_segment_dir(
-    segment_dir: &Path,
-    meta: &std::fs::Metadata,
-) -> Result<(), ConfinementError> {
-    if meta.file_type().is_symlink() {
-        return Err(ConfinementError::SegmentIsSymlink {
-            path: sanitize_path_for_error(segment_dir),
-        });
-    }
-    if !meta.is_dir() {
-        return Err(ConfinementError::NotADirectory {
-            path: sanitize_path_for_error(segment_dir),
-        });
-    }
-    Ok(())
+/// Whether [`obtain`] made the directory or found an entry that was there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Created,
+    Found,
 }
 
-/// Resolves and confines `segment`'s own directory under `canonical_root`, rejecting it outright
-/// if it already exists as a symlink rather than resolving and re-checking it (see
-/// [`resolve_confined_path`]'s doc comment for why). Creates the directory if it doesn't exist
-/// yet; if a concurrent caller creates it first, `ErrorKind::AlreadyExists` is tolerated and the
-/// winner's directory is validated exactly as if it had already existed (issue #491).
-async fn resolve_segment_dir(
-    canonical_root: &Path,
-    component: Component<'_>,
-) -> Result<PathBuf, ConfinementError> {
-    let mut segment_dir = canonical_root.to_path_buf();
-    segment_dir.push(component);
-    if !segment_dir.starts_with(canonical_root) {
-        return Err(ConfinementError::Escape {
-            path: sanitize_path_for_error(&segment_dir),
-        });
+/// The entry `name` of `parent`, after creating a directory there if nothing was.
+fn obtain(
+    parent: &DirHandle,
+    name: PlainName<'_>,
+    path: &Path,
+) -> Result<(Entry<DirHandle>, Origin), ConfinementError> {
+    if let Some(entry) = parent.child(name)? {
+        return Ok((entry, Origin::Found));
     }
-    if let Ok(meta) = tokio::fs::symlink_metadata(&segment_dir).await {
-        validate_existing_segment_dir(&segment_dir, &meta)?;
-    } else if let Err(source) = tokio::fs::create_dir(&segment_dir).await {
-        if source.kind() != ErrorKind::AlreadyExists {
+    let origin = match parent.create(name) {
+        Ok(()) => Origin::Created,
+        Err(source) if source.kind() == ErrorKind::AlreadyExists => Origin::Found,
+        Err(source) => {
             return Err(ConfinementError::CreateDir {
-                path: sanitize_path_for_error(&segment_dir),
+                path: sanitize_path_for_error(path),
                 source,
             });
         }
-        let meta = tokio::fs::symlink_metadata(&segment_dir).await?;
-        validate_existing_segment_dir(&segment_dir, &meta)?;
-    }
-    Ok(segment_dir)
+    };
+    // Looked up again whoever created it: a winner of the race is not trusted.
+    let entry = parent
+        .child(name)?
+        .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+    Ok((entry, origin))
 }
 
-/// Confirms `current`, which is already known to exist, resolves (as a symlink or otherwise) to a
-/// directory still confined to `segment_dir` - [`resolve_lenient_component`]'s lenient policy,
-/// which resolves and re-checks an existing symlink rather than rejecting it outright.
-async fn validate_existing_lenient_component(
-    current: &mut PathBuf,
-    segment_dir: &Path,
-) -> Result<(), ConfinementError> {
-    let resolved = tokio::fs::canonicalize(&current).await?;
+/// Looks again at a directory that was already there, if its handle does not pin it.
+fn recheck(dir: &DirHandle, segment_dir: &Path) -> Result<(), ConfinementError> {
+    dir.unpinned_path()
+        .map_or(Ok(()), |path| check_resolves_inside(path, segment_dir))
+}
+
+/// Resolves all of `path` again: it must still be a directory inside `segment_dir`.
+fn check_resolves_inside(path: &Path, segment_dir: &Path) -> Result<(), ConfinementError> {
+    let resolved = std::fs::canonicalize(path)?;
     if !resolved.starts_with(segment_dir) {
-        return Err(ConfinementError::Escape {
-            path: sanitize_path_for_error(current),
-        });
+        return Err(ConfinementError::escape(path));
     }
-    if !tokio::fs::metadata(&resolved).await?.is_dir() {
-        return Err(ConfinementError::NotADirectory {
-            path: sanitize_path_for_error(current),
-        });
+    if !std::fs::metadata(&resolved)?.is_dir() {
+        return Err(ConfinementError::not_a_directory(path));
     }
-    *current = resolved;
     Ok(())
 }
 
-/// Confines `current` to `segment_dir`, resolving (and confirming) an existing symlink rather
-/// than rejecting it outright, or creating the directory if it's missing. If a concurrent caller
-/// creates it first, `ErrorKind::AlreadyExists` is tolerated and the winner's directory is
-/// validated exactly as if it had already existed (issue #491).
-async fn resolve_lenient_component(
-    current: &mut PathBuf,
-    segment_dir: &Path,
-) -> Result<(), ConfinementError> {
-    if !current.starts_with(segment_dir) {
-        return Err(ConfinementError::Escape {
-            path: sanitize_path_for_error(current),
-        });
-    }
-    match tokio::fs::symlink_metadata(&current).await {
-        Ok(_) => validate_existing_lenient_component(current, segment_dir).await,
-        Err(_) => match tokio::fs::create_dir(&current).await {
-            Ok(()) => Ok(()),
-            Err(source) if source.kind() == ErrorKind::AlreadyExists => {
-                validate_existing_lenient_component(current, segment_dir).await
+/// Walks `relative_dirs` down from the segment directory, creating what is missing.
+fn walk_relative(segment: &Position, relative_dirs: &Path) -> Result<Position, ConfinementError> {
+    let mut current = segment.try_clone()?;
+    for component in relative_dirs.components() {
+        if component == Component::CurDir {
+            continue;
+        }
+        let path = current.path.join(component);
+        let Some(name) = PlainName::from_component(component) else {
+            return Err(ConfinementError::escape(&path));
+        };
+        current = match obtain(&current.dir, name, &path)? {
+            (Entry::Dir(dir), origin) => {
+                if origin == Origin::Found {
+                    recheck(&dir, &segment.path)?;
+                }
+                Position { dir, path }
             }
-            Err(source) => Err(ConfinementError::CreateDir {
-                path: sanitize_path_for_error(current),
-                source,
-            }),
-        },
+            (Entry::Link, _) => follow_link(segment, &path)?,
+            (Entry::Other, _) => return Err(ConfinementError::not_a_directory(&path)),
+        };
     }
+    Ok(current)
 }
 
-/// Resolves and confinement-checks the walk's terminal component per `target`, without creating
-/// it. See [`ConfinementTarget`] and [`resolve_confined_path`]'s doc comment for the deliberate
-/// asymmetry between the two variants.
-async fn resolve_terminal(
-    mut current: PathBuf,
+/// Follows the existing link at `link` if it stays inside the segment directory.
+///
+/// `canonicalize` only says where to go: the way there is walked again from the held segment
+/// directory without following links, so a tree that changed in between is refused.
+fn follow_link(segment: &Position, link: &Path) -> Result<Position, ConfinementError> {
+    let resolved = std::fs::canonicalize(link)?;
+    let below = resolved
+        .strip_prefix(&segment.path)
+        .map_err(|_| ConfinementError::escape(link))?;
+
+    let mut current = segment.try_clone()?;
+    for component in below.components() {
+        let name =
+            PlainName::from_component(component).ok_or_else(|| ConfinementError::escape(link))?;
+        let path = current.path.join(component);
+        current = match current.dir.child(name)? {
+            Some(Entry::Dir(dir)) => Position { dir, path },
+            Some(Entry::Other) => return Err(ConfinementError::not_a_directory(link)),
+            Some(Entry::Link) | None => return Err(ConfinementError::escape(link)),
+        };
+    }
+    Ok(current)
+}
+
+/// Checks the walk's terminal component per `target`, without creating it.
+fn resolve_terminal(
+    end: &Position,
     segment_dir: &Path,
     target: ConfinementTarget<'_>,
 ) -> Result<PathBuf, ConfinementError> {
     match target {
         ConfinementTarget::Directory(name) => {
-            current.push(name);
-            if !current.starts_with(segment_dir) {
-                return Err(ConfinementError::Escape {
-                    path: sanitize_path_for_error(&current),
-                });
+            let path = end.path.join(name);
+            if !path.starts_with(segment_dir) {
+                return Err(ConfinementError::escape(&path));
             }
-            if let Ok(meta) = tokio::fs::symlink_metadata(&current).await {
-                if meta.file_type().is_symlink() {
-                    return Err(ConfinementError::Escape {
-                        path: sanitize_path_for_error(&current),
-                    });
+            match terminal_entry(&end.dir, name, &path)? {
+                None => {}
+                Some(Entry::Link) => return Err(ConfinementError::escape(&path)),
+                Some(entry) => {
+                    // Only a check: the returned path keeps the caller's spelling.
+                    if !std::fs::canonicalize(&path)?.starts_with(segment_dir) {
+                        return Err(ConfinementError::escape(&path));
+                    }
+                    if !matches!(entry, Entry::Dir(())) {
+                        return Err(ConfinementError::wrong_target_kind(&path));
+                    }
                 }
-                let resolved = tokio::fs::canonicalize(&current).await?;
-                if !resolved.starts_with(segment_dir) {
-                    return Err(ConfinementError::Escape {
-                        path: sanitize_path_for_error(&current),
-                    });
-                }
-                if !meta.is_dir() {
-                    return Err(ConfinementError::WrongTargetKind {
-                        path: sanitize_path_for_error(&current),
-                    });
-                }
-                current = resolved;
             }
-            Ok(current)
+            Ok(path)
         }
         ConfinementTarget::File(name) => {
-            let final_path = current.join(name);
-            if let Ok(meta) = tokio::fs::symlink_metadata(&final_path).await {
-                if meta.file_type().is_symlink() {
-                    return Err(ConfinementError::Escape {
-                        path: sanitize_path_for_error(&final_path),
-                    });
-                }
-                if meta.is_dir() {
-                    return Err(ConfinementError::WrongTargetKind {
-                        path: sanitize_path_for_error(&final_path),
-                    });
-                }
+            let path = end.path.join(name);
+            match terminal_entry(&end.dir, name, &path)? {
+                Some(Entry::Link) => Err(ConfinementError::escape(&path)),
+                Some(Entry::Dir(())) => Err(ConfinementError::wrong_target_kind(&path)),
+                Some(Entry::Other) | None => Ok(path),
             }
-            Ok(final_path)
         }
     }
+}
+
+/// The entry at the terminal name, looked up in the held directory when the name is one plain
+/// component and by path otherwise.
+fn terminal_entry(dir: &DirHandle, name: &OsStr, path: &Path) -> io::Result<Option<Entry>> {
+    PlainName::exact(name).map_or_else(|| path_entry(path), |name| dir.entry(name))
 }
 
 /// Writes `content` to `path`, refusing to follow a symlink planted at `path`'s exact location
@@ -445,10 +543,9 @@ async fn resolve_terminal(
 /// before this call — the open then traverses the symlinked *parent* and still escapes, one
 /// directory level up from what a flag on the final `open` call can see. A hardlink planted at
 /// `path` (same filesystem) is also not a symlink, so `O_NOFOLLOW` does not reject it, and the
-/// write clobbers whatever the hardlink points at. Neither is defended against here; closing them
-/// would need a directory file descriptor captured during the confinement walk itself
-/// (`openat`/`openat2` with `RESOLVE_NO_SYMLINKS` on Linux) rather than a flag on the terminal
-/// open call alone.
+/// write clobbers whatever the hardlink points at. Neither is defended against here. The
+/// confinement walk holds directory descriptors on Unix but returns a path, so closing the parent
+/// gap would need a write through the walk's descriptor rather than a flag on the terminal open.
 ///
 /// Windows has no usable equivalent for this specific open, even though `custom_flags` is exposed
 /// there too (`std::fs::OpenOptions::custom_flags` via `std::os::windows::fs::OpenOptionsExt`):
@@ -517,7 +614,11 @@ fn write_confined_file_blocking(path: &Path, content: &[u8]) -> std::io::Result<
 /// share one guard instead of each hand-rolling its own.
 ///
 /// On Unix, the open that creates or truncates `path` carries `O_NOFOLLOW`, so the kernel rejects
-/// a symlinked terminal component (dangling or not) as part of that same syscall. Windows has no
+/// a symlinked terminal component (dangling or not) as part of that same syscall: nothing is
+/// written through a link at the last name. This is a Unix claim, stated in
+/// `specs/formal/spec.md` as `CONF-004` (`writeLandsInHeldDir`, `writeRefusesTerminalLink` in
+/// `formal/`): while every entry along the parent still leads to the directory the confinement
+/// walk held there, the write lands in that directory. Windows has no
 /// equivalent flag usable together with `create(true).truncate(true)` (see
 /// [`write_confined_file`]'s doc comment for why), so it relies solely on a
 /// [`std::fs::symlink_metadata`] pre-check with no yield point before the open — this narrows but
@@ -531,7 +632,8 @@ fn write_confined_file_blocking(path: &Path, content: &[u8]) -> std::io::Result<
 /// caller's confinement check but before this call, and the open would then traverse it. A
 /// hardlink planted at `path` (same filesystem) is not a symlink either, so it is not rejected:
 /// the write clobbers whatever the hardlink points at, and a `rename` of a staged file opened
-/// through one would leave the victim holding attacker-controlled content. See
+/// through one would leave the victim holding attacker-controlled content. The two cases are the
+/// residual theorems `residualParentSwap` and `residualHardlink` of `CONF-004` in `formal/`. See
 /// [`write_confined_file`] for the full discussion.
 ///
 /// # Errors
@@ -752,21 +854,18 @@ pub async fn resolve_confined_existing(
     if relative.is_empty() {
         return Ok(base_dir.to_path_buf());
     }
-    let escapes = |path: &Path| ConfinementError::Escape {
-        path: sanitize_path_for_error(path),
-    };
     if relative.components().any(|c| {
         matches!(
             c,
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
     }) {
-        return Err(escapes(relative));
+        return Err(ConfinementError::escape(relative));
     }
 
     let joined = base_dir.join(relative);
     if !joined.starts_with(base_dir) {
-        return Err(escapes(&joined));
+        return Err(ConfinementError::escape(&joined));
     }
     // Follows symlinks and treats any error as "missing", like `Path::exists`.
     if tokio::fs::metadata(&joined).await.is_err() {
@@ -776,7 +875,7 @@ pub async fn resolve_confined_existing(
     let canonical_root = tokio::fs::canonicalize(base_dir).await?;
     let canonical_joined = tokio::fs::canonicalize(&joined).await?;
     if !canonical_joined.starts_with(&canonical_root) {
-        return Err(escapes(&joined));
+        return Err(ConfinementError::escape(&joined));
     }
     Ok(canonical_joined)
 }
@@ -1427,6 +1526,43 @@ mod tests {
         // reached the symlink's target.
         assert_matches!(err, ConfinementError::Io(_));
         assert!(!outside_file.exists());
+    }
+
+    /// A resolved link only says where to go; the way is walked from the held directory.
+    #[cfg(unix)]
+    #[test]
+    fn follow_link_refuses_a_path_the_held_segment_does_not_have() {
+        let base = TempDir::new().unwrap();
+        let path = base.path().canonicalize().unwrap().join("segment");
+        std::fs::create_dir(&path).unwrap();
+        let held = Position {
+            dir: DirHandle::open(&path).unwrap(),
+            path: path.clone(),
+        };
+        std::fs::rename(&path, path.with_file_name("moved")).unwrap();
+        std::fs::create_dir_all(path.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", path.join("link")).unwrap();
+
+        let outcome = follow_link(&held, &path.join("link"));
+
+        assert_matches!(outcome, Err(ConfinementError::Escape { .. }));
+    }
+
+    /// Where a handle is only a path, an existing directory is confirmed by all of its path.
+    #[cfg(unix)]
+    #[test]
+    fn check_resolves_inside_follows_every_component() {
+        let base = TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let segment = root.join("segment");
+        std::fs::create_dir_all(segment.join("real/child")).unwrap();
+        std::fs::create_dir_all(root.join("other/child")).unwrap();
+        std::os::unix::fs::symlink(root.join("other"), segment.join("link")).unwrap();
+
+        check_resolves_inside(&segment.join("real/child"), &segment).unwrap();
+        let outcome = check_resolves_inside(&segment.join("link/child"), &segment);
+
+        assert_matches!(outcome, Err(ConfinementError::Escape { .. }));
     }
 
     #[cfg(windows)]

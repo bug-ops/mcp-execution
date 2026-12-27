@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="Create .local/formal-venv with the hash-pinned requirements of the gate scripts"
+set -euo pipefail
+cd "$MISE_PROJECT_ROOT"
+export UV_PYTHON=3.12 UV_PYTHON_PREFERENCE=only-system
+uv venv --clear .local/formal-venv
+uv pip install --python .local/formal-venv --require-hashes --only-binary :all: -r formal/gate-requirements.txt

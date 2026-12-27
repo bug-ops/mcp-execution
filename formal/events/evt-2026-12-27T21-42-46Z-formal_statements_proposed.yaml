@@ -1,0 +1,10 @@
+event: formal_statements_proposed
+id: evt-2026-12-27T21-42-46Z-formal_statements_proposed
+created: "2026-12-27T21:42:46Z"
+package: McpExec
+commit: "20c61cc49050ec29ab37fcd3d777ddbe32f76324"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [CONF-001, CONF-002, CONF-003, CONF-004, PROV-001, PROV-002, ENV-001]
+statement_files: [McpExec/Spec/Confinement.lean, McpExec/Spec/Write.lean, McpExec/Spec/Callers.lean, McpExec/Spec/Provenance.lean, McpExec/Spec/EnvName.lean]
+statements_sha256: "054798c60631fb58fcdb7ada39b7b27f473d0bb5652495f2efb7acc90d8831d8"

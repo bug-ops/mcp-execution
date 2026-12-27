@@ -29,6 +29,7 @@ mcp-execution-codegen = { path = "crates/mcp-codegen", version = "0.13.0" }
 mcp-execution-core = { path = "crates/mcp-core", version = "0.13.0" }
 mcp-execution-files = { path = "crates/mcp-files", version = "0.13.0" }
 mcp-execution-introspector = { path = "crates/mcp-introspector", version = "0.13.0" }
+mcp-execution-server = { path = "crates/mcp-server", version = "0.13.0" }
 mcp-execution-skill = { path = "crates/mcp-skill", version = "0.13.0" }
 nix = { version = "0.32", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

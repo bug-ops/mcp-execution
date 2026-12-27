@@ -1,0 +1,21 @@
+name: Set up mise
+description: Install the pinned mise (binary checksum verified) and the listed tools of .config/mise, locked.
+
+inputs:
+  install-args:
+    description: Tools to install (`mise install` arguments).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # mise v2026.12.14; sha256 is that of the extracted binary, for the x64 Linux,
+    # arm64 macOS and x64 Windows hosted runners.
+    - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      with:
+        version: 2026.12.14
+        sha256: ${{ runner.os == 'Linux' && '84f22ab67d913ff12e98d6275c0a5aa4d11bcfa6cd2e55deda364982575c336a' || runner.os == 'macOS' && '7c6b84b0b74f7533a48f46bec110ec9166da7fd06c884a62e95e0233cab1bf7c' || 'd7f543f4e81e0e9eb1005ee196013663e12236841cc2fe4b2fb0ce43b7f474d6' }}
+        install_args: ${{ inputs.install-args }}
+        cache: false
+      env:
+        MISE_SAFE: "1"

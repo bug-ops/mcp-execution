@@ -1,0 +1,8 @@
+# Tools of the formal verification (specs/formal/spec.md); the tasks are the scripts in tasks/formal/.
+# Keep this file tools-only: env or templates here would make every mise shim in the repo require
+# `mise trust`. Refresh the lock: mise lock --platform linux-x64,linux-arm64,macos-arm64
+
+[tools]
+lean = "4.36.0"
+python = "3.12"
+uv = "0.13"
