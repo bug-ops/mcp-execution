@@ -68,7 +68,7 @@ use crate::types::{
     FileEntry, FilePath, FilesError, FilesResourceKind, Result, is_refused_by_host,
 };
 use mcp_execution_core::metadata::{MetadataReadError, read_server_metadata};
-use mcp_execution_core::{contains_parent_dir, open_confined_write};
+use mcp_execution_core::{DirTarget, contains_parent_dir, open_confined_write};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -460,6 +460,16 @@ impl FileSystem {
     /// ```
     pub fn export_to_filesystem(&self, base_path: impl AsRef<Path>) -> Result<()> {
         self.export_to_filesystem_with_options(base_path, &ExportOptions::default())
+    }
+
+    /// Exports VFS contents into `target`, staging and publishing in its held parent directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::export_to_filesystem_with_options`].
+    #[expect(unused_variables, reason = "stub")]
+    pub fn export_to_target(&self, target: &DirTarget, options: &ExportOptions) -> Result<()> {
+        todo!()
     }
 
     /// Exports VFS contents with custom options.

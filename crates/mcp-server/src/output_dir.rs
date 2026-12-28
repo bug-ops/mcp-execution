@@ -9,9 +9,7 @@
 //! `list_generated_servers`.
 
 use mcp_execution_core::untrusted::sanitize_untrusted_inline;
-use mcp_execution_core::{
-    ConfinementError, ServerSlug, resolve_confined_path, sanitize_path_for_error,
-};
+use mcp_execution_core::{ConfinementError, DirTarget, ServerSlug, sanitize_path_for_error};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -187,7 +185,7 @@ pub fn relative_subpath(subpath: Option<&Path>) -> Result<PathBuf, OutputDirErro
 /// Resolves the directory the package of `server_id` is generated into: `base_dir/server_id`.
 ///
 /// `server_id` is validated against the slug rule of [`ServerSlug::new`], then confined by
-/// [`resolve_confined_path`], which creates `base_dir` and the server's directory when missing
+/// [`mcp_execution_core::resolve_confined_segment`], which creates `base_dir` and the server's directory when missing
 /// and rejects a server directory that is a symlink.
 ///
 /// `save_categorized_tools` calls it immediately before the export rather than caching a result on
@@ -210,22 +208,20 @@ pub fn relative_subpath(subpath: Option<&Path>) -> Result<PathBuf, OutputDirErro
 /// # async fn example() -> Result<(), OutputDirError> {
 /// let base_dir = Path::new("/home/user/.claude/servers");
 /// let resolved = resolve_output_dir(base_dir, "github").await?;
-/// println!("Resolved to {}", resolved.display());
+/// println!("Resolved to {}", resolved.path().display());
 /// # Ok(())
 /// # }
 /// ```
+#[expect(unused_variables, reason = "stub")]
 pub async fn resolve_output_dir(
     base_dir: &Path,
     server_id: &str,
-) -> Result<PathBuf, OutputDirError> {
+) -> Result<DirTarget, OutputDirError> {
     ServerSlug::new(server_id).map_err(|source| OutputDirError::InvalidServerId {
         server_id: sanitize_untrusted_inline(server_id),
         source,
     })?;
-
-    resolve_confined_path(base_dir, server_id, Path::new(""), None)
-        .await
-        .map_err(Into::into)
+    todo!()
 }
 
 #[cfg(test)]
@@ -262,7 +258,10 @@ mod tests {
     #[tokio::test]
     async fn default_path_stays_within_base() {
         let base = TempDir::new().unwrap();
-        let resolved = resolve_output_dir(base.path(), "my-server").await.unwrap();
+        let resolved = resolve_output_dir(base.path(), "my-server")
+            .await
+            .unwrap()
+            .path();
         let canonical_base = base.path().canonicalize().unwrap();
         assert_eq!(resolved, canonical_base.join("my-server"));
     }
@@ -275,7 +274,10 @@ mod tests {
             .await
             .unwrap();
 
-        let resolved = resolve_output_dir(base.path(), "my-server").await.unwrap();
+        let resolved = resolve_output_dir(base.path(), "my-server")
+            .await
+            .unwrap()
+            .path();
         assert_eq!(resolved, canonical_base.join("my-server"));
     }
 

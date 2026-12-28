@@ -594,7 +594,8 @@ impl GeneratorService {
                         None,
                     )
                 }
-            })?;
+            })?
+            .path();
 
         // Generate code with categorization
         let generator = PackageGenerator::new().map_err(|e| {
@@ -1055,7 +1056,8 @@ impl GeneratorService {
                 ),
                 None,
             ),
-        })?;
+        })?
+        .path();
 
         // The name must equal the directory the file lands in. Checked on the resolved path so
         // path errors keep precedence; like the overwrite refusal below it can leave the
@@ -4700,7 +4702,8 @@ while (my $line = <STDIN>) {
             pending.server_id.as_str(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .path();
         let sentinel = Arc::new(Mutex::new(()));
         service
             .exports
@@ -6328,7 +6331,8 @@ while (my $line = <STDIN>) {
         let output_path =
             resolve_skill_output_path(skills_dir.path(), &ServerSlug::new("test").unwrap(), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .path();
         assert!(!output_path.exists());
 
         // A racing process plants a symlink at the exact resolved path, after the confinement

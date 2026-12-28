@@ -184,6 +184,274 @@ impl ConfinementError {
     }
 }
 
+/// The name of exactly one child of a directory: no separator, root, `.` or `..`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryName(OsString);
+
+impl EntryName {
+    /// Accepts `name` when it is byte-equal to its single normal component.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidEntryName`] for any other name.
+    #[expect(unused_variables, clippy::needless_pass_by_value, reason = "stub")]
+    pub fn new(name: impl Into<OsString>) -> Result<Self, InvalidEntryName> {
+        todo!()
+    }
+
+    /// The accepted name, unchanged.
+    #[must_use]
+    pub fn as_os_str(&self) -> &OsStr {
+        todo!()
+    }
+}
+
+/// A name that is not one plain path component.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("not a single path component: {name:?}")]
+pub struct InvalidEntryName {
+    name: String,
+}
+
+/// What an existing directory entry is, without following it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A directory.
+    Dir,
+    /// A link.
+    Link,
+    /// Anything else.
+    Other,
+}
+
+/// A directory held open: it stays the one that was opened.
+#[expect(dead_code, reason = "stub")]
+#[derive(Debug)]
+pub struct HeldDir {
+    dir: DirHandle,
+    path: PathBuf,
+}
+
+#[expect(unused_variables, reason = "stub")]
+impl HeldDir {
+    /// The path the directory was reached by, for messages and reads.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        todo!()
+    }
+
+    /// What `name` is in this directory, without following it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry cannot be examined.
+    pub fn entry(&self, name: &EntryName) -> io::Result<Option<EntryKind>> {
+        todo!()
+    }
+
+    /// Holds the existing child directory `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfinementError`] for a link, a gap or a non-directory.
+    pub fn open_dir(&self, name: &EntryName) -> Result<Self, ConfinementError> {
+        todo!()
+    }
+
+    /// Holds the child directory `name`, creating a missing one first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfinementError`] for a link or a non-directory, or if creating it failed.
+    pub fn obtain_dir(&self, name: &EntryName) -> Result<Self, ConfinementError> {
+        todo!()
+    }
+
+    /// Creates or truncates the file `name`, never following a link at it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the open failed.
+    pub fn open_write(&self, name: &EntryName) -> io::Result<File> {
+        todo!()
+    }
+
+    /// Creates the file `name`, failing on any existing entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry exists or the open failed.
+    pub fn create_new(&self, name: &EntryName) -> io::Result<File> {
+        todo!()
+    }
+
+    /// Renames `from` to `to`, both in this directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the rename failed.
+    pub fn rename(&self, from: &EntryName, to: &EntryName) -> io::Result<()> {
+        todo!()
+    }
+
+    /// Renames `child`, opened from this directory under `from`, to `to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, renaming nothing, if `from` no longer names `child`.
+    #[expect(clippy::needless_pass_by_value, reason = "stub")]
+    pub fn publish_dir(&self, child: Self, from: &EntryName, to: &EntryName) -> io::Result<()> {
+        todo!()
+    }
+
+    /// Links the file `from` as `to`, both in this directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the link could not be made.
+    pub fn hard_link(&self, from: &EntryName, to: &EntryName) -> io::Result<()> {
+        todo!()
+    }
+
+    /// Removes the file `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the removal failed.
+    pub fn remove_file(&self, name: &EntryName) -> io::Result<()> {
+        todo!()
+    }
+}
+
+/// A file to write: a held directory and a name in it.
+#[expect(dead_code, reason = "stub")]
+#[derive(Debug)]
+pub struct FileTarget {
+    dir: HeldDir,
+    name: EntryName,
+}
+
+#[expect(unused_variables, reason = "stub")]
+impl FileTarget {
+    /// Holds the parent of `path`, following links in it. No confinement is promised.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the parent cannot be held or `path` has no file name.
+    pub fn at(path: &Path) -> io::Result<Self> {
+        todo!()
+    }
+
+    /// The held directory.
+    #[must_use]
+    pub fn dir(&self) -> &HeldDir {
+        todo!()
+    }
+
+    /// The name of the file in it.
+    #[must_use]
+    pub fn name(&self) -> &EntryName {
+        todo!()
+    }
+
+    /// The path of the file, for messages and reads.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        todo!()
+    }
+
+    /// Writes `content` to the file, never following a link at its name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfinementError::Io`] if the open or the write failed.
+    pub async fn write(self, content: &[u8]) -> Result<(), ConfinementError> {
+        todo!()
+    }
+}
+
+/// A directory an export publishes: its held parent and its name there.
+#[expect(dead_code, reason = "stub")]
+#[derive(Debug)]
+pub struct DirTarget {
+    dir: HeldDir,
+    name: EntryName,
+}
+
+#[expect(unused_variables, reason = "stub")]
+impl DirTarget {
+    /// Holds the parent of `path`, following links in it. No confinement is promised.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the parent cannot be held or `path` has no file name.
+    pub fn at(path: &Path) -> io::Result<Self> {
+        todo!()
+    }
+
+    /// The held parent directory.
+    #[must_use]
+    pub fn dir(&self) -> &HeldDir {
+        todo!()
+    }
+
+    /// The name of the published directory in it.
+    #[must_use]
+    pub fn name(&self) -> &EntryName {
+        todo!()
+    }
+
+    /// The path of the published directory, for messages and reads.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        todo!()
+    }
+}
+
+/// Walks to `base_dir/segment/relative_dirs`, creating what is missing, and holds it.
+///
+/// # Errors
+///
+/// Returns [`ConfinementError`] if the walk would leave `base_dir/segment` or cannot proceed.
+#[expect(unused_variables, reason = "stub")]
+pub async fn resolve_confined_dir(
+    base_dir: &Path,
+    segment: &str,
+    relative_dirs: &Path,
+) -> Result<HeldDir, ConfinementError> {
+    todo!()
+}
+
+/// Like [`resolve_confined_dir`], and checks `name` in the directory without creating it.
+///
+/// # Errors
+///
+/// Returns [`ConfinementError`] as [`resolve_confined_dir`] does, or if `name` is a link or a
+/// directory.
+#[expect(unused_variables, reason = "stub")]
+pub async fn resolve_confined_file(
+    base_dir: &Path,
+    segment: &str,
+    relative_dirs: &Path,
+    name: EntryName,
+) -> Result<FileTarget, ConfinementError> {
+    todo!()
+}
+
+/// Holds `base_dir`, creating it when missing, and checks `segment` in it without creating it.
+///
+/// # Errors
+///
+/// Returns [`ConfinementError`] if `segment` is not one plain component, is a link or is not a
+/// directory.
+#[expect(unused_variables, reason = "stub")]
+pub async fn resolve_confined_segment(
+    base_dir: &Path,
+    segment: &str,
+) -> Result<DirTarget, ConfinementError> {
+    todo!()
+}
+
 /// Resolves `segment`, then `relative_dirs`, then `target` (if any), confining every step to
 /// `base_dir/segment`.
 ///

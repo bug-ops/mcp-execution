@@ -1,14 +1,14 @@
-//! PROV-001 and PROV-002: digest and fingerprint preimages, compared through SHA-256.
+//! PROV-001 to PROV-003: digest and fingerprint preimages, compared through SHA-256.
 
-use std::collections::HashMap;
-
-use mcp_execution_core::ServerConfig;
 use mcp_execution_core::annotations::{AnnotationTitle, Hint, ToolAnnotations};
 use mcp_execution_core::provenance::{
-    ConfigFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest,
+    ConfigFingerprint, DefinitionFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest,
 };
+use mcp_execution_core::{ServerConfig, argument_credentials, env_credentials, url_credentials};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::ops::Range;
 
 use super::{Oracle, check, hex, sha256_of};
 
@@ -348,6 +348,128 @@ fn fingerprint_projection_agrees() {
             "{:?}: model projection {}",
             transport,
             model["projection"]
+        );
+        Ok(())
+    });
+    assert!(
+        built.get() > generated.get() / 2,
+        "only {} of {} generated transports are valid",
+        built.get(),
+        generated.get()
+    );
+}
+
+/// The pieces of `text` whose credential ranges are `ranges`.
+fn pieces(text: &str, ranges: Vec<Range<usize>>) -> Vec<Value> {
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    let kept = |part: &str| json!(["kept", hex(part)]);
+    for range in ranges {
+        if range.start > at {
+            pieces.push(kept(&text[at..range.start]));
+        }
+        pieces.push(json!(["marker"]));
+        at = range.end;
+    }
+    if at < text.len() {
+        pieces.push(kept(&text[at..]));
+    }
+    pieces
+}
+
+/// The oracle's view of a transport with the masking already applied: the masking rules are
+/// outside the model.
+fn definition_input(transport: &Transport) -> Value {
+    match transport {
+        Transport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            let mut previous = None;
+            let args: Vec<_> = args
+                .iter()
+                .map(|argument| {
+                    let ranges = argument_credentials(previous, argument);
+                    previous = Some(argument.as_str());
+                    pieces(argument, ranges)
+                })
+                .collect();
+            let env: Vec<Value> = env
+                .iter()
+                .map(|(name, value)| {
+                    json!([hex(name), pieces(value, env_credentials(name, value))])
+                })
+                .collect();
+            json!({
+                "transport": "stdio",
+                "command": hex(command),
+                "args": args,
+                "env": env,
+                "cwd": cwd.as_ref().map(hex),
+            })
+        }
+        Transport::Network { sse, url, headers } => json!({
+            "transport": if *sse { "sse" } else { "http" },
+            "url": pieces(url, url_credentials(url)),
+            "headers": headers.keys().map(hex).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+/// A transport that often holds credentials, so that markers reach the preimage.
+fn credential_transport() -> impl Strategy<Value = Transport> {
+    let argument = prop_oneof![
+        Just("--token".to_owned()),
+        Just("--api-key=abc".to_owned()),
+        Just("--no-token".to_owned()),
+        Just("https://u:p@h/x?token=t".to_owned()),
+        "[a-z=-]{0,6}",
+    ];
+    let name = prop_oneof![
+        Just("API_KEY".to_owned()),
+        Just("LOG_LEVEL".to_owned()),
+        "[A-Z_]{1,6}",
+    ];
+    (
+        "[a-z]{1,8}",
+        prop::collection::vec(argument, 0..5),
+        prop::collection::hash_map(name, "[a-z:/@.]{0,8}", 0..4),
+        prop::option::of("(/[a-zé ]{0,4}){1,3}"),
+    )
+        .prop_map(|(command, args, env, cwd)| Transport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        })
+}
+
+#[test]
+#[ignore = "needs the Lean oracle"]
+fn definition_projection_agrees() {
+    let oracle = Oracle::start();
+    let built = std::cell::Cell::new(0_u32);
+    let generated = std::cell::Cell::new(0_u32);
+    let transports = prop_oneof![1 => transport(), 1 => credential_transport()];
+    check(&transports, |transport| {
+        generated.set(generated.get() + 1);
+        let Some(config) = transport.build() else {
+            return Ok(());
+        };
+        built.set(built.get() + 1);
+
+        let input = definition_input(&transport);
+        let model = oracle.call("definition_projection", &input);
+
+        let code = DefinitionFingerprint::compute(&config);
+        prop_assert_eq!(
+            code.as_str(),
+            sha256_of(&model["preimage"]),
+            "{:?}: {}",
+            transport,
+            input
         );
         Ok(())
     });

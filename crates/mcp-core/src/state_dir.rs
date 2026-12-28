@@ -118,6 +118,12 @@ pub enum StateDirError {
         /// The refused path.
         path: PathBuf,
     },
+    /// The directory is not at or below the root it was to be created under.
+    #[error("{} is outside the state root", path.display())]
+    OutsideRoot {
+        /// The refused path.
+        path: PathBuf,
+    },
     /// The blocking task that creates a directory did not finish.
     #[error("directory creation task failed")]
     Task(#[source] tokio::task::JoinError),
@@ -262,6 +268,26 @@ pub async fn ensure_private_dir(path: &Path) -> Result<(), StateDirError> {
     tokio::task::spawn_blocking(move || ensure_private_dir_blocking(&path))
         .await
         .map_err(StateDirError::Task)?
+}
+
+/// Creates `root` and every directory from it down to `dir` as private directories.
+///
+/// # Errors
+///
+/// Returns a [`StateDirError`].
+#[expect(unused_variables, reason = "stub")]
+pub fn ensure_private_dir_below_blocking(root: &Path, dir: &Path) -> Result<(), StateDirError> {
+    todo!()
+}
+
+/// Async form of [`ensure_private_dir_below_blocking`].
+///
+/// # Errors
+///
+/// As [`ensure_private_dir_below_blocking`].
+#[expect(unused_variables, reason = "stub")]
+pub async fn ensure_private_dir_below(root: &Path, dir: &Path) -> Result<(), StateDirError> {
+    todo!()
 }
 
 /// Creates (truncating) a regular file at `path` without following a symlink, mode `0600` on

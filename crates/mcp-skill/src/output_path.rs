@@ -8,9 +8,7 @@
 //! confinement already used by [`crate::scan_tools_directory`], adapted for
 //! a target that may not exist yet.
 
-use mcp_execution_core::{
-    ConfinementError, ConfinementTarget, ServerSlug, resolve_confined_path, sanitize_path_for_error,
-};
+use mcp_execution_core::{ConfinementError, FileTarget, ServerSlug, sanitize_path_for_error};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
@@ -168,7 +166,7 @@ fn relative_target(output_path: Option<&Path>) -> Result<PathBuf, OutputPathErro
 /// `server_id` is a [`ServerSlug`], so the slug rule is enforced by the type rather than here.
 ///
 /// `server_id` and `output_path` are both attacker-influenced, so both are walked and
-/// confinement-checked by the shared [`resolve_confined_path`], rooted at `base_dir`: `server_id`
+/// confinement-checked by the shared [`mcp_execution_core::resolve_confined_file`], rooted at `base_dir`: `server_id`
 /// is resolved as the confined segment, followed by `output_path`'s directory components, if
 /// any. `output_path`, when supplied, is treated as *relative* to `base_dir/server_id`: an
 /// absolute path, a path containing a `..` component, or a path with no file name is rejected by
@@ -213,34 +211,18 @@ fn relative_target(output_path: Option<&Path>) -> Result<PathBuf, OutputPathErro
 /// let server_id = ServerSlug::new("github").unwrap();
 /// let path =
 ///     resolve_skill_output_path(Path::new("/home/user/.claude/skills"), &server_id, None).await?;
-/// println!("Resolved to {}", path.display());
+/// println!("Resolved to {}", path.path().display());
 /// # Ok(())
 /// # }
 /// ```
+#[expect(unused_variables, reason = "stub")]
 pub async fn resolve_skill_output_path(
     base_dir: &Path,
     server_id: &ServerSlug,
     output_path: Option<&Path>,
-) -> Result<PathBuf, OutputPathError> {
-    let relative = relative_target(output_path)?;
-
-    // `relative_target` already guarantees a file name is present; re-checked
-    // here (rather than `.expect`-ed) so this function has no panic surface.
-    let Some(file_name) = relative.file_name() else {
-        return Err(OutputPathError::InvalidPath {
-            path: sanitize_path_for_error(&relative),
-        });
-    };
-    let relative_dirs = relative.parent().unwrap_or_else(|| Path::new(""));
-
-    resolve_confined_path(
-        base_dir,
-        server_id.as_str(),
-        relative_dirs,
-        Some(ConfinementTarget::File(file_name)),
-    )
-    .await
-    .map_err(Into::into)
+) -> Result<FileTarget, OutputPathError> {
+    relative_target(output_path)?;
+    todo!()
 }
 
 /// Name of the directory a skill file is written into: the parent of a custom `output_path`, or
@@ -287,7 +269,8 @@ mod tests {
         let base = TempDir::new().unwrap();
         let resolved = resolve_skill_output_path(base.path(), &slug("my-server"), None)
             .await
-            .unwrap();
+            .unwrap()
+            .path();
         let canonical_base = base.path().canonicalize().unwrap();
         assert!(resolved.starts_with(&canonical_base));
         assert_eq!(resolved, canonical_base.join("my-server").join("SKILL.md"));
@@ -302,7 +285,8 @@ mod tests {
             Some(Path::new("custom/SKILL.md")),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .path();
         let canonical_base = base.path().canonicalize().unwrap();
         assert!(resolved.starts_with(&canonical_base));
         assert_eq!(
@@ -402,7 +386,8 @@ mod tests {
             Some(Path::new("my~file/SKILL.md")),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .path();
         let canonical_base = base.path().canonicalize().unwrap();
         assert!(resolved.starts_with(&canonical_base));
     }

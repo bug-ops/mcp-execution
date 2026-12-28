@@ -45,7 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let skill = render_skill_md(&context, CatalogInsertion::Static)?;
-    let path = resolve_skill_output_path(SkillsDir::resolve(None)?.as_path(), &slug, None).await?;
+    let target = resolve_skill_output_path(SkillsDir::resolve(None)?.as_path(), &slug, None).await?;
+    let path = target.path();
     // Fails instead of replacing an existing skill.
     let mut file = tokio::fs::File::create_new(&path).await?;
     file.write_all(skill.as_bytes()).await?;
