@@ -22,106 +22,32 @@ private def quietRules (segName : Name) (base : List Name) : Rules quiet segName
     ⟨(keepsDirs_mkdirat unused d name).2.1, fun _ _ h => chain_mkdirat unused d name h⟩
 
 /-- With nothing else running, the terminal check changes nothing and reports what is there. -/
-private theorem terminal_quiet {hops : Nat} {segPath dirs path : List Name} {d : Ino}
-    {t : Target} {w w' : World} (run : terminal quiet hops segPath dirs d t w = (.ok path, w')) :
-    w'.fs = w.fs ∧
-      match t with
-      | .file raw => SimpleName raw → path = dirs ++ [raw] ∧
-          (w.fs.entry d raw = none ∨ w.fs.entry d raw = some .file ∨
-            w.fs.entry d raw = some .special)
-      | .directory raw => SimpleName raw → path = dirs ++ [raw] ∧
-          (w.fs.entry d raw = none ∨ ∃ entries, w.fs.entry d raw = some (.dir entries)) := by
-  cases t with
-  | file raw =>
-    simp only [terminal, terminalStat, run_bind, tick, quiet] at run ⊢
-    by_cases simple : SimpleName raw
-    · rw [ite_eq_left simple] at run
-      cases found : w.fs.entry d raw with
-      | none =>
-        rw [found] at run
-        cases run
-        exact ⟨rfl, fun _ => ⟨joinRaw_simple _ simple, Or.inl rfl⟩⟩
-      | some node =>
-        rw [found] at run
-        cases node with
-        | dir _ => cases run
-        | symlink _ => cases run
-        | file =>
-          cases run
-          exact ⟨rfl, fun _ => ⟨joinRaw_simple _ simple, Or.inr (Or.inl rfl)⟩⟩
-        | special =>
-          cases run
-          exact ⟨rfl, fun _ => ⟨joinRaw_simple _ simple, Or.inr (Or.inr rfl)⟩⟩
-    · refine ⟨?_, fun h => absurd h simple⟩
-      rw [ite_eq_right simple] at run
-      cases found : lstatPath w.fs hops dirs raw with
-      | error e =>
-        rw [found] at run
-        cases e <;> cases run <;> rfl
-      | ok node =>
-        rw [found] at run
-        cases node <;> cases run <;> rfl
-  | directory raw =>
-    simp only [terminal] at run
-    split at run
-    · simp only [terminalStat, run_bind, tick, quiet] at run ⊢
-      by_cases simple : SimpleName raw
-      · rw [ite_eq_left simple] at run
-        cases found : w.fs.entry d raw with
-        | none =>
-          rw [found] at run
-          cases run
-          exact ⟨rfl, fun _ => ⟨joinRaw_simple _ simple, Or.inl rfl⟩⟩
-        | some node =>
-          rw [found] at run
-          cases node with
-          | symlink _ => cases run
-          | dir entries =>
-            simp only [run_bind, tick, quiet] at run
-            rcases answer : canonicalize w.fs hops (joinComponents dirs raw) with
-              e | ⟨resolved, ino⟩ <;> rw [answer] at run
-            · cases run
-            · by_cases inside : segPath.isPrefixOf resolved = true
-              · simp only [ite_eq_left inside] at run
-                cases run
-                exact ⟨rfl, fun _ => ⟨joinRaw_simple _ simple, Or.inr ⟨entries, rfl⟩⟩⟩
-              · simp only [ite_eq_right inside] at run
-                cases run
-          | file | special =>
-            simp only [run_bind, tick, quiet] at run
-            rcases answer : canonicalize w.fs hops (joinComponents dirs raw) with
-              e | ⟨resolved, ino⟩ <;> rw [answer] at run
-            · cases run
-            · by_cases inside : segPath.isPrefixOf resolved = true
-              · simp only [ite_eq_left inside] at run
-                cases run
-              · simp only [ite_eq_right inside] at run
-                cases run
-      · refine ⟨?_, fun h => absurd h simple⟩
-        rw [ite_eq_right simple] at run
-        cases found : lstatPath w.fs hops dirs raw with
-        | error e =>
-          rw [found] at run
-          cases e <;> cases run <;> rfl
-        | ok node =>
-          rw [found] at run
-          cases node with
-          | symlink _ => cases run
-          | dir _ | file | special =>
-            simp only [run_bind, tick, quiet] at run
-            rcases answer : canonicalize w.fs hops (joinComponents dirs raw) with
-              e | ⟨resolved, ino⟩ <;> rw [answer] at run
-            · cases run
-            · by_cases inside : segPath.isPrefixOf resolved = true
-              · simp only [ite_eq_left inside] at run
-                cases run <;> rfl
-              · simp only [ite_eq_right inside] at run
-                cases run <;> rfl
-    · cases run
+private theorem terminal_quiet {dirs path : List Name} {d : Ino} {name : EntryName}
+    {w w' : World} (run : terminal quiet d dirs name w = (.ok path, w')) :
+    w'.fs = w.fs ∧ path = dirs ++ [name.val] ∧
+      (w.fs.entry d name.val = none ∨ w.fs.entry d name.val = some .file ∨
+        w.fs.entry d name.val = some .special) := by
+  simp only [terminal, run_bind, tick, quiet] at run
+  cases found : w.fs.entry d name.val with
+  | none =>
+    rw [found] at run
+    cases run
+    exact ⟨rfl, rfl, Or.inl rfl⟩
+  | some node =>
+    rw [found] at run
+    cases node with
+    | dir _ => cases run
+    | symlink _ => cases run
+    | file =>
+      cases run
+      exact ⟨rfl, rfl, Or.inr (Or.inl rfl)⟩
+    | special =>
+      cases run
+      exact ⟨rfl, rfl, Or.inr (Or.inr rfl)⟩
 
 /-- CONF-001: the returned path is confined. -/
 theorem confinedResult : McpExec.Spec.confinedResult := by
-  intro hops fs baseIno base segment rel segName target out w start valid simple run
+  intro hops fs baseIno base segment rel segName target out w start valid run
   unfold runWalk at run
   have kept := keeps_walk (quietRules segName base) (w := ⟨fs, 0, []⟩) (hops := hops)
     (baseIno := baseIno) (base := base) (segment := segment) (rel := rel) (target := target)
@@ -131,20 +57,15 @@ theorem confinedResult : McpExec.Spec.confinedResult := by
   obtain ⟨seg, ⟨⟨rest, shape⟩, _⟩, here⟩ := result out rfl
   have under : (base ++ [segName]) <+: base ++ out.held.map Prod.fst :=
     ⟨rest.map Prod.fst, by simp [shape]⟩
-  refine ⟨_, _, ⟨under, here⟩, ?_⟩
+  refine ⟨_, ⟨under, here⟩, ?_⟩
   have shaped := walk_ok valid run
   cases target with
   | none => exact shaped
   | some t =>
     obtain ⟨w₁, checked⟩ := shaped
     obtain ⟨same, facts⟩ := terminal_quiet checked
-    cases t with
-    | file name =>
-      rw [TargetKept, same]
-      exact facts simple
-    | directory name =>
-      rw [TargetKept, same]
-      exact facts simple
+    rw [TargetKept, same]
+    exact facts
 
 /-! CONF-003 a: every held directory below the base is in the region. -/
 

@@ -132,7 +132,7 @@ pub fn to_inert_skill_text(text: &str) -> String;
 
 pub fn extract_skill_metadata(content: &str) -> Result<SkillMetadata, SkillMetadataError>;
 
-pub async fn resolve_skill_output_path(base_dir: &Path, server_id: &ServerSlug, output_path: Option<&Path>) -> Result<PathBuf, OutputPathError>;
+pub async fn resolve_skill_output_path(base_dir: &Path, server_id: &ServerSlug, output_path: Option<&Path>) -> Result<FileTarget, OutputPathError>;
 ```
 
 Key types (`types.rs`): `GenerateSkillParams`/`GenerateSkillResult` (the
@@ -678,12 +678,11 @@ detectors.
 Confines `save_skill`'s optional `output_path` to `base_dir/server_id`
 (issue #184's fix — without this, an absolute path, `..`, or a
 symlink-planted-inside-`base_dir` path could write anywhere the process can
-reach). Since #395, the filesystem walk itself is `mcp_execution_core::resolve_confined_path`
-(see [[../core/spec#`confinement` module (`src/confinement.rs`)]]) — this function is a thin
-call-through: `relative_target` rejects an absolute path, a `..` component, or a missing file
-name before any filesystem work; the rest is delegated with
-`ConfinementTarget::File(file_name)` as the terminal target, and
-`ConfinementError` is mapped onto `OutputPathError` by a total `From` impl (see §9).
+reach). The filesystem walk is `mcp_execution_core::resolve_confined_file`
+(see [[../core/spec#`confinement` module (`src/confinement.rs`)]]): `relative_target` rejects an absolute path, a `..`
+component, or a missing file name before any filesystem work and yields the name as an `EntryName`; the rest is
+delegated, and `ConfinementError` is mapped onto `OutputPathError` by a total `From` impl (see §9). The result is a
+`FileTarget` (#912): the held directory and the name, so the caller writes in the directory the walk checked.
 
 - `output_path`, when supplied, is treated as *relative* to
   `base_dir/server_id`: an absolute path, a path containing a `..`
@@ -699,6 +698,10 @@ name before any filesystem work; the rest is delegated with
   `output_path` would otherwise be silently accepted as an ordinary
   relative path and create a nonsensical literal `~` directory
   (issue #434/#441).
+- After `relative_target` and before anything is created, `output_path` is refused as `OutputPathError::TooLong` when
+  it has more than 16 components, the file name included, or more than 512 bytes (which leaves room for the skills
+  directory below the macOS path limit). The message carries the limits, not the path. These bounds are outside the
+  formal model.
 - `server_id` and `output_path`'s directory components walk the **same**
   checked, one-component-at-a-time loop, rooted at a once-canonicalized
   `base_dir`.
@@ -716,14 +719,9 @@ name before any filesystem work; the rest is delegated with
   must not be treated as "safe, doesn't exist yet" (a subsequent write
   would still follow it). Unlike the directory components, the final file is
   never canonicalized even when it doesn't yet exist as a symlink.
-- This is a check against **pre-existing** state at call time — not a
-  concurrency guarantee against a symlink planted by a racing process
-  between this check and the caller's write. `mcp-server`'s `save_skill`
-  closes that gap for its own write via
-  `mcp_execution_core::write_confined_file` (issue #496; see
-  [[../server/spec#save_skill]] and
-  [[../core/spec#`confinement` module (`src/confinement.rs`)]]) rather than
-  by changing this function's own contract.
+- The check of the final component is against the state at call time. The write decides what happens to a link put
+  there later: `FileTarget::write` refuses it. The directory is held, so exchanging it after the call does not
+  redirect the write ([[../core/spec]]).
 
 Every `OutputPathError` variant that embeds caller-supplied text
 (a rejected path in
@@ -769,7 +767,7 @@ sidecar, and the parse error is its `source`. `Io` reads `failed to read the ser
 Variants: `AbsolutePath`, `ParentTraversal`,
 `TildeComponent` (issue #434/#441 — a literal `~` path component anywhere
 in `output_path`, distinct from `ParentTraversal`; see §8),
-`InvalidPath`, `ServerIdIsSymlink`, `Escape`, `NotADirectory`, `NotAFile`,
+`InvalidPath`, `TooLong` (§8), `ServerIdIsSymlink`, `Escape`, `NotADirectory`, `NotAFile`,
 `CreateDir` (`failed to create directory <path>`), `Io` (`failed to resolve skills directory`); both keep the I/O
 error as `source`.
 
@@ -787,8 +785,8 @@ is public (#678). The never-constructed `RegistrationFailed` is removed (#691).
   METADATA_SCHEMA_VERSION, ServerMetadata}`, `sanitize_path_for_error`,
   `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`,
   `is_reserved_device_name` (workspace-internal, saved scripts),
-  `untrusted::*`, and (since #395) `confinement::{ConfinementError,
-  ConfinementTarget, resolve_confined_path}` for `resolve_skill_output_path`'s
+  `untrusted::*`, and `confinement::{ConfinementError,
+  EntryName, FileTarget, HeldDir, resolve_confined_dir, resolve_confined_file}` for the
   walk — the `&ServerSlug` parameter gates `server_id` before that walk starts
   (issue #401); `validate_path_segment` is no longer called directly by this
   crate.
@@ -881,9 +879,10 @@ is public (#678). The never-constructed `RegistrationFailed` is removed (#691).
   `MAX_SCRIPT_PARAMETERS` 16, `MAX_SCRIPT_TOOLS` 64, `MAX_RECIPE_NAME_LENGTH` 64, `MAX_HEADER_TEXT_CHARS` 200
   (description, parameter name and description; control characters refused).
 - **`save`:** size check, then header parse (name must equal the recipe; `save` re-checks it itself), `scripts/`
-  confined through `resolve_confined_path` plus an explicit symlink check (a symlinked `scripts/` or skill directory is
-  `NotConfined`); staged through an exclusively created, unpredictable temporary file (0600) via `write_confined_file`, then `hard_link` (Refuse; atomic, no
-  overwrite) or `rename` (Replace). Returns the logical path `<skill_dir>/scripts/<name>.ts`.
+  resolved and held with `resolve_confined_dir` (a symlinked `scripts/` or skill directory is
+  `NotConfined`). Staging, the existence check, publishing and cleanup go through that held directory in one blocking
+  task (#912): an unpredictable temporary file created with `HeldDir::create_new` (0600), then `hard_link` (Refuse;
+  atomic, no overwrite) or `rename` (Replace). The script count may read by path. Returns the logical path `<skill_dir>/scripts/<name>.ts`.
 - **`list` and `check`:** read at most 50 `*.ts` regular files (sorted), the whole file only up to 64 KiB, only the
   header parsed; the header name must equal the file stem. `list` skips invalid files, `check` reports each once.
 - **Script read (#721):** each file is opened through `open_regular_file`
@@ -993,7 +992,7 @@ from how the two trees it could sit in are written today.
 | Tree | How it is written today | Evidence | Consequence |
 |------|-------------------------|----------|-------------|
 | Generated server `~/.claude/servers/{id}/` | Whole-directory replacement: output is staged in a sibling directory, the existing directory is moved aside, the staged one is renamed into place and the old one removed | `crates/mcp-files/src/filesystem.rs:816-840` (`swap_into_place`); caller `crates/mcp-cli/src/commands/generate.rs:441` | Anything saved inside it is destroyed by the next `generate`; a file not in `_meta.json` is also reported as drift by the scan (§3 item 3) |
-| Skill `~/.claude/skills/{id}/` | Single-file write: the CLI writes `SKILL.md` through a temporary file and `rename` (`crates/mcp-cli/src/commands/skill.rs:336-352`); `save_skill` writes one file through `write_confined_file` (`crates/mcp-server/src/service.rs:1181`); the segment directory is created, never replaced (`skill.rs:376-389`) | Neither path removes or replaces the directory | Sibling files survive today by omission, not by contract |
+| Skill `~/.claude/skills/{id}/` | Single-file write: the CLI writes `SKILL.md` through a temporary file and `rename` (`crates/mcp-cli/src/commands/skill.rs:336-352`); `save_skill` writes one file through `FileTarget::write` (`crates/mcp-server/src/service.rs`); the segment directory is created, never replaced (`skill.rs:376-389`) | Neither path removes or replaces the directory | Sibling files survive today by omission, not by contract |
 
 The skill directory is therefore the home for saved scripts, and survival must become a stated, tested guarantee.
 A saved script is model-written code that runs again later with the user's privileges and may embed text that
@@ -1011,15 +1010,15 @@ came from an MCP server.
 | FR-044.6 | THE SYSTEM SHALL NOT execute a saved script as part of saving, listing, checking, skill generation or skill loading | must |
 | FR-044.7 | WHEN scripts are listed THE SYSTEM SHALL print each one's signature (name, one-line description, declared inputs, referenced tools) and no script body | must |
 | FR-044.8 | WHEN a header is parsed THE SYSTEM SHALL cap the exact slice handed to the parser before parsing, the project-wide rule for YAML input (§7) | must |
-| FR-044.9 | THE SYSTEM SHALL derive each file name from a validated recipe-name type and confine every read and write to the scripts directory with the symlink-aware walk the project already uses (§8) | must |
+| FR-044.9 | THE SYSTEM SHALL derive each file name from a validated recipe-name type and confine every read and write to the scripts directory with the symlink-aware walk the project already uses (§8), writing through the directory handle that walk holds | must |
 | FR-044.10 | WHEN a script of the same name exists THE SYSTEM SHALL refuse the save unless overwrite is requested explicitly | must |
 | FR-044.11 | THE SYSTEM SHALL bound the number of saved scripts per skill, the size of one file, the header size and the size of one listing, each a named constant derived from the layer below | must |
-| FR-044.12 | WHEN a script is written THE SYSTEM SHALL write atomically (temporary file in the same directory, then rename) through the confined no-follow write primitive | must |
+| FR-044.12 | WHEN a script is written THE SYSTEM SHALL write atomically (temporary file in the same directory, then rename or hard link) with no-follow operations in the held scripts directory | must |
 | FR-044.13 | WHEN header text appears in a listing or report THE SYSTEM SHALL sanitise it as untrusted text and bound its length | must |
 
 **Constraints.**
 
-- [[../constitution#V. Security]]: path confinement through `resolve_confined_path` and `write_confined_file`
+- [[../constitution#V. Security]]: path confinement through the `confinement` walk and the handles it returns
   (§8; [[../core/spec#`confinement` module (`src/confinement.rs`)]]); a symlinked scripts directory, script
   file or skill directory is rejected, not followed; headers are untrusted; no script body or parser source
   excerpt is echoed in an error or through `Debug`, since a script may contain pasted credentials.

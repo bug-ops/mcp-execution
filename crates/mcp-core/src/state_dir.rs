@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Name of this project's directory below a platform base directory.
@@ -272,12 +272,47 @@ pub async fn ensure_private_dir(path: &Path) -> Result<(), StateDirError> {
 
 /// Creates `root` and every directory from it down to `dir` as private directories.
 ///
+/// [`ensure_private_dir_blocking`] examines only the leaf, so a symlinked parent is followed. This
+/// function applies it to `root` and then to each level below, so a linked level is refused before
+/// anything below it is created or changed. `root` must be absolute; the directories above it are
+/// not examined. `dir` may be `root` itself.
+///
 /// # Errors
 ///
-/// Returns a [`StateDirError`].
-#[expect(unused_variables, reason = "stub")]
+/// Returns [`StateDirError::OutsideRoot`], creating nothing, when `dir` is not at or below `root`
+/// or holds `..` below it, and otherwise the error of [`ensure_private_dir_blocking`] for the
+/// first level that fails.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::state_dir::ensure_private_dir_below_blocking;
+///
+/// let temp = tempfile::tempdir().unwrap();
+/// let root = temp.path().join("state");
+/// ensure_private_dir_below_blocking(&root, &root.join("runs/one")).unwrap();
+/// assert!(ensure_private_dir_below_blocking(&root, temp.path()).is_err());
+/// ```
 pub fn ensure_private_dir_below_blocking(root: &Path, dir: &Path) -> Result<(), StateDirError> {
-    todo!()
+    let below = dir
+        .strip_prefix(root)
+        .ok()
+        .filter(|below| {
+            below
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        })
+        .ok_or_else(|| StateDirError::OutsideRoot {
+            path: dir.to_path_buf(),
+        })?;
+
+    ensure_private_dir_blocking(root)?;
+    let mut level = root.to_path_buf();
+    for part in below.components() {
+        level.push(part);
+        ensure_private_dir_blocking(&level)?;
+    }
+    Ok(())
 }
 
 /// Async form of [`ensure_private_dir_below_blocking`].
@@ -285,9 +320,27 @@ pub fn ensure_private_dir_below_blocking(root: &Path, dir: &Path) -> Result<(), 
 /// # Errors
 ///
 /// As [`ensure_private_dir_below_blocking`].
-#[expect(unused_variables, reason = "stub")]
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::state_dir::ensure_private_dir_below;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let temp = tempfile::tempdir().unwrap();
+/// let root = temp.path().join("state");
+/// ensure_private_dir_below(&root, &root.join("journals"))
+///     .await
+///     .unwrap();
+/// # }
+/// ```
 pub async fn ensure_private_dir_below(root: &Path, dir: &Path) -> Result<(), StateDirError> {
-    todo!()
+    let root = root.to_path_buf();
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || ensure_private_dir_below_blocking(&root, &dir))
+        .await
+        .map_err(StateDirError::Task)?
 }
 
 /// Creates (truncating) a regular file at `path` without following a symlink, mode `0600` on

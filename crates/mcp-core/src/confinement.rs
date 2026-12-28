@@ -5,21 +5,24 @@
 //! confined to a trusted base directory, as is each server's own output directory: without
 //! confinement, an absolute path, a `..`-relative path, or a path that walks through a symlink
 //! planted inside the base directory lets a caller redirect a write anywhere the process can
-//! reach (issues #184, #216, #217). Both crates walked an identical component-by-component resolve-and-confine
-//! loop with their own error types; [`resolve_confined_path`] is that walk, extracted once so
-//! the two copies cannot silently drift apart.
+//! reach (issues #184, #216, #217). The component-by-component resolve-and-confine walk lives
+//! here once, so that the callers cannot drift apart.
 //!
-//! On Unix the walk goes from one open directory handle to the next; the private `dir_handle`
-//! submodule holds the calls that differ between platforms.
+//! The walk answers with a handle, not with a path (#912): a [`HeldDir`] stays the directory that
+//! was walked to, and the caller creates, writes, links and renames relative to it. The private
+//! `dir_handle` submodule holds the calls that differ between platforms.
 //!
-//! The module also holds the symlink-safe terminal opens: [`open_confined_write`] for writing
-//! and [`open_regular_file`] for reading.
+//! The three `resolve_confined_*` functions promise confinement; the types only promise that a
+//! held directory does not change. [`FileTarget`] is a file to write, [`DirTarget`] a directory
+//! that an export publishes, so that one cannot be passed for the other.
+//!
+//! The module also holds the symlink-safe terminal opens by path: [`open_confined_write`] for
+//! writing and [`open_regular_file`] for reading.
 //!
 //! The absolute-path, `..`-component, and file-name pre-checks stay in each crate's own
 //! `relative_subpath`/`relative_target` helper, since callers disagree on what an *absent* path
 //! means (no subdirectory override, vs. the default `SKILL.md`) and on whether an empty result
-//! is legitimate. Only the shared filesystem walk — segment resolution, the lenient intermediate
-//! walk, and the terminal-component check — lives here.
+//! is legitimate. Only the shared filesystem walk lives here.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -29,48 +32,15 @@ use thiserror::Error;
 
 mod dir_handle;
 
-use dir_handle::{DirHandle, Entry, PlainName, path_entry};
+use dir_handle::{DirHandle, Entry};
 
 use crate::path::{sanitize_path_for_error, validate_path_segment};
 use crate::untrusted::sanitize_untrusted_inline;
 
-/// The terminal path component a [`resolve_confined_path`] walk resolves and confinement-checks
-/// but deliberately does not create.
-///
-/// # Examples
-///
-/// ```
-/// use std::assert_matches;
-/// use mcp_execution_core::ConfinementTarget;
-/// use std::ffi::OsStr;
-///
-/// let target = ConfinementTarget::File(OsStr::new("SKILL.md"));
-/// assert_matches!(target, ConfinementTarget::File(_));
-/// ```
-///
-/// **Precondition:** the name a variant holds must be one plain path component: no separator,
-/// root, `.` or `..`. [`resolve_confined_path`] does not check this, so the caller validates the
-/// name first. With any other name confinement is not promised (#914).
-///
-/// This is a closed set: adding a variant is a major change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfinementTarget<'a> {
-    /// The caller publishes the directory itself (e.g. via an atomic staged rename), so the
-    /// resolved directory is confinement-checked but not created.
-    Directory(&'a OsStr),
-    /// The caller writes the file itself, so the resolved path is confinement-checked but
-    /// neither created nor canonicalized. On Unix [`write_confined_file`] does not write through
-    /// a symlink at this exact terminal path, also one planted after that check (issue #496); a
-    /// plain [`tokio::fs::write`] does. It does not defend against a symlink swapped in for a
-    /// parent directory after the check, nor a hardlink at the target — see its own doc comment
-    /// for the residual. The requirement `CONF-004` of `specs/formal/spec.md` states this.
-    File(&'a OsStr),
-}
-
 /// Errors from walking and confining a path to a base directory.
 ///
-/// Every variant is publicly constructible only by [`resolve_confined_path`] itself; callers map
-/// this enum into their own crate-specific error type with a total `From` implementation rather
+/// The functions of this module construct the variants; callers map this enum into their own
+/// crate-specific error type with a total `From` implementation rather
 /// than matching on it directly, since two callers give the same failure different names (e.g.
 /// [`ConfinementError::WrongTargetKind`] means "not a directory" for one caller and "not a file"
 /// for the other).
@@ -79,14 +49,14 @@ pub enum ConfinementTarget<'a> {
 ///
 /// ```
 /// use std::assert_matches;
-/// use mcp_execution_core::{ConfinementError, resolve_confined_path};
+/// use mcp_execution_core::{ConfinementError, resolve_confined_dir};
 /// use std::path::Path;
 ///
 /// // Segment validation runs before any filesystem access.
 /// let err = tokio::runtime::Builder::new_current_thread()
 ///     .build()
 ///     .unwrap()
-///     .block_on(resolve_confined_path(Path::new("/base"), "..", Path::new(""), None))
+///     .block_on(resolve_confined_dir(Path::new("/base"), "..", Path::new("")))
 ///     .unwrap_err();
 /// assert_matches!(err, ConfinementError::InvalidSegment { .. });
 /// ```
@@ -106,8 +76,8 @@ pub enum ConfinementError {
         /// not incidental — see [`ServerIdError`](crate::ServerIdError)'s doc comment for why it
         /// must not be "simplified" to `{segment}` (`Display`).
         ///
-        /// This field is `pub` only because the enum itself is; [`resolve_confined_path`] is the
-        /// sole constructor of this variant, and it always passes an already-sanitized string
+        /// This field is `pub` only because the enum itself is; the `resolve_confined_*`
+        /// functions construct this variant, and they always pass an already-sanitized string
         /// here. A caller building this variant directly (there are none in this workspace) must
         /// sanitize the value the same way, or a raw value reaches every downstream consumer that
         /// embeds this field (see `mcp-execution-server`'s `OutputDirError::InvalidServerId`, which
@@ -140,9 +110,7 @@ pub enum ConfinementError {
         path: String,
     },
 
-    /// The terminal component already exists as the kind of entry [`ConfinementTarget`] says it
-    /// isn't (a file where [`ConfinementTarget::Directory`] was expected, or a directory where
-    /// [`ConfinementTarget::File`] was expected).
+    /// The name of a file to write already exists as a directory.
     #[error("path exists as the wrong kind of entry: {path}")]
     WrongTargetKind {
         /// Sanitized display form of the offending path.
@@ -185,6 +153,20 @@ impl ConfinementError {
 }
 
 /// The name of exactly one child of a directory: no separator, root, `.` or `..`.
+///
+/// Only the last component of a path is covered by a no-follow open, so [`HeldDir`] takes nothing
+/// longer (#914). Whether the operating system accepts the name (its length, a NUL byte, a Windows
+/// stream or device name) is not checked here.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::EntryName;
+///
+/// assert_eq!(EntryName::new("SKILL.md").unwrap().as_os_str(), "SKILL.md");
+/// assert!(EntryName::new("../SKILL.md").is_err());
+/// assert!(EntryName::new("nested/").is_err());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryName(OsString);
 
@@ -194,19 +176,61 @@ impl EntryName {
     /// # Errors
     ///
     /// Returns [`InvalidEntryName`] for any other name.
-    #[expect(unused_variables, clippy::needless_pass_by_value, reason = "stub")]
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::EntryName;
+    ///
+    /// assert!(EntryName::new("file").is_ok());
+    /// assert!(EntryName::new(".").is_err());
+    /// ```
     pub fn new(name: impl Into<OsString>) -> Result<Self, InvalidEntryName> {
-        todo!()
+        let name = name.into();
+        let mut components = Path::new(&name).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(only)), None) if only == name => Ok(Self(name)),
+            _ => Err(InvalidEntryName {
+                name: sanitize_untrusted_inline(&name.to_string_lossy()),
+            }),
+        }
+    }
+
+    /// The name a component of a path stands for, unless it is `.`, `..`, a root or a prefix.
+    fn from_component(component: Component<'_>) -> Option<Self> {
+        match component {
+            Component::Normal(name) => Some(Self(name.to_owned())),
+            _ => None,
+        }
     }
 
     /// The accepted name, unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::EntryName;
+    ///
+    /// assert_eq!(EntryName::new("a b").unwrap().as_os_str(), "a b");
+    /// ```
     #[must_use]
     pub fn as_os_str(&self) -> &OsStr {
-        todo!()
+        &self.0
     }
 }
 
 /// A name that is not one plain path component.
+///
+/// The message holds the sanitized form of the refused name.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::EntryName;
+///
+/// let error = EntryName::new("a/b").unwrap_err();
+/// assert!(error.to_string().contains("a/b"));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("not a single path component: {name:?}")]
 pub struct InvalidEntryName {
@@ -214,246 +238,637 @@ pub struct InvalidEntryName {
 }
 
 /// What an existing directory entry is, without following it.
+///
+/// This is a closed set: adding a variant is a major change.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::{DirTarget, EntryKind};
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// std::fs::create_dir(dir.path().join("server")).unwrap();
+///
+/// let target = DirTarget::at(&dir.path().join("server")).unwrap();
+///
+/// assert_eq!(target.dir().entry(target.name()).unwrap(), Some(EntryKind::Dir));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     /// A directory.
     Dir,
-    /// A link.
+    /// A symlink, or on Windows also a junction.
     Link,
     /// Anything else.
     Other,
 }
 
 /// A directory held open: it stays the one that was opened.
-#[expect(dead_code, reason = "stub")]
+///
+/// Every method but [`path`](Self::path) names one child of it and blocks, so async callers move
+/// it off the executor. On Unix the directory is held by a descriptor: the calls act in it also
+/// after it was renamed or a link took its old path. On Windows it and each directory between it
+/// and the base it was opened from are held without delete sharing, so they cannot be renamed or
+/// removed while this value lives. Not covered there: an empty held directory turned into a
+/// junction in place.
+///
+/// This type does not say where the directory is. Confinement is a promise of the functions that
+/// return it, [`resolve_confined_dir`] and its siblings.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::{EntryName, resolve_confined_dir};
+/// use std::io::Write as _;
+/// use std::path::Path;
+///
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// let base = tempfile::tempdir().unwrap();
+/// let held = resolve_confined_dir(base.path(), "server", Path::new("tools")).await.unwrap();
+///
+/// let staged = EntryName::new("index.ts.tmp").unwrap();
+/// held.create_new(&staged).unwrap().write_all(b"export {};").unwrap();
+/// held.rename(&staged, &EntryName::new("index.ts").unwrap()).unwrap();
+///
+/// assert!(held.path().join("index.ts").is_file());
+/// # });
+/// ```
 #[derive(Debug)]
 pub struct HeldDir {
     dir: DirHandle,
     path: PathBuf,
 }
 
-#[expect(unused_variables, reason = "stub")]
 impl HeldDir {
-    /// The path the directory was reached by, for messages and reads.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        todo!()
+    /// Holds the directory `path` leads to, following links.
+    fn follow(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            dir: DirHandle::open(&std::fs::canonicalize(path)?)?,
+            path: path.to_path_buf(),
+        })
     }
 
-    /// What `name` is in this directory, without following it.
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            dir: self.dir.try_clone()?,
+            path: self.path.clone(),
+        })
+    }
+
+    /// The child an open or a creation found, unless it is no directory to hold.
+    fn child(entry: Option<Entry<DirHandle>>, path: PathBuf) -> Result<Self, ConfinementError> {
+        match entry {
+            Some(Entry::Dir(dir)) => Ok(Self { dir, path }),
+            Some(Entry::Link) | None => Err(ConfinementError::escape(&path)),
+            Some(Entry::Other) => Err(ConfinementError::not_a_directory(&path)),
+        }
+    }
+
+    /// The path the directory was reached by, for messages, results, reads and best-effort
+    /// cleanup.
+    ///
+    /// Writing through this path gives up the guarantee of the handle: the path can lead elsewhere
+    /// by then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = FileTarget::at(&dir.path().join("file")).unwrap();
+    ///
+    /// assert_eq!(target.dir().path(), dir.path());
+    /// ```
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// What `name` is in this directory, without following it; `None` when nothing is there.
+    ///
+    /// Never holds the child, not even for the duration of the call, so it does not get in the way
+    /// of a rename of that child.
     ///
     /// # Errors
     ///
     /// Returns an error if the entry cannot be examined.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::{EntryName, FileTarget};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = FileTarget::at(&dir.path().join("absent")).unwrap();
+    ///
+    /// assert_eq!(target.dir().entry(target.name()).unwrap(), None);
+    /// ```
     pub fn entry(&self, name: &EntryName) -> io::Result<Option<EntryKind>> {
-        todo!()
+        self.dir.entry(name)
     }
 
     /// Holds the existing child directory `name`.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfinementError`] for a link, a gap or a non-directory.
+    /// Returns [`ConfinementError::Escape`] for a link or a gap,
+    /// [`ConfinementError::NotADirectory`] for anything else that is no directory, and
+    /// [`ConfinementError::Io`] if the entry cannot be opened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::DirTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// std::fs::create_dir(dir.path().join("server")).unwrap();
+    /// let target = DirTarget::at(&dir.path().join("server")).unwrap();
+    ///
+    /// let held = target.dir().open_dir(target.name()).unwrap();
+    ///
+    /// assert_eq!(held.path(), dir.path().join("server"));
+    /// ```
     pub fn open_dir(&self, name: &EntryName) -> Result<Self, ConfinementError> {
-        todo!()
+        let path = self.path.join(name.as_os_str());
+        Self::child(self.dir.child(name)?, path)
     }
 
     /// Holds the child directory `name`, creating a missing one first.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfinementError`] for a link or a non-directory, or if creating it failed.
+    /// Returns [`ConfinementError::Escape`] for a link, [`ConfinementError::NotADirectory`] for
+    /// anything else that is no directory, [`ConfinementError::CreateDir`] if creating it failed,
+    /// and [`ConfinementError::Io`] if the entry cannot be opened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::{DirTarget, EntryName};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = DirTarget::at(&dir.path().join("server")).unwrap();
+    ///
+    /// let held = target.dir().obtain_dir(target.name()).unwrap();
+    ///
+    /// assert!(held.path().is_dir());
+    /// ```
     pub fn obtain_dir(&self, name: &EntryName) -> Result<Self, ConfinementError> {
-        todo!()
+        let path = self.path.join(name.as_os_str());
+        let entry = obtain(&self.dir, name, &path)?;
+        Self::child(Some(entry), path)
     }
 
     /// Creates or truncates the file `name`, never following a link at it.
     ///
+    /// A new file gets the mode the umask leaves. An existing file keeps its mode, and an existing
+    /// hard link is written through. On Windows the link check and the open are two calls, so a
+    /// link planted between them is followed.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the open failed.
+    /// Returns an error if `name` is a link or a directory, or if the open failed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    /// use std::io::Write as _;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = FileTarget::at(&dir.path().join("file")).unwrap();
+    ///
+    /// target.dir().open_write(target.name()).unwrap().write_all(b"new").unwrap();
+    ///
+    /// assert_eq!(std::fs::read(target.path()).unwrap(), b"new");
+    /// ```
     pub fn open_write(&self, name: &EntryName) -> io::Result<File> {
-        todo!()
+        self.dir.open_write(name)
     }
 
-    /// Creates the file `name`, failing on any existing entry.
+    /// Creates the file `name`, failing on any existing entry, also a dangling link.
+    ///
+    /// On Unix the file is readable and writable by its owner only (0600).
     ///
     /// # Errors
     ///
-    /// Returns an error if the entry exists or the open failed.
+    /// Returns [`io::ErrorKind::AlreadyExists`] if the entry exists, and the error of the open
+    /// otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = FileTarget::at(&dir.path().join("script.ts")).unwrap();
+    ///
+    /// target.dir().create_new(target.name()).unwrap();
+    ///
+    /// assert!(target.dir().create_new(target.name()).is_err());
+    /// ```
     pub fn create_new(&self, name: &EntryName) -> io::Result<File> {
-        todo!()
+        self.dir.create_new(name)
     }
 
     /// Renames `from` to `to`, both in this directory.
     ///
+    /// A source that is no directory replaces a file or a link itself, never the target of the
+    /// link. A directory needs a free name or, on Unix, an empty directory; onto a link it fails.
+    ///
     /// # Errors
     ///
     /// Returns an error if the rename failed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::{EntryName, FileTarget};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// std::fs::write(dir.path().join("old"), "data").unwrap();
+    /// let target = FileTarget::at(&dir.path().join("old")).unwrap();
+    ///
+    /// target.dir().rename(target.name(), &EntryName::new("new").unwrap()).unwrap();
+    ///
+    /// assert!(dir.path().join("new").is_file());
+    /// ```
     pub fn rename(&self, from: &EntryName, to: &EntryName) -> io::Result<()> {
-        todo!()
+        self.dir.rename(from, to)
     }
 
-    /// Renames `child`, opened from this directory under `from`, to `to`.
+    /// Publishes `child`, opened from this directory under `from`, as `to`.
+    ///
+    /// The handle of `child` is given up, so that the directory can be renamed; the caller must
+    /// hold no other handle on it or below it. An exchange of `from` between the check and the
+    /// rename goes unnoticed: `to` is then the exchanged entry, though nothing was written outside
+    /// this directory.
     ///
     /// # Errors
     ///
-    /// Returns an error, renaming nothing, if `from` no longer names `child`.
-    #[expect(clippy::needless_pass_by_value, reason = "stub")]
+    /// Returns an error, renaming nothing, if `from` no longer names `child`; otherwise the errors
+    /// of [`rename`](Self::rename).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::{DirTarget, EntryName};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = DirTarget::at(&dir.path().join("server")).unwrap();
+    /// let staging = EntryName::new("staging").unwrap();
+    /// let child = target.dir().obtain_dir(&staging).unwrap();
+    ///
+    /// target.dir().publish_dir(child, &staging, target.name()).unwrap();
+    ///
+    /// assert!(target.path().is_dir());
+    /// ```
     pub fn publish_dir(&self, child: Self, from: &EntryName, to: &EntryName) -> io::Result<()> {
-        todo!()
+        child.dir.release_as_entry(&self.dir, from)?;
+        self.rename(from, to)
     }
 
-    /// Links the file `from` as `to`, both in this directory.
+    /// Links the file `from` as `to`, both in this directory, without following `from`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the link could not be made.
+    /// Returns an error if `to` exists or the link could not be made.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::{EntryName, FileTarget};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// std::fs::write(dir.path().join("staged"), "data").unwrap();
+    /// let target = FileTarget::at(&dir.path().join("staged")).unwrap();
+    ///
+    /// target.dir().hard_link(target.name(), &EntryName::new("published").unwrap()).unwrap();
+    ///
+    /// assert!(dir.path().join("published").is_file());
+    /// ```
     pub fn hard_link(&self, from: &EntryName, to: &EntryName) -> io::Result<()> {
-        todo!()
+        self.dir.hard_link(from, to)
     }
 
-    /// Removes the file `name`.
+    /// Removes the file or link `name`, never the target of a link.
     ///
     /// # Errors
     ///
     /// Returns an error if the removal failed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// std::fs::write(dir.path().join("file"), "").unwrap();
+    /// let target = FileTarget::at(&dir.path().join("file")).unwrap();
+    ///
+    /// target.dir().remove_file(target.name()).unwrap();
+    ///
+    /// assert!(!target.path().exists());
+    /// ```
     pub fn remove_file(&self, name: &EntryName) -> io::Result<()> {
-        todo!()
+        self.dir.remove_file(name)
     }
 }
 
+/// The parent of `path`, held, and the name of `path` in it.
+fn hold_parent(path: &Path) -> io::Result<(HeldDir, EntryName)> {
+    let name = path
+        .file_name()
+        .and_then(|name| EntryName::new(name).ok())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "path has no file name"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok((HeldDir::follow(parent)?, name))
+}
+
+/// Whether the spelling of `path` ends in `name`, its file name. `file_name` drops a trailing
+/// separator or `/.`, which asks for a directory.
+fn ends_in_name(path: &Path, name: &EntryName) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .ends_with(name.as_os_str().as_encoded_bytes())
+}
+
 /// A file to write: a held directory and a name in it.
-#[expect(dead_code, reason = "stub")]
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::resolve_confined_file;
+/// use mcp_execution_core::EntryName;
+/// use std::path::Path;
+///
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// let base = tempfile::tempdir().unwrap();
+/// let name = EntryName::new("SKILL.md").unwrap();
+/// let target = resolve_confined_file(base.path(), "github", Path::new(""), name)
+///     .await
+///     .unwrap();
+/// let path = target.path();
+///
+/// target.write(b"# Skill").await.unwrap();
+///
+/// assert_eq!(std::fs::read(path).unwrap(), b"# Skill");
+/// # });
+/// ```
 #[derive(Debug)]
 pub struct FileTarget {
     dir: HeldDir,
     name: EntryName,
+    path: PathBuf,
 }
 
-#[expect(unused_variables, reason = "stub")]
 impl FileTarget {
-    /// Holds the parent of `path`, following links in it. No confinement is promised.
+    /// Holds the parent of `path`, following links in it. **No confinement is promised**: the
+    /// caller trusts the parent path.
+    ///
+    /// Blocks.
     ///
     /// # Errors
     ///
-    /// Returns an error if the parent cannot be held or `path` has no file name.
+    /// Returns [`io::ErrorKind::InvalidInput`] if `path` has no file name or does not end in it
+    /// (a trailing separator or `/.` names a directory), and the error of the open if the parent
+    /// cannot be held.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let path = dir.path().join("out.md");
+    ///
+    /// assert_eq!(FileTarget::at(&path).unwrap().path(), path);
+    /// assert!(FileTarget::at(&dir.path().join("out.md/")).is_err());
+    /// ```
     pub fn at(path: &Path) -> io::Result<Self> {
-        todo!()
+        let (dir, name) = hold_parent(path)?;
+        if !ends_in_name(path, &name) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "path names a directory, not a file",
+            ));
+        }
+        Ok(Self {
+            dir,
+            name,
+            path: path.to_path_buf(),
+        })
     }
 
     /// The held directory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = FileTarget::at(&dir.path().join("file")).unwrap();
+    ///
+    /// assert_eq!(target.dir().path(), dir.path());
+    /// ```
     #[must_use]
-    pub fn dir(&self) -> &HeldDir {
-        todo!()
+    pub const fn dir(&self) -> &HeldDir {
+        &self.dir
     }
 
     /// The name of the file in it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = FileTarget::at(&dir.path().join("file")).unwrap();
+    ///
+    /// assert_eq!(target.name().as_os_str(), "file");
+    /// ```
     #[must_use]
-    pub fn name(&self) -> &EntryName {
-        todo!()
+    pub const fn name(&self) -> &EntryName {
+        &self.name
     }
 
     /// The path of the file, for messages and reads.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = FileTarget::at(&dir.path().join("file")).unwrap();
+    ///
+    /// assert!(target.path().ends_with("file"));
+    /// ```
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        todo!()
+        self.path.clone()
     }
 
-    /// Writes `content` to the file, never following a link at its name.
+    /// Creates or truncates the file and writes `content`, never following a link at its name.
+    ///
+    /// Open and write run in one blocking task, so dropping the returned future does not leave a
+    /// truncated file behind.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfinementError::Io`] if the open or the write failed.
+    /// Returns [`ConfinementError::Io`] if the open or the write failed, also for a link at the
+    /// name, whose target is left unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let path = dir.path().join("file");
+    ///
+    /// FileTarget::at(&path).unwrap().write(b"content").await.unwrap();
+    ///
+    /// assert_eq!(std::fs::read(path).unwrap(), b"content");
+    /// # });
+    /// ```
     pub async fn write(self, content: &[u8]) -> Result<(), ConfinementError> {
-        todo!()
+        let content = content.to_vec();
+        blocking(move || Ok(write_and_flush(self.dir.open_write(&self.name)?, &content)?)).await
     }
 }
 
 /// A directory an export publishes: its held parent and its name there.
-#[expect(dead_code, reason = "stub")]
+///
+/// The directory itself is not held, since it is renamed.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::resolve_confined_segment;
+///
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// let base = tempfile::tempdir().unwrap();
+///
+/// let target = resolve_confined_segment(base.path(), "github").await.unwrap();
+///
+/// assert_eq!(target.path(), base.path().join("github"));
+/// assert!(!target.path().exists());
+/// # });
+/// ```
 #[derive(Debug)]
 pub struct DirTarget {
     dir: HeldDir,
     name: EntryName,
+    path: PathBuf,
 }
 
-#[expect(unused_variables, reason = "stub")]
 impl DirTarget {
-    /// Holds the parent of `path`, following links in it. No confinement is promised.
+    /// Holds the parent of `path`, following links in it. **No confinement is promised**: the
+    /// caller trusts the parent path.
+    ///
+    /// Blocks.
     ///
     /// # Errors
     ///
-    /// Returns an error if the parent cannot be held or `path` has no file name.
+    /// Returns [`io::ErrorKind::InvalidInput`] if `path` has no file name,
+    /// [`io::ErrorKind::NotADirectory`] if it ends in a separator or `/.` and a file or a link is
+    /// there, and the error of the open if the parent cannot be held.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::DirTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let path = dir.path().join("server");
+    ///
+    /// assert_eq!(DirTarget::at(&path).unwrap().path(), path);
+    /// ```
     pub fn at(path: &Path) -> io::Result<Self> {
-        todo!()
+        let (dir, name) = hold_parent(path)?;
+        if !ends_in_name(path, &name) && !matches!(dir.entry(&name)?, None | Some(EntryKind::Dir)) {
+            return Err(io::Error::new(
+                ErrorKind::NotADirectory,
+                "path names a directory, but a file or a link is there",
+            ));
+        }
+        Ok(Self {
+            dir,
+            name,
+            path: path.to_path_buf(),
+        })
     }
 
     /// The held parent directory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::DirTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = DirTarget::at(&dir.path().join("server")).unwrap();
+    ///
+    /// assert_eq!(target.dir().path(), dir.path());
+    /// ```
     #[must_use]
-    pub fn dir(&self) -> &HeldDir {
-        todo!()
+    pub const fn dir(&self) -> &HeldDir {
+        &self.dir
     }
 
     /// The name of the published directory in it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::DirTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = DirTarget::at(&dir.path().join("server")).unwrap();
+    ///
+    /// assert_eq!(target.name().as_os_str(), "server");
+    /// ```
     #[must_use]
-    pub fn name(&self) -> &EntryName {
-        todo!()
+    pub const fn name(&self) -> &EntryName {
+        &self.name
     }
 
     /// The path of the published directory, for messages and reads.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::DirTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = DirTarget::at(&dir.path().join("server")).unwrap();
+    ///
+    /// assert!(target.path().ends_with("server"));
+    /// ```
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        todo!()
+        self.path.clone()
     }
 }
 
-/// Walks to `base_dir/segment/relative_dirs`, creating what is missing, and holds it.
-///
-/// # Errors
-///
-/// Returns [`ConfinementError`] if the walk would leave `base_dir/segment` or cannot proceed.
-#[expect(unused_variables, reason = "stub")]
-pub async fn resolve_confined_dir(
-    base_dir: &Path,
-    segment: &str,
-    relative_dirs: &Path,
-) -> Result<HeldDir, ConfinementError> {
-    todo!()
+/// Runs a walk on the blocking pool: dropping the returned future does not stop it.
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, ConfinementError> + Send + 'static,
+) -> Result<T, ConfinementError> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .map_err(io::Error::other)?
 }
 
-/// Like [`resolve_confined_dir`], and checks `name` in the directory without creating it.
-///
-/// # Errors
-///
-/// Returns [`ConfinementError`] as [`resolve_confined_dir`] does, or if `name` is a link or a
-/// directory.
-#[expect(unused_variables, reason = "stub")]
-pub async fn resolve_confined_file(
-    base_dir: &Path,
-    segment: &str,
-    relative_dirs: &Path,
-    name: EntryName,
-) -> Result<FileTarget, ConfinementError> {
-    todo!()
-}
-
-/// Holds `base_dir`, creating it when missing, and checks `segment` in it without creating it.
-///
-/// # Errors
-///
-/// Returns [`ConfinementError`] if `segment` is not one plain component, is a link or is not a
-/// directory.
-#[expect(unused_variables, reason = "stub")]
-pub async fn resolve_confined_segment(
-    base_dir: &Path,
-    segment: &str,
-) -> Result<DirTarget, ConfinementError> {
-    todo!()
-}
-
-/// Resolves `segment`, then `relative_dirs`, then `target` (if any), confining every step to
-/// `base_dir/segment`.
+/// Walks to `base_dir/segment/relative_dirs`, creating what is missing, and holds that directory.
 ///
 /// `segment` is validated as a single plain path component (see [`validate_path_segment`]) and
 /// looked up in `base_dir` (canonicalized once, since `base_dir` itself is trusted, first-party
@@ -464,161 +879,192 @@ pub async fn resolve_confined_segment(
 /// Each component of `relative_dirs` is confined to the segment directory (not merely to
 /// `base_dir` as a whole) and created if missing; an existing symlink is followed only if it
 /// resolves inside the segment directory. `.` is skipped, while `..`, a root and a prefix are
-/// rejected. A directory that already exists keeps the caller's spelling in the returned path,
-/// which matters on a case-insensitive filesystem; past a followed link the path is the resolved
-/// one.
-///
-/// `target`, when supplied, names the walk's terminal component. It is confinement-checked but
-/// deliberately never created, and the returned path is not canonicalized: the caller publishes a
-/// [`ConfinementTarget::Directory`] itself via an atomic staged rename and writes a
-/// [`ConfinementTarget::File`] itself. `target: None` returns the walked `relative_dirs` chain.
-/// An existing terminal symlink is rejected, dangling or not, since a later write would still
-/// follow it.
-///
-/// **Precondition:** the name in `target` must be one plain path component: no separator, root,
-/// `.` or `..`. This function does not check it, and with any other name the returned path is not
-/// promised to lie in `base_dir/segment` (#914). The confinement of `segment` and `relative_dirs`
-/// does not depend on it. `CONF-001` assumes it.
+/// rejected. [`HeldDir::path`] keeps the caller's spelling below the base, which matters on a
+/// case-insensitive filesystem; past a followed link it is the resolved one.
 ///
 /// # What holds while another process changes the tree
 ///
-/// On Unix the walk holds an open handle on each directory it stands in and names one child of it
-/// at a time. It never creates a directory through a link, also one that appears during the call.
-/// As long as no real directory is moved during the call, every directory it creates is inside
+/// The walk holds a handle on each directory it stands in and names one child of it at a time. It
+/// never creates a directory through a link, also one that appears during the call. As long as no
+/// real directory is moved during the call, every directory it creates is inside
 /// `base_dir/segment` when it is created. A directory that is renamed while the walk holds it
-/// takes what the walk creates in it along. The requirements `CONF-001` and `CONF-003` of
-/// `specs/formal/spec.md` state this; the model and the statements are in `formal/`.
-///
-/// On other platforms each step checks a path and then uses the path again, and a directory of
-/// `relative_dirs` that was already there is resolved as a whole to confirm that it lies in the
-/// segment directory. That is a check against the state the walk finds, not a concurrency
-/// guarantee.
+/// takes what the walk creates in it along, and takes later writes through the returned handle
+/// along. On Windows the held directories cannot be renamed while the handle lives. The
+/// requirements `CONF-001` and `CONF-003` of `specs/formal/spec.md` state this for Unix; the model
+/// and the statements are in `formal/`.
 ///
 /// On Unix targets other than Linux, Android and Apple platforms the walk needs read permission
 /// on each directory it goes through, not only search permission.
 ///
-/// On every platform the returned path is a path, not a handle: what happens to the tree after
-/// this function returns is not covered. See [`write_confined_file`] for the write at the
-/// terminal path.
-///
 /// Concurrent callers may resolve the same not-yet-existing path: a directory that another caller
 /// created first is looked up and checked like any existing one (issue #491).
-///
-/// The walk runs on the blocking pool, so dropping the returned future does not stop a walk that
-/// already started.
 ///
 /// # Errors
 ///
 /// Returns [`ConfinementError`] if `segment` is empty or not a single plain path segment, if
 /// `segment`'s own directory already exists as a symlink, if the resolved path escapes
-/// `base_dir/segment` at any step, if a required directory could not be created, if a path
-/// component that must be a directory already exists as something else, or if `target`'s
-/// terminal component already exists as the wrong kind of entry. An entry that cannot be
+/// `base_dir/segment` at any step, if a required directory could not be created, or if a path
+/// component that must be a directory already exists as something else. An entry that cannot be
 /// examined, for example in an unsearchable directory, is [`ConfinementError::Io`]: only "not
 /// found" counts as absent.
 ///
 /// # Examples
 ///
-/// ```no_run
-/// use mcp_execution_core::{ConfinementTarget, resolve_confined_path};
-/// use std::ffi::OsStr;
+/// ```
+/// use mcp_execution_core::resolve_confined_dir;
 /// use std::path::Path;
 ///
-/// # async fn example() -> Result<(), mcp_execution_core::ConfinementError> {
-/// let path = resolve_confined_path(
-///     Path::new("/home/user/.claude/skills"),
-///     "github",
-///     Path::new(""),
-///     Some(ConfinementTarget::File(OsStr::new("SKILL.md"))),
-/// )
-/// .await?;
-/// println!("Resolved to {}", path.display());
-/// # Ok(())
-/// # }
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// let base = tempfile::tempdir().unwrap();
+///
+/// let held = resolve_confined_dir(base.path(), "github", Path::new("tools")).await.unwrap();
+///
+/// assert!(held.path().ends_with("github/tools"));
+/// # });
 /// ```
-pub async fn resolve_confined_path(
+pub async fn resolve_confined_dir(
     base_dir: &Path,
     segment: &str,
     relative_dirs: &Path,
-    target: Option<ConfinementTarget<'_>>,
-) -> Result<PathBuf, ConfinementError> {
+) -> Result<HeldDir, ConfinementError> {
     let base_dir = base_dir.to_path_buf();
     let segment = segment.to_owned();
     let relative_dirs = relative_dirs.to_path_buf();
-    let target = target.map(OwnedTarget::from);
-    tokio::task::spawn_blocking(move || {
-        let target = target.as_ref().map(OwnedTarget::as_target);
-        walk(&base_dir, &segment, &relative_dirs, target)
-    })
-    .await
-    .map_err(io::Error::other)?
+    blocking(move || walk(&base_dir, &segment, &relative_dirs)).await
 }
 
-/// [`ConfinementTarget`] holding its name, to move into the blocking task.
-#[derive(Debug)]
-enum OwnedTarget {
-    Directory(OsString),
-    File(OsString),
-}
-
-impl OwnedTarget {
-    fn as_target(&self) -> ConfinementTarget<'_> {
-        match self {
-            Self::Directory(name) => ConfinementTarget::Directory(name),
-            Self::File(name) => ConfinementTarget::File(name),
-        }
-    }
-}
-
-impl From<ConfinementTarget<'_>> for OwnedTarget {
-    fn from(target: ConfinementTarget<'_>) -> Self {
-        match target {
-            ConfinementTarget::Directory(name) => Self::Directory(name.to_owned()),
-            ConfinementTarget::File(name) => Self::File(name.to_owned()),
-        }
-    }
-}
-
-/// A directory the walk stands in, with the path that led there.
-#[derive(Debug)]
-struct Position {
-    dir: DirHandle,
-    path: PathBuf,
-}
-
-impl Position {
-    fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self {
-            dir: self.dir.try_clone()?,
-            path: self.path.clone(),
-        })
-    }
-}
-
-/// The blocking body of [`resolve_confined_path`].
-fn walk(
+/// Walks as [`resolve_confined_dir`] does and checks the file `name` in the directory, without
+/// creating it.
+///
+/// The name must be absent, or be neither a link nor a directory. What appears there later is
+/// for [`FileTarget::write`] to decide.
+///
+/// # Errors
+///
+/// Returns the errors of [`resolve_confined_dir`], [`ConfinementError::Escape`] if `name` is a
+/// link, dangling or not, and [`ConfinementError::WrongTargetKind`] if it is a directory.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::{EntryName, resolve_confined_file};
+/// use std::path::Path;
+///
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// let base = tempfile::tempdir().unwrap();
+/// let name = EntryName::new("SKILL.md").unwrap();
+///
+/// let target = resolve_confined_file(base.path(), "github", Path::new(""), name)
+///     .await
+///     .unwrap();
+///
+/// assert!(!target.path().exists());
+/// # });
+/// ```
+pub async fn resolve_confined_file(
     base_dir: &Path,
     segment: &str,
     relative_dirs: &Path,
-    target: Option<ConfinementTarget<'_>>,
-) -> Result<PathBuf, ConfinementError> {
-    let name = validate_path_segment(segment)
-        .and_then(PlainName::from_component)
+    name: EntryName,
+) -> Result<FileTarget, ConfinementError> {
+    let base_dir = base_dir.to_path_buf();
+    let segment = segment.to_owned();
+    let relative_dirs = relative_dirs.to_path_buf();
+    blocking(move || {
+        let dir = walk(&base_dir, &segment, &relative_dirs)?;
+        let path = dir.path.join(name.as_os_str());
+        match dir.entry(&name)? {
+            Some(EntryKind::Link) => Err(ConfinementError::escape(&path)),
+            Some(EntryKind::Dir) => Err(ConfinementError::wrong_target_kind(&path)),
+            Some(EntryKind::Other) | None => Ok(FileTarget { dir, name, path }),
+        }
+    })
+    .await
+}
+
+/// Holds `base_dir`, creating it when missing, and checks the directory `segment` in it without
+/// creating or holding it.
+///
+/// This is the target of an export, which publishes `segment` by a rename. The entry can change
+/// after this call. [`DirTarget::path`] keeps `base_dir` as the caller spelled it, joined with
+/// `segment`: it is not canonicalized, so reporting it shows the configured path.
+///
+/// # Errors
+///
+/// Returns [`ConfinementError::InvalidSegment`] for a bad segment,
+/// [`ConfinementError::SegmentIsSymlink`] for a link, [`ConfinementError::NotADirectory`] for
+/// anything else that is no directory, and [`ConfinementError::CreateDir`] or
+/// [`ConfinementError::Io`] if `base_dir` cannot be created or held.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::resolve_confined_segment;
+///
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// let base = tempfile::tempdir().unwrap();
+///
+/// let target = resolve_confined_segment(base.path(), "github").await.unwrap();
+///
+/// assert_eq!(target.name().as_os_str(), "github");
+/// assert_eq!(target.path(), base.path().join("github"));
+/// # });
+/// ```
+pub async fn resolve_confined_segment(
+    base_dir: &Path,
+    segment: &str,
+) -> Result<DirTarget, ConfinementError> {
+    let base_dir = base_dir.to_path_buf();
+    let segment = segment.to_owned();
+    blocking(move || {
+        let name = segment_name(&segment)?;
+        let canonical_root = obtain_base(&base_dir)?;
+        let base = HeldDir {
+            dir: DirHandle::open(&canonical_root)?,
+            path: base_dir,
+        };
+        let path = canonical_root.join(name.as_os_str());
+        match base.entry(&name)? {
+            None | Some(EntryKind::Dir) => Ok(DirTarget {
+                path: base.path.join(name.as_os_str()),
+                dir: base,
+                name,
+            }),
+            Some(EntryKind::Link) => Err(ConfinementError::SegmentIsSymlink {
+                path: sanitize_path_for_error(&path),
+            }),
+            Some(EntryKind::Other) => Err(ConfinementError::not_a_directory(&path)),
+        }
+    })
+    .await
+}
+
+fn segment_name(segment: &str) -> Result<EntryName, ConfinementError> {
+    validate_path_segment(segment)
+        .and_then(EntryName::from_component)
         .ok_or_else(|| ConfinementError::InvalidSegment {
             segment: sanitize_untrusted_inline(segment),
-        })?;
+        })
+}
 
+/// Creates the trusted `base_dir` when it is missing and returns its canonical form.
+fn obtain_base(base_dir: &Path) -> Result<PathBuf, ConfinementError> {
     std::fs::create_dir_all(base_dir).map_err(|source| ConfinementError::CreateDir {
         path: sanitize_path_for_error(base_dir),
         source,
     })?;
-    let canonical_root = std::fs::canonicalize(base_dir)?;
+    Ok(std::fs::canonicalize(base_dir)?)
+}
+
+/// The blocking body of [`resolve_confined_dir`].
+fn walk(base_dir: &Path, segment: &str, relative_dirs: &Path) -> Result<HeldDir, ConfinementError> {
+    let name = segment_name(segment)?;
+    let canonical_root = obtain_base(base_dir)?;
     let root = DirHandle::open(&canonical_root)?;
 
     let path = canonical_root.join(name.as_os_str());
-    let (entry, _) = obtain(&root, name, &path)?;
-    let segment = match entry {
-        Entry::Dir(dir) => Position { dir, path },
+    let segment = match obtain(&root, &name, &path)? {
+        Entry::Dir(dir) => HeldDir { dir, path },
         Entry::Link => {
             return Err(ConfinementError::SegmentIsSymlink {
                 path: sanitize_path_for_error(&path),
@@ -626,85 +1072,49 @@ fn walk(
         }
         Entry::Other => return Err(ConfinementError::not_a_directory(&path)),
     };
-    let end = walk_relative(&segment, relative_dirs)?;
-
-    match target {
-        None => Ok(end.path),
-        Some(target) => resolve_terminal(&end, &segment.path, target),
-    }
-}
-
-/// Whether [`obtain`] made the directory or found an entry that was there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Origin {
-    Created,
-    Found,
+    walk_relative(&segment, relative_dirs)
 }
 
 /// The entry `name` of `parent`, after creating a directory there if nothing was.
 fn obtain(
     parent: &DirHandle,
-    name: PlainName<'_>,
+    name: &EntryName,
     path: &Path,
-) -> Result<(Entry<DirHandle>, Origin), ConfinementError> {
+) -> Result<Entry<DirHandle>, ConfinementError> {
     if let Some(entry) = parent.child(name)? {
-        return Ok((entry, Origin::Found));
+        return Ok(entry);
     }
-    let origin = match parent.create(name) {
-        Ok(()) => Origin::Created,
-        Err(source) if source.kind() == ErrorKind::AlreadyExists => Origin::Found,
+    match parent.create(name) {
+        Ok(()) => {}
+        Err(source) if source.kind() == ErrorKind::AlreadyExists => {}
         Err(source) => {
             return Err(ConfinementError::CreateDir {
                 path: sanitize_path_for_error(path),
                 source,
             });
         }
-    };
+    }
     // Looked up again whoever created it: a winner of the race is not trusted.
-    let entry = parent
+    Ok(parent
         .child(name)?
-        .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
-    Ok((entry, origin))
-}
-
-/// Looks again at a directory that was already there, if its handle does not pin it.
-fn recheck(dir: &DirHandle, segment_dir: &Path) -> Result<(), ConfinementError> {
-    dir.unpinned_path()
-        .map_or(Ok(()), |path| check_resolves_inside(path, segment_dir))
-}
-
-/// Resolves all of `path` again: it must still be a directory inside `segment_dir`.
-fn check_resolves_inside(path: &Path, segment_dir: &Path) -> Result<(), ConfinementError> {
-    let resolved = std::fs::canonicalize(path)?;
-    if !resolved.starts_with(segment_dir) {
-        return Err(ConfinementError::escape(path));
-    }
-    if !std::fs::metadata(&resolved)?.is_dir() {
-        return Err(ConfinementError::not_a_directory(path));
-    }
-    Ok(())
+        .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?)
 }
 
 /// Walks `relative_dirs` down from the segment directory, creating what is missing.
-fn walk_relative(segment: &Position, relative_dirs: &Path) -> Result<Position, ConfinementError> {
+fn walk_relative(segment: &HeldDir, relative_dirs: &Path) -> Result<HeldDir, ConfinementError> {
     let mut current = segment.try_clone()?;
     for component in relative_dirs.components() {
         if component == Component::CurDir {
             continue;
         }
         let path = current.path.join(component);
-        let Some(name) = PlainName::from_component(component) else {
+        let Some(name) = EntryName::from_component(component) else {
             return Err(ConfinementError::escape(&path));
         };
-        current = match obtain(&current.dir, name, &path)? {
-            (Entry::Dir(dir), origin) => {
-                if origin == Origin::Found {
-                    recheck(&dir, &segment.path)?;
-                }
-                Position { dir, path }
-            }
-            (Entry::Link, _) => follow_link(segment, &path)?,
-            (Entry::Other, _) => return Err(ConfinementError::not_a_directory(&path)),
+        current = match obtain(&current.dir, &name, &path)? {
+            Entry::Dir(dir) => HeldDir { dir, path },
+            Entry::Link => follow_link(segment, &path)?,
+            Entry::Other => return Err(ConfinementError::not_a_directory(&path)),
         };
     }
     Ok(current)
@@ -713,20 +1123,23 @@ fn walk_relative(segment: &Position, relative_dirs: &Path) -> Result<Position, C
 /// Follows the existing link at `link` if it stays inside the segment directory.
 ///
 /// `canonicalize` only says where to go: the way there is walked again from the held segment
-/// directory without following links, so a tree that changed in between is refused.
-fn follow_link(segment: &Position, link: &Path) -> Result<Position, ConfinementError> {
+/// directory without following links, so a tree that changed in between is refused. Both sides
+/// are canonicalized, since the segment path keeps the caller's spelling and a case-insensitive
+/// filesystem resolves to another one (#918).
+fn follow_link(segment: &HeldDir, link: &Path) -> Result<HeldDir, ConfinementError> {
     let resolved = std::fs::canonicalize(link)?;
+    let root = std::fs::canonicalize(&segment.path)?;
     let below = resolved
-        .strip_prefix(&segment.path)
+        .strip_prefix(&root)
         .map_err(|_| ConfinementError::escape(link))?;
 
     let mut current = segment.try_clone()?;
     for component in below.components() {
         let name =
-            PlainName::from_component(component).ok_or_else(|| ConfinementError::escape(link))?;
+            EntryName::from_component(component).ok_or_else(|| ConfinementError::escape(link))?;
         let path = current.path.join(component);
-        current = match current.dir.child(name)? {
-            Some(Entry::Dir(dir)) => Position { dir, path },
+        current = match current.dir.child(&name)? {
+            Some(Entry::Dir(dir)) => HeldDir { dir, path },
             Some(Entry::Other) => return Err(ConfinementError::not_a_directory(link)),
             Some(Entry::Link) | None => return Err(ConfinementError::escape(link)),
         };
@@ -734,58 +1147,11 @@ fn follow_link(segment: &Position, link: &Path) -> Result<Position, ConfinementE
     Ok(current)
 }
 
-/// Checks the walk's terminal component per `target`, without creating it.
-fn resolve_terminal(
-    end: &Position,
-    segment_dir: &Path,
-    target: ConfinementTarget<'_>,
-) -> Result<PathBuf, ConfinementError> {
-    match target {
-        ConfinementTarget::Directory(name) => {
-            let path = end.path.join(name);
-            if !path.starts_with(segment_dir) {
-                return Err(ConfinementError::escape(&path));
-            }
-            match terminal_entry(&end.dir, name, &path)? {
-                None => {}
-                Some(Entry::Link) => return Err(ConfinementError::escape(&path)),
-                Some(entry) => {
-                    // Only a check: the returned path keeps the caller's spelling.
-                    if !std::fs::canonicalize(&path)?.starts_with(segment_dir) {
-                        return Err(ConfinementError::escape(&path));
-                    }
-                    if !matches!(entry, Entry::Dir(())) {
-                        return Err(ConfinementError::wrong_target_kind(&path));
-                    }
-                }
-            }
-            Ok(path)
-        }
-        ConfinementTarget::File(name) => {
-            let path = end.path.join(name);
-            match terminal_entry(&end.dir, name, &path)? {
-                Some(Entry::Link) => Err(ConfinementError::escape(&path)),
-                Some(Entry::Dir(())) => Err(ConfinementError::wrong_target_kind(&path)),
-                Some(Entry::Other) | None => Ok(path),
-            }
-        }
-    }
-}
-
-/// The entry at the terminal name, looked up in the held directory when the name is one plain
-/// component and by path otherwise.
-fn terminal_entry(dir: &DirHandle, name: &OsStr, path: &Path) -> io::Result<Option<Entry>> {
-    PlainName::exact(name).map_or_else(|| path_entry(path), |name| dir.entry(name))
-}
-
-/// Writes `content` to `path`, refusing to follow a symlink planted at `path`'s exact location
-/// after a caller's [`ConfinementTarget::File`] confinement check but before this call.
+/// Writes `content` to `path`, refusing to follow a symlink planted at `path`'s exact location.
 ///
-/// [`ConfinementTarget::File`]'s own doc comment calls out the gap this closes: resolving and
-/// confinement-checking a file target deliberately does not create it, so nothing stops a
-/// symlink from being planted at the resolved path between that check and the caller's write -
-/// and a plain [`tokio::fs::write`] would follow it, redirecting the write outside the confined
-/// directory (issue #496).
+/// For a caller that walked nothing and only has a path. After a confinement walk use
+/// [`FileTarget::write`], which also stays in the walked directory; this function follows a link
+/// planted in place of a parent (issue #496, #912).
 ///
 /// The entire check-then-write sequence runs inside a single [`tokio::task::spawn_blocking`]
 /// call, using `std::fs` rather than `tokio::fs`: this preserves the same atomicity a plain
@@ -811,9 +1177,8 @@ fn terminal_entry(dir: &DirHandle, name: &OsStr, path: &Path) -> io::Result<Opti
 /// before this call — the open then traverses the symlinked *parent* and still escapes, one
 /// directory level up from what a flag on the final `open` call can see. A hardlink planted at
 /// `path` (same filesystem) is also not a symlink, so `O_NOFOLLOW` does not reject it, and the
-/// write clobbers whatever the hardlink points at. Neither is defended against here. The
-/// confinement walk holds directory descriptors on Unix but returns a path, so closing the parent
-/// gap would need a write through the walk's descriptor rather than a flag on the terminal open.
+/// write clobbers whatever the hardlink points at. Neither is defended against here;
+/// [`FileTarget::write`] closes the first.
 ///
 /// Windows has no usable equivalent for this specific open, even though `custom_flags` is exposed
 /// there too (`std::fs::OpenOptions::custom_flags` via `std::os::windows::fs::OpenOptionsExt`):
@@ -865,7 +1230,10 @@ pub async fn write_confined_file(path: &Path, content: &[u8]) -> Result<(), Conf
 /// The synchronous body of [`write_confined_file`], run inside a single `spawn_blocking` call so
 /// the check-then-write sequence is atomic with respect to the calling future being dropped.
 fn write_confined_file_blocking(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let mut file = open_confined_write(path)?;
+    write_and_flush(open_confined_write(path)?, content)
+}
+
+fn write_and_flush(mut file: File, content: &[u8]) -> io::Result<()> {
     file.write_all(content)?;
     file.flush()
 }
@@ -883,10 +1251,7 @@ fn write_confined_file_blocking(path: &Path, content: &[u8]) -> std::io::Result<
 ///
 /// On Unix, the open that creates or truncates `path` carries `O_NOFOLLOW`, so the kernel rejects
 /// a symlinked terminal component (dangling or not) as part of that same syscall: nothing is
-/// written through a link at the last name. This is a Unix claim, stated in
-/// `specs/formal/spec.md` as `CONF-004` (`writeLandsInHeldDir`, `writeRefusesTerminalLink` in
-/// `formal/`): while every entry along the parent still leads to the directory the confinement
-/// walk held there, the write lands in that directory. Windows has no
+/// written through a link at the last name. Windows has no
 /// equivalent flag usable together with `create(true).truncate(true)` (see
 /// [`write_confined_file`]'s doc comment for why), so it relies solely on a
 /// [`std::fs::symlink_metadata`] pre-check with no yield point before the open — this narrows but
@@ -897,12 +1262,10 @@ fn write_confined_file_blocking(path: &Path, content: &[u8]) -> std::io::Result<
 ///
 /// **Residual gaps, even on Unix**: `O_NOFOLLOW` only guards the *terminal* component. Something
 /// with write access further up the path could swap a parent directory for a symlink after the
-/// caller's confinement check but before this call, and the open would then traverse it. A
-/// hardlink planted at `path` (same filesystem) is not a symlink either, so it is not rejected:
-/// the write clobbers whatever the hardlink points at, and a `rename` of a staged file opened
-/// through one would leave the victim holding attacker-controlled content. The two cases are the
-/// residual theorems `residualParentSwap` and `residualHardlink` of `CONF-004` in `formal/`. See
-/// [`write_confined_file`] for the full discussion.
+/// caller's confinement check but before this call, and the open would then traverse it;
+/// [`HeldDir::open_write`] does not have this gap. A hardlink planted at `path` (same filesystem)
+/// is not a symlink either, so it is not rejected: the write clobbers whatever the hardlink points
+/// at. See [`write_confined_file`] for the full discussion.
 ///
 /// # Errors
 ///
@@ -1076,13 +1439,13 @@ fn open_error(error: io::Error) -> RegularFileError {
 /// Resolves `relative` under `base_dir` for a read-only scan, confining the result to `base_dir`
 /// without creating anything.
 ///
-/// This is the read-only sibling of [`resolve_confined_path`], for callers that address a
+/// This is the read-only sibling of [`resolve_confined_dir`], for callers that address a
 /// directory *inside* the base (no per-server `segment`) and only list it. Unlike the writing
 /// walk, nothing is created and a missing `base_dir` or target is not an error: a path that does
 /// not exist yet is returned lexically joined, so the caller's own existence check yields an
 /// empty result. When the joined path exists it is canonicalized and re-checked against the
 /// canonicalized `base_dir`, which rejects a symlink planted inside `base_dir` that points
-/// outside it. Unlike [`resolve_confined_path`]'s segment directory, an in-base symlink is
+/// outside it. Unlike [`resolve_confined_dir`]'s segment directory, an in-base symlink is
 /// resolved and reconfirmed rather than rejected outright.
 ///
 /// "Missing" means `tokio::fs::metadata` (which follows symlinks) fails for any reason, as with
@@ -1172,6 +1535,30 @@ mod tests {
     }
     use std::assert_matches;
     use tempfile::TempDir;
+
+    /// The path of the directory a walk ends in.
+    async fn walk_path(
+        base: &Path,
+        segment: &str,
+        relative: &Path,
+    ) -> Result<PathBuf, ConfinementError> {
+        resolve_confined_dir(base, segment, relative)
+            .await
+            .map(|held| held.path().to_path_buf())
+    }
+
+    /// The path of the file `name` after a walk.
+    async fn file_path(
+        base: &Path,
+        segment: &str,
+        relative: &str,
+        name: &str,
+    ) -> Result<PathBuf, ConfinementError> {
+        let name = EntryName::new(name).unwrap();
+        resolve_confined_file(base, segment, Path::new(relative), name)
+            .await
+            .map(|target| target.path())
+    }
 
     #[test]
     fn open_regular_file_reads_a_regular_file() {
@@ -1351,7 +1738,7 @@ mod tests {
     #[tokio::test]
     async fn target_none_returns_segment_dir_and_creates_nothing_beyond_it() {
         let base = TempDir::new().unwrap();
-        let resolved = resolve_confined_path(base.path(), "my-server", Path::new(""), None)
+        let resolved = walk_path(base.path(), "my-server", Path::new(""))
             .await
             .unwrap();
         let canonical_base = base.path().canonicalize().unwrap();
@@ -1361,38 +1748,26 @@ mod tests {
     #[tokio::test]
     async fn leading_cur_dir_resolves_like_its_normalized_form() {
         let base = TempDir::new().unwrap();
-        let with_cur_dir = resolve_confined_path(
-            base.path(),
-            "my-server",
-            Path::new("./nested"),
-            Some(ConfinementTarget::File(OsStr::new("out.txt"))),
-        )
-        .await
-        .unwrap();
-        let normalized = resolve_confined_path(
-            base.path(),
-            "my-server",
-            Path::new("nested"),
-            Some(ConfinementTarget::File(OsStr::new("out.txt"))),
-        )
-        .await
-        .unwrap();
+        let with_cur_dir = file_path(base.path(), "my-server", "./nested", "out.txt")
+            .await
+            .unwrap();
+        let normalized = file_path(base.path(), "my-server", "nested", "out.txt")
+            .await
+            .unwrap();
         assert_eq!(with_cur_dir, normalized);
     }
 
     #[tokio::test]
     async fn segment_empty_is_rejected() {
         let base = TempDir::new().unwrap();
-        let err = resolve_confined_path(base.path(), "", Path::new(""), None)
-            .await
-            .unwrap_err();
+        let err = walk_path(base.path(), "", Path::new("")).await.unwrap_err();
         assert_matches!(err, ConfinementError::InvalidSegment { .. });
     }
 
     #[tokio::test]
     async fn segment_with_parent_traversal_is_rejected() {
         let base = TempDir::new().unwrap();
-        let err = resolve_confined_path(base.path(), "..", Path::new(""), None)
+        let err = walk_path(base.path(), "..", Path::new(""))
             .await
             .unwrap_err();
         assert_matches!(err, ConfinementError::InvalidSegment { .. });
@@ -1409,7 +1784,7 @@ mod tests {
             ("a/b<c", "a/b&lt;c"),
             ("a/b>c", "a/b&gt;c"),
         ] {
-            let err = resolve_confined_path(base.path(), candidate, Path::new(""), None)
+            let err = walk_path(base.path(), candidate, Path::new(""))
                 .await
                 .unwrap_err();
             let message = err.to_string();
@@ -1423,7 +1798,7 @@ mod tests {
     #[tokio::test]
     async fn segment_with_emoji_is_left_unchanged_in_error() {
         let base = TempDir::new().unwrap();
-        let err = resolve_confined_path(base.path(), "a/b\u{1F600}c", Path::new(""), None)
+        let err = walk_path(base.path(), "a/b\u{1F600}c", Path::new(""))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("a/b\u{1F600}c"));
@@ -1434,7 +1809,7 @@ mod tests {
     #[tokio::test]
     async fn segment_with_legitimate_non_ascii_is_left_unchanged_in_error() {
         let base = TempDir::new().unwrap();
-        let err = resolve_confined_path(base.path(), "café/menu_日本語", Path::new(""), None)
+        let err = walk_path(base.path(), "café/menu_日本語", Path::new(""))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("café/menu_日本語"));
@@ -1448,7 +1823,7 @@ mod tests {
     #[tokio::test]
     async fn segment_with_zwj_is_debug_escaped_in_error() {
         let base = TempDir::new().unwrap();
-        let err = resolve_confined_path(base.path(), "a/b\u{200D}c", Path::new(""), None)
+        let err = walk_path(base.path(), "a/b\u{200D}c", Path::new(""))
             .await
             .unwrap_err();
         let message = err.to_string();
@@ -1462,7 +1837,7 @@ mod tests {
     #[tokio::test]
     async fn segment_with_path_separator_is_rejected() {
         let base = TempDir::new().unwrap();
-        let err = resolve_confined_path(base.path(), "a/b", Path::new(""), None)
+        let err = walk_path(base.path(), "a/b", Path::new(""))
             .await
             .unwrap_err();
         assert_matches!(err, ConfinementError::InvalidSegment { .. });
@@ -1475,7 +1850,7 @@ mod tests {
         let outside = TempDir::new().unwrap();
         std::os::unix::fs::symlink(outside.path(), base.path().join("my-server")).unwrap();
 
-        let err = resolve_confined_path(base.path(), "my-server", Path::new(""), None)
+        let err = walk_path(base.path(), "my-server", Path::new(""))
             .await
             .unwrap_err();
         assert_matches!(err, ConfinementError::SegmentIsSymlink { .. });
@@ -1491,7 +1866,7 @@ mod tests {
         std::os::unix::fs::symlink(base.path().join("server-a"), base.path().join("server-b"))
             .unwrap();
 
-        let err = resolve_confined_path(base.path(), "server-b", Path::new(""), None)
+        let err = walk_path(base.path(), "server-b", Path::new(""))
             .await
             .unwrap_err();
         assert_matches!(err, ConfinementError::SegmentIsSymlink { .. });
@@ -1505,7 +1880,7 @@ mod tests {
             .await
             .unwrap();
 
-        let err = resolve_confined_path(base.path(), "my-server", Path::new(""), None)
+        let err = walk_path(base.path(), "my-server", Path::new(""))
             .await
             .unwrap_err();
         assert_matches!(err, ConfinementError::NotADirectory { .. });
@@ -1520,7 +1895,7 @@ mod tests {
         tokio::fs::create_dir_all(&server_dir).await.unwrap();
         std::os::unix::fs::symlink(outside.path(), server_dir.join("escape")).unwrap();
 
-        let err = resolve_confined_path(base.path(), "my-server", Path::new("escape/custom"), None)
+        let err = walk_path(base.path(), "my-server", Path::new("escape/custom"))
             .await
             .unwrap_err();
         assert_matches!(err, ConfinementError::Escape { .. });
@@ -1536,14 +1911,9 @@ mod tests {
             .await
             .unwrap();
 
-        let err = resolve_confined_path(
-            base.path(),
-            "my-server",
-            Path::new("not-a-dir/custom"),
-            None,
-        )
-        .await
-        .unwrap_err();
+        let err = walk_path(base.path(), "my-server", Path::new("not-a-dir/custom"))
+            .await
+            .unwrap_err();
         assert_matches!(err, ConfinementError::NotADirectory { .. });
     }
 
@@ -1555,7 +1925,7 @@ mod tests {
         tokio::fs::create_dir_all(&server_dir).await.unwrap();
         std::os::unix::fs::symlink("a", server_dir.join("a")).unwrap();
 
-        let err = resolve_confined_path(base.path(), "my-server", Path::new("a/custom"), None)
+        let err = walk_path(base.path(), "my-server", Path::new("a/custom"))
             .await
             .unwrap_err();
         assert_matches!(err, ConfinementError::Io(_));
@@ -1563,39 +1933,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn dangling_symlink_at_terminal_is_rejected_under_both_targets() {
-        let base = TempDir::new().unwrap();
-        let outside = TempDir::new().unwrap();
-        let dangling_target = outside.path().join("does-not-exist");
-
-        let server_dir = base.path().join("my-server");
-        tokio::fs::create_dir_all(&server_dir).await.unwrap();
-        std::os::unix::fs::symlink(&dangling_target, server_dir.join("custom")).unwrap();
-
-        let dir_err = resolve_confined_path(
-            base.path(),
-            "my-server",
-            Path::new(""),
-            Some(ConfinementTarget::Directory(OsStr::new("custom"))),
-        )
-        .await
-        .unwrap_err();
-        assert_matches!(dir_err, ConfinementError::Escape { .. });
-
-        let file_err = resolve_confined_path(
-            base.path(),
-            "my-server",
-            Path::new(""),
-            Some(ConfinementTarget::File(OsStr::new("custom"))),
-        )
-        .await
-        .unwrap_err();
-        assert_matches!(file_err, ConfinementError::Escape { .. });
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn symlink_to_existing_outside_file_at_terminal_is_rejected_under_both_targets() {
+    async fn a_link_at_the_file_name_is_rejected_dangling_or_not() {
         let base = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let outside_file = outside.path().join("real");
@@ -1603,64 +1941,112 @@ mod tests {
 
         let server_dir = base.path().join("my-server");
         tokio::fs::create_dir_all(&server_dir).await.unwrap();
-        std::os::unix::fs::symlink(&outside_file, server_dir.join("custom")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, server_dir.join("existing")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("missing"), server_dir.join("dangling"))
+            .unwrap();
 
-        let dir_err = resolve_confined_path(
-            base.path(),
-            "my-server",
-            Path::new(""),
-            Some(ConfinementTarget::Directory(OsStr::new("custom"))),
-        )
-        .await
-        .unwrap_err();
-        assert_matches!(dir_err, ConfinementError::Escape { .. });
+        for name in ["existing", "dangling"] {
+            let err = file_path(base.path(), "my-server", "", name)
+                .await
+                .unwrap_err();
+            assert_matches!(err, ConfinementError::Escape { .. }, "{name}");
+        }
+    }
 
-        let file_err = resolve_confined_path(
-            base.path(),
-            "my-server",
-            Path::new(""),
-            Some(ConfinementTarget::File(OsStr::new("custom"))),
-        )
-        .await
-        .unwrap_err();
-        assert_matches!(file_err, ConfinementError::Escape { .. });
+    #[tokio::test]
+    async fn a_directory_at_the_file_name_is_the_wrong_kind() {
+        let base = TempDir::new().unwrap();
+        tokio::fs::create_dir_all(base.path().join("my-server/custom"))
+            .await
+            .unwrap();
+
+        let err = file_path(base.path(), "my-server", "", "custom")
+            .await
+            .unwrap_err();
+
+        assert_matches!(err, ConfinementError::WrongTargetKind { .. });
     }
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn terminal_exists_as_the_other_kind_under_both_targets() {
+    async fn segment_target_refuses_a_link_and_a_file() {
         let base = TempDir::new().unwrap();
-        let server_dir = base.path().join("my-server");
-        tokio::fs::create_dir_all(&server_dir).await.unwrap();
-        tokio::fs::write(server_dir.join("custom"), "oops")
-            .await
-            .unwrap();
+        std::fs::write(base.path().join("file"), "").unwrap();
+        std::os::unix::fs::symlink("missing", base.path().join("link")).unwrap();
 
-        // A regular file where a directory was expected.
-        let dir_err = resolve_confined_path(
-            base.path(),
-            "my-server",
-            Path::new(""),
-            Some(ConfinementTarget::Directory(OsStr::new("custom"))),
-        )
-        .await
-        .unwrap_err();
-        assert_matches!(dir_err, ConfinementError::WrongTargetKind { .. });
+        assert_matches!(
+            resolve_confined_segment(base.path(), "link").await,
+            Err(ConfinementError::SegmentIsSymlink { .. })
+        );
+        assert_matches!(
+            resolve_confined_segment(base.path(), "file").await,
+            Err(ConfinementError::NotADirectory { .. })
+        );
+        assert_matches!(
+            resolve_confined_segment(base.path(), "a/b").await,
+            Err(ConfinementError::InvalidSegment { .. })
+        );
+    }
 
-        // A directory where a file was expected.
-        let other_server_dir = base.path().join("other-server");
-        tokio::fs::create_dir_all(other_server_dir.join("custom"))
-            .await
-            .unwrap();
-        let file_err = resolve_confined_path(
-            base.path(),
-            "other-server",
-            Path::new(""),
-            Some(ConfinementTarget::File(OsStr::new("custom"))),
-        )
-        .await
-        .unwrap_err();
-        assert_matches!(file_err, ConfinementError::WrongTargetKind { .. });
+    #[test]
+    fn a_target_without_a_file_name_is_refused() {
+        for path in ["..", "/", ""] {
+            let error = FileTarget::at(Path::new(path)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_target_spelled_as_a_directory_is_refused() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("file"), "kept").unwrap();
+        std::fs::create_dir(dir.path().join("dir")).unwrap();
+
+        for name in ["file", "dir", "missing"] {
+            for suffix in ["/", "//", "/.", "/./"] {
+                let path = format!("{}/{name}{suffix}", dir.path().display());
+                let error = FileTarget::at(Path::new(&path)).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_target_spelled_as_a_directory_accepts_only_a_directory_or_nothing() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("file"), "kept").unwrap();
+        std::fs::create_dir(dir.path().join("dir")).unwrap();
+
+        for suffix in ["/", "//", "/.", "/./"] {
+            let spelled = |name: &str| format!("{}/{name}{suffix}", dir.path().display());
+            for name in ["dir", "missing"] {
+                let target = DirTarget::at(Path::new(&spelled(name))).unwrap();
+                assert_eq!(target.name().as_os_str(), name);
+            }
+            let error = DirTarget::at(Path::new(&spelled("file"))).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory, "{suffix}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_target_spelled_as_a_directory_refuses_a_link() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+
+        let path = format!("{}/link/", dir.path().display());
+        let error = DirTarget::at(Path::new(&path)).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    fn a_bare_name_is_held_in_the_current_directory_and_keeps_its_spelling() {
+        let target = DirTarget::at(Path::new("out")).unwrap();
+
+        assert_eq!(target.path(), Path::new("out"));
+        assert_eq!(target.dir().path(), Path::new("."));
     }
 
     /// Issue #491: two callers racing to resolve the same not-yet-existing segment directory
@@ -1672,12 +2058,10 @@ mod tests {
         let base_a = base.path().to_path_buf();
         let base_b = base_a.clone();
 
-        let task_a = tokio::spawn(async move {
-            resolve_confined_path(&base_a, "my-server", Path::new(""), None).await
-        });
-        let task_b = tokio::spawn(async move {
-            resolve_confined_path(&base_b, "my-server", Path::new(""), None).await
-        });
+        let task_a =
+            tokio::spawn(async move { walk_path(&base_a, "my-server", Path::new("")).await });
+        let task_b =
+            tokio::spawn(async move { walk_path(&base_b, "my-server", Path::new("")).await });
 
         let (a, b) = tokio::join!(task_a, task_b);
         assert_eq!(a.unwrap().unwrap(), b.unwrap().unwrap());
@@ -1693,12 +2077,10 @@ mod tests {
         let base_a = base.path().to_path_buf();
         let base_b = base_a.clone();
 
-        let task_a = tokio::spawn(async move {
-            resolve_confined_path(&base_a, "my-server", Path::new("nested"), None).await
-        });
-        let task_b = tokio::spawn(async move {
-            resolve_confined_path(&base_b, "my-server", Path::new("nested"), None).await
-        });
+        let task_a =
+            tokio::spawn(async move { walk_path(&base_a, "my-server", Path::new("nested")).await });
+        let task_b =
+            tokio::spawn(async move { walk_path(&base_b, "my-server", Path::new("nested")).await });
 
         let (a, b) = tokio::join!(task_a, task_b);
         assert_eq!(a.unwrap().unwrap(), b.unwrap().unwrap());
@@ -1772,9 +2154,8 @@ mod tests {
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new");
     }
 
-    /// Issue #496: a symlink planted at the confined path after `resolve_confined_path`'s own
-    /// `ConfinementTarget::File` check (which deliberately leaves the terminal component
-    /// uncreated) must not be followed by the write that lands there.
+    /// Issue #496: a symlink planted at the confined path after a confinement check (which leaves
+    /// the file uncreated) must not be followed by the write that lands there.
     #[tokio::test]
     #[cfg(unix)]
     async fn write_confined_file_rejects_a_symlink_planted_at_the_target() {
@@ -1803,10 +2184,7 @@ mod tests {
         let base = TempDir::new().unwrap();
         let path = base.path().canonicalize().unwrap().join("segment");
         std::fs::create_dir(&path).unwrap();
-        let held = Position {
-            dir: DirHandle::open(&path).unwrap(),
-            path: path.clone(),
-        };
+        let held = HeldDir::follow(&path).unwrap();
         std::fs::rename(&path, path.with_file_name("moved")).unwrap();
         std::fs::create_dir_all(path.join("real")).unwrap();
         std::os::unix::fs::symlink("real", path.join("link")).unwrap();
@@ -1816,28 +2194,11 @@ mod tests {
         assert_matches!(outcome, Err(ConfinementError::Escape { .. }));
     }
 
-    /// Where a handle is only a path, an existing directory is confirmed by all of its path.
-    #[cfg(unix)]
-    #[test]
-    fn check_resolves_inside_follows_every_component() {
-        let base = TempDir::new().unwrap();
-        let root = base.path().canonicalize().unwrap();
-        let segment = root.join("segment");
-        std::fs::create_dir_all(segment.join("real/child")).unwrap();
-        std::fs::create_dir_all(root.join("other/child")).unwrap();
-        std::os::unix::fs::symlink(root.join("other"), segment.join("link")).unwrap();
-
-        check_resolves_inside(&segment.join("real/child"), &segment).unwrap();
-        let outcome = check_resolves_inside(&segment.join("link/child"), &segment);
-
-        assert_matches!(outcome, Err(ConfinementError::Escape { .. }));
-    }
-
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_root_relative_intermediate_cannot_escape_base() {
         let base = TempDir::new().unwrap();
-        let err = resolve_confined_path(base.path(), "my-server", Path::new(r"\pwn\evil"), None)
+        let err = walk_path(base.path(), "my-server", Path::new(r"\pwn\evil"))
             .await
             .unwrap_err();
         assert_matches!(err, ConfinementError::Escape { .. });

@@ -4,11 +4,9 @@ package: McpExec
 # of kernel calls or reach `AlreadyExists`; the tick map in specs/formal/spec.md is reviewed
 # instead. No theorem about the walk applies to Windows.
 #
-# Who discharges CONF-001's hypothesis that a target name is one plain component:
-#   mcp-skill/src/output_path.rs  resolve_skill_output_path  relative_target (CONF-002)
-#   mcp-skill/src/scripts.rs      save                       RecipeName, file_name_of (CONF-002)
-#   mcp-server/src/output_dir.rs  resolve_output_dir         no target
-#   mcp-cli/src/commands/skill.rs resolve_default_output_path  no target
+# CONF-001, CONF-003 and CONF-004 take a target name as `EntryName`, a subtype: no hypothesis is left
+# for a caller. `#918` (a segment spelled in another case) is outside the model and covered by a Rust
+# test only. PROV-003 takes masked texts: the masking rules of masking.rs are outside the model.
 requirements:
   CONF-001:
     source: specs/formal/spec.md
@@ -24,8 +22,8 @@ requirements:
     source: specs/formal/spec.md
     kind: policy
     target: L2
-    modules: [crates/mcp-skill/src/output_path.rs, crates/mcp-skill/src/scripts.rs, crates/mcp-server/src/output_dir.rs, crates/mcp-core/src/path.rs]
-    oracle_ops: [relative_target, relative_subpath, script_file_name]
+    modules: [crates/mcp-skill/src/output_path.rs, crates/mcp-skill/src/scripts.rs, crates/mcp-server/src/output_dir.rs, crates/mcp-core/src/path.rs, crates/mcp-core/src/confinement.rs]
+    oracle_ops: [relative_target, relative_subpath, script_file_name, entry_name]
     statements:
       - prop: McpExec.Spec.relativeTargetSimple
         theorem: McpExec.Proofs.relativeTargetSimple
@@ -59,15 +57,33 @@ requirements:
     modules: [crates/mcp-core/src/confinement.rs, crates/mcp-core/src/confinement/dir_handle.rs, crates/mcp-files/src/filesystem.rs]
     oracle_ops: [open_write]
     statements:
-      - prop: McpExec.Spec.writeLandsInHeldDir
-        theorem: McpExec.Proofs.writeLandsInHeldDir
+      - prop: McpExec.Spec.writeStaysAtName
+        theorem: McpExec.Proofs.writeStaysAtName
       - prop: McpExec.Spec.writeRefusesTerminalLink
         theorem: McpExec.Proofs.writeRefusesTerminalLink
-      - prop: McpExec.Spec.residualParentSwap
-        theorem: McpExec.Proofs.residualParentSwap
+      - prop: McpExec.Spec.writeLandsInHeldDir
+        theorem: McpExec.Proofs.writeLandsInHeldDir
+      - prop: McpExec.Spec.residualHeldDirMovedOutWrite
+        theorem: McpExec.Proofs.residualHeldDirMovedOutWrite
       - prop: McpExec.Spec.residualHardlink
         theorem: McpExec.Proofs.residualHardlink
-    witnesses: [McpExec.Spec.writeLandsInHeldDir_witness, McpExec.Spec.writeRefusesTerminalLink_witness]
+    witnesses: [McpExec.Spec.writeStaysAtName_witness, McpExec.Spec.writeRefusesTerminalLink_witness, McpExec.Spec.writeLandsInHeldDir_witness]
+  CONF-005:
+    source: specs/formal/spec.md
+    kind: invariant
+    target: L2
+    modules: [crates/mcp-core/src/confinement.rs]
+    oracle_ops: [resolve_existing]
+    statements:
+      - prop: McpExec.Spec.existingWithoutLookup
+        theorem: McpExec.Proofs.existingWithoutLookup
+      - prop: McpExec.Spec.existingMissing
+        theorem: McpExec.Proofs.existingMissing
+      - prop: McpExec.Spec.existingResolved
+        theorem: McpExec.Proofs.existingResolved
+      - prop: McpExec.Spec.existingCreatesNothing
+        theorem: McpExec.Proofs.existingCreatesNothing
+    witnesses: [McpExec.Spec.existing_witness]
   PROV-001:
     source: specs/formal/spec.md
     kind: algorithm
@@ -100,6 +116,22 @@ requirements:
       - prop: McpExec.Spec.stdioValuesIgnored
         theorem: McpExec.Proofs.stdioValuesIgnored
     witnesses: [McpExec.Spec.fingerprintExact_witness, McpExec.Spec.fingerprintCorollaries_witness]
+  PROV-003:
+    source: specs/formal/spec.md
+    kind: algorithm
+    target: L2
+    modules: [crates/mcp-core/src/provenance.rs, crates/mcp-core/src/masking.rs, crates/mcp-core/src/server_config.rs]
+    oracle_ops: [definition_projection]
+    statements:
+      - prop: McpExec.Spec.definitionPreimageExact
+        theorem: McpExec.Proofs.definitionPreimageExact
+      - prop: McpExec.Spec.definitionExact
+        theorem: McpExec.Proofs.definitionExact
+      - prop: McpExec.Spec.definitionStdioExact
+        theorem: McpExec.Proofs.definitionStdioExact
+      - prop: McpExec.Spec.definitionUrlExact
+        theorem: McpExec.Proofs.definitionUrlExact
+    witnesses: [McpExec.Spec.definition_witness]
   ENV-001:
     source: specs/formal/spec.md
     kind: policy

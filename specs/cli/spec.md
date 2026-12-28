@@ -631,9 +631,9 @@ cannot perform itself, so `run` resolves it separately.
 own flag, evaluated with the operator's own filesystem permissions —
 confining it further would not defend against anything a symlink swapped
 in by a racing local process could not already do); the default path is
-resolved via `resolve_default_output_path(skills_dir, server)`, which
+resolved via `resolve_default_skill_dir(skills_dir, server)`, which
 confines and creates the `{server}/` segment directory through
-`mcp_execution_core::resolve_confined_path`, **rejecting it outright if it
+`mcp_execution_core::resolve_confined_dir`, which holds it, **rejecting it outright if it
 already exists as a symlink**, mirroring `mcp-server`'s `save_skill`
 default-path confinement. `SKILL.md` is rendered **before** this resolution
 (`render_skill_md(context, catalog)`), so a server id or skill name holding
@@ -643,7 +643,10 @@ created *before* the `--overwrite` check, so a refused (existing file, no
 `--overwrite`) or later failed run can leave an empty `{server}/` directory
 behind — the same side effect `save_skill`'s own default-path resolution has.
 A custom `--output` path's parent directory is created only *after* the
-`--overwrite` gate.
+`--overwrite` gate; the path then becomes a `FileTarget::at`, which holds that
+parent. The command reports the path as the user spelled it. An `--output`
+ending in a path separator or `/.` is refused, so it never stands for a file of
+that name.
 
 **`--catalog at-load` and the `catalog` command (#615).** `--catalog at-load`
 renders `CatalogInsertion::AtLoad` ([[../skill/spec]] §6), whose load-time line
@@ -671,17 +674,16 @@ runs `catalog --server=<id>`; it needs `mcp-execution-cli` on the host's `PATH`.
   a bound on the body) = 15,904 bytes; a longer file is cut at the last newline
   of the bytes read, before strict UTF-8 decoding, and entries are kept whole.
 
-`write_skill_md` writes `SKILL.md` atomically (write-temp-file then
-`rename`). The temp file (`{output}.tmp`, a predictable path) is written
-through `mcp_execution_core::write_confined_file`, which opens it with
-`O_NOFOLLOW` on Unix, so a symlink pre-planted there is rejected instead of
-followed (issue #501/#509) — the same primitive `save_skill` uses for the
-equivalent race on its own write step (issue #496). The final
-`std::fs::rename` needs no equivalent guard: it replaces whatever directory
-entry sits at the final `SKILL.md` path rather than following it, so a
-pre-existing symlink there (e.g. a dotfiles setup symlinking `SKILL.md`
-into a repo) is safely replaced rather than followed or rejected, on both
-the default and a custom `--output` path.
+`write_skill_md(rendered, &HeldDir, &EntryName)` writes `SKILL.md` atomically
+through the held directory (#912): the temp file `SKILL.md.tmp` (the name of the
+output plus `.tmp`) is opened with `HeldDir::open_write`, which refuses a symlink
+pre-planted there on Unix (#501/#509) and keeps the file mode the umask gives,
+and `HeldDir::rename` puts it in place. The rename replaces whatever entry sits
+at the final name and never follows it, so a symlinked `SKILL.md` (e.g. a
+dotfiles setup) is replaced, on both the default and a custom `--output` path.
+The default path is therefore resolved with `resolve_confined_dir`, not
+`resolve_confined_file`, which would refuse that link. Exchanging the directory
+for a link after it was opened does not redirect either step.
 
 The resolved path is kept separate from `GenerateSkillResult` rather than
 written back into its `default_output_path_hint` field: that field is
@@ -898,7 +900,7 @@ concept there).
 walk is confined to `~/.claude/servers/` by rejecting symlinked entries
 outright rather than resolving and re-checking them, at every recursion
 level — mirroring the guard semantics of
-`mcp_execution_core::confinement::resolve_confined_path` (not reused
+the `mcp_execution_core::confinement` walk (not reused
 directly, since that function creates directories for caller-supplied paths
 and this walk enumerates existing entries and must create nothing):
 - A symlinked server-id entry, or a symlinked intermediate subdirectory at
@@ -927,7 +929,7 @@ surfaced to the user instead of silently ignored. This is a check against
 pre-existing state, not a concurrency guarantee: it does not defend against a
 symlink planted by a racing process between the kind check and the
 subsequent `set_permissions` call (same non-guarantee documented for
-`resolve_confined_path`), nor against a hardlink inside the servers tree
+the confinement walk), nor against a hardlink inside the servers tree
 pointing outside it, which `file_type()` cannot distinguish from a regular
 file — both are accepted as out of scope.
 
@@ -1480,6 +1482,15 @@ The dry-run policy file lives under the config directory instead: `<config base>
 on Windows, an absolute `%APPDATA%` first; when it is unset or relative, `dirs::config_dir()`. It mirrors the state root
 handling for the same reason: the known-folder API ignores the environment, so the policy path could not be redirected in
 tests. A missing config base is an error, never a silent temp-dir fallback.
+
+**The whole chain is private (#925).** Every runner directory is created with
+`state_dir::ensure_private_dir_below(root, dir)`, so a root or a level that is a
+symlink fails the operation and every level is `0700` on Unix. `run` ensures the
+root right after `RuntimeDirs::resolve()`, before anything is pruned, and fails
+there: with a symlinked state root nothing behind the link is written or
+deleted. `prune_runs` refuses a `runs` entry that is a link and does nothing
+when it is missing; no directory is pruned before this check. Journal, spill and
+probe use the same function.
 
 ### Journal (#572, `runtime/journal.rs`)
 

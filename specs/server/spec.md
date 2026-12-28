@@ -311,10 +311,11 @@ cannot be resolved is logged at `warn` and does not fail the call.
 3. `generate_and_export` runs the rest of the pipeline against the now-owned
    `pending`, **borrowed** (not consumed) so the caller can hand it back on failure:
    resolves and confines the output directory `{server_id}/` fresh, right here — not from any value cached
-   on the session — via `output_dir::resolve_output_dir` (see [[#Output directory
+   on the session — via `output_dir::resolve_output_dir`, which returns a `DirTarget` (#912) (see [[#Output directory
    resolution]]); `PackageGenerator::generate_with_categories` →
    `FilesBuilder::from_generated_code(code, "/")` → `vfs.file_count()` captured;
-   exports inside `spawn_blocking`, holding a **per-`output_dir`** lock for the
+   exports with `FileSystem::export_to_target` inside `spawn_blocking`, holding a **per-`output_dir`** lock
+   (keyed by `target.path()`) for the
    duration (see [[#Per-resource locking]]). The export uses `ReplacePolicy::GeneratedPackageOnly`
    ([[../files/spec]], #789): an existing `{server_id}/` that is neither empty nor a generated package is left
    untouched and the call fails with `invalid_params`, saying to move or remove it; every other export failure is
@@ -490,14 +491,15 @@ content, a load-time command (`LoadTimeCommand`), a frontmatter delimiter that i
 not an exact `---` line or any other `---` in the block
 (`AmbiguousFrontmatterDelimiter`), and a top-level frontmatter key that changes
 what a host may do, a merge key or a key that cannot be compared as text
-(`RestrictedFrontmatterKey`). Argument placeholders and `@` mentions are
+(`RestrictedFrontmatterKey`). An `output_path` of more than 16 components or 512 bytes is `invalid_params`
+(`OutputPathError::TooLong`, [[../skill/spec]] §8), refused before anything is created. Argument placeholders and `@` mentions are
 accepted: a saved skill may contain host references written by its author, and
 they keep their host meaning. Rejects overwriting an existing
 file unless `overwrite: true`. Observes cancellation at two checkpoints
 only (`ct.is_cancelled()`, issue #404): S1 before `server_id`/content
 validation and `resolve_skill_output_path`; S2 immediately before the
-`write_confined_file` call. It deliberately never races the write itself:
-`write_confined_file` on the blocking-pool cannot actually be interrupted
+`FileTarget::write` call. It deliberately never races the write itself:
+`FileTarget::write` on the blocking-pool cannot actually be interrupted
 once queued — racing it against `ct.cancelled()` would make the response
 lie (telling a cancelled client the write never happened while it still
 lands on disk moments later), which is worse than not attempting
@@ -507,18 +509,12 @@ synchronous parse cost — `extract_skill_metadata`'s own
 bounded regardless of overall content size, since YAML parsing isn't
 linear-time on pathological input.
 
-The write itself goes through `mcp_execution_core::write_confined_file` rather than a plain
-`tokio::fs::write` (issue #496): `resolve_skill_output_path` deliberately checks but never
-creates the terminal path component (see [[../skill/spec#8. `resolve_skill_output_path` — Path
-Confinement]]), so a symlink planted at `output_path` between that check and the write would
-otherwise be followed, redirecting the write outside `~/.claude/skills/{server_id}/`.
-`write_confined_file` closes that gap for `output_path` itself, on Unix, by opening with
-`O_NOFOLLOW` in the same syscall that creates/truncates the file, inside a single `spawn_blocking`
-call so a
-client disconnect mid-write can't leave a truncated file behind — it does not defend against a
-symlink swapped in for `{server_id}/` itself after the check, or a hardlink at `output_path`; see
-[[../core/spec#`confinement` module (`src/confinement.rs`)]] for the full guarantee and its
-documented residual.
+The write itself goes through `FileTarget::write` (#496, #912): `resolve_skill_output_path` returns the held directory
+and the name, the existence check for `overwrite` is `HeldDir::entry` (which does not follow a link), and the file is
+opened in that directory with `O_NOFOLLOW` on Unix. A link at the name is refused, and exchanging
+`~/.claude/skills/{server_id}/` for a link after the check does not redirect the write. A hard link at the name is
+written through; see [[../core/spec#`confinement` module (`src/confinement.rs`)]] for the full guarantee and its
+residuals. The reported path is taken before the write consumes the target.
 
 ## 4. State Management (`StateManager`)
 
@@ -585,17 +581,18 @@ astronomically unlikely edge case.
 
 One lock table, `exports: HashMap<PathBuf, Arc<Mutex<()>>>`: an export for one
 `output_dir` never blocks a different one; holding the per-target lock
-across `FileSystem::export_to_filesystem` serializes two concurrent
-`save_categorized_tools` calls targeting the **same** `output_dir`,
-narrowing (though not eliminating across 3+ overlapping calls) the
-data-loss race `mcp-files`'s own age-gated artifact sweep is the final
-backstop against.
+across `FileSystem::export_to_target` serializes all `save_categorized_tools`
+calls of one process targeting the **same** `output_dir` (issues #169, #913).
 
-The table uses **identity-checked eviction** (`Arc::ptr_eq`) after use —
 `output_dir` follows the caller-supplied `server_id`, so without eviction the map
-grows unboundedly; an unconditional `remove` keyed by value alone is a
-TOCTOU bug (it could evict a fresh handle a *third*, concurrent caller
-already inserted after a *second* caller's own eviction).
+grows unboundedly. A call gives its handle back to `evict_export_lock`, which
+drops it under the map lock and removes the entry only when no other call holds
+one. Removing an entry that a waiting call still holds would give a later call a
+fresh lock and let it export beside that one.
+
+Limit: the lock is per process. Two processes exporting one target (two servers,
+or a server and CLI `generate`) are not serialized and one of them can fail; see
+[[../files/spec#Non-goals / accepted gaps]].
 
 Introspection takes no lock (#611): `Introspector` is a unit struct and `discover_server` takes `&self`, so
 `discover_with_cancellation` builds a local `Introspector::new()` per call. Concurrent `introspect_server` calls for the
@@ -612,14 +609,16 @@ structured fields) but not log message text.
 
 ## 6. Output Directory Resolution (`output_dir.rs`)
 
-Shares `mcp_execution_core::resolve_confined_path` with `mcp-skill`'s `resolve_skill_output_path` (#395; see
+Uses `mcp_execution_core::resolve_confined_segment` (#395, #912; see
 [[../core/spec#`confinement` module (`src/confinement.rs`)]]).
 
-- `resolve_output_dir(base_dir, server_id)` returns `base_dir/server_id`. It validates `server_id` with
-  `ServerSlug::new`, creates `base_dir` and the server's directory when missing, and rejects a server directory that
-  is a symlink or not a directory. No subdirectory can be chosen (#799). `ConfinementError` maps onto
-  `OutputDirError` via a total `From` impl (see §9); `ConfinementError::WrongTargetKind` becomes
-  `OutputDirError::NotADirectory`, the only renamed variant.
+- `resolve_output_dir(base_dir, server_id)` returns a `DirTarget` for `base_dir/server_id`. It validates `server_id`
+  with `ServerSlug::new`, creates `base_dir` when missing, holds it, and rejects a server entry that is a symlink or
+  not a directory. It does not create the server's directory: the export publishes it, so a failed first export leaves
+  no empty directory. No subdirectory can be chosen (#799). `ConfinementError` maps onto `OutputDirError` via a total
+  `From` impl (see §9).
+- The `output_dir` that `save_categorized_tools` reports is `DirTarget::path()`: the server id under the configured base
+  path as spelled, not canonicalized.
 - It is called **only from `save_categorized_tools`**, as the first step of the post-consume pipeline (step 3 in
   [[#save_categorized_tools]]), not at `introspect_server` time: a cached result would leave a symlink planted during
   the session's lifetime unchecked, and an `introspect_server` call alone creates no directory. A failure there
@@ -782,9 +781,14 @@ Directives with a span or field part are not exempt.
 The levels of the table hold outside the targets capped above: `rmcp::service` emits only errors unless a directive names
 it (#909). The cap is level-based, not a content filter: an event it lets through is not sanitized.
 
-**A failed `tools/call` is not logged.** The only line for an error reply, such as that of an unknown tool, was `rmcp`'s
-`WARN rmcp::service: response error`, which the cap drops; the client still receives the error.
-`RUST_LOG=info,rmcp::service=warn` shows the line. A bounded log line of the server's own is #927.
+**A failed `tools/call` is logged by the server itself (#927).** `call_tool` is written by hand in the
+`#[tool_handler]` impl with the body the macro would generate. A failed call, whether it is an `Err` or a result with
+`isError: true` (such as arguments that do not deserialize), emits exactly one `warn` event `tool call failed` with `tool` and
+either `code` (an `Err`) or `reason = "error result"` (`isError: true`). The text of the error or of the reply is never logged: it can hold
+what the caller or the upstream server sent. The tool name goes through `sanitize_untrusted_text` with
+`MAX_UNTRUSTED_FIELD_LEN`, so the line is bounded and holds no control characters. This includes a call of an unknown
+tool. A successful call emits nothing. `rmcp`'s own `WARN rmcp::service: response error` stays dropped by the cap; the
+client receives the error.
 
 `log_filter` is a pure function (not env-mutating), so it is unit-tested directly with a scoped
 subscriber rather than by setting `RUST_LOG` in-process (parallel test threads share one process).
@@ -831,14 +835,14 @@ environment's fault — I/O failure, task join error, serialization failure).
   stale_skill, MAX_TOOL_FILES}` (`extract_skill_metadata` also reads the frontmatter of the served skill, §3), `mcp-core::{ServerConfig, ServerId,
   sanitize_path_for_error, ServerSlug, ServerIdSlugError,
   untrusted::*, confinement::{ConfinementError,
-  resolve_confined_path, resolve_confined_existing}}` (the `confinement::*`
-  items: `resolve_confined_path` since #395 by `output_dir::resolve_output_dir`;
+  resolve_confined_segment, resolve_confined_existing}}` (the `confinement::*`
+  items: `resolve_confined_segment` by `output_dir::resolve_output_dir`;
   `resolve_confined_existing` since #486 by `resolve_list_base_dir`, which also
   reuses `output_dir.rs`'s `relative_subpath` — see §6).
   The three tool handlers that take a `server_id` (`introspect_server`, `generate_skill`, `save_skill`) receive a
   `ServerSlug` from deserialization (#677), converted to `ServerId` where a `ServerConfig` or pending generation
   needs one; `output_dir::resolve_output_dir` (workspace-internal, takes `&str`) builds a `ServerSlug` before
-  delegating the filesystem walk to `resolve_confined_path`.
+  delegating the filesystem walk to `resolve_confined_segment`.
 - **Schema drift guards**: `service.rs`'s own tests assert the `schemars`-
   derived schema for `CategorizedTool`/`SaveCategorizedToolsParams`/
   `IntrospectServerParams` matches the real runtime constants
@@ -886,7 +890,7 @@ what belongs to the tool handlers.
 and Claude composes the file from it (workflow documented at `crates/mcp-server/src/service.rs:902-907`, handler at `:917`). `save_skill` then checks only the
 content size (`service.rs:1097`), a leading `---` (`:1109`) and that the frontmatter parses
 (`extract_skill_metadata`, `:1117`), whose `name` bound is 200 characters; it resolves the confined path
-(`:1122`) and writes with `write_confined_file` (`:1181`). Nothing compares the frontmatter `name` with the
+and writes with `FileTarget::write`. Nothing compares the frontmatter `name` with the
 directory the file lands in or bounds `description`, and the same `validate_skill_name` bound is the only check
 on the `skill_name` argument of `generate_skill` (`:998`). On this path the content is model-composed, so the
 rules of the skill block have to hold for what `save_skill` writes.
@@ -904,7 +908,7 @@ rules of the skill block have to hold for what `save_skill` writes.
 **Constraints.**
 
 - [[../constitution#V. Security]]: errors derived from submitted content follow the no-source-echo rule; the
-  write stays on `write_confined_file`, and the S1/S2 cancellation checkpoints stay as they are, the write is
+  write stays on `FileTarget::write`, and the S1/S2 cancellation checkpoints stay as they are, the write is
   never raced (§3, `save_skill`).
 - The 100 KiB content bound and the 8 KiB frontmatter bound stay; the new checks run after the cheap checks and
   before the write.

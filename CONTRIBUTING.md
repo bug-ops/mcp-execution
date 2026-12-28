@@ -410,6 +410,14 @@ mise run formal         # all three
 
 The gate scripts are not part of this repository: `formal:fetch-gate` fetches them from [`bug-ops/pjs`](https://github.com/bug-ops/pjs) at a pinned commit, so the gate needs network access.
 
+Dependabot does not update three pins of the formal tooling, so a fix in any of them is not announced. Bump them by hand:
+
+- `.config/mise/tasks/formal/fetch-gate`: `rev`, the `bug-ops/pjs` commit of the gate scripts. It must be on `main` there. CI runs these scripts, so read what changed in `formal/scripts/` since the current commit.
+- `.config/mise/mise.lock`: the versions and checksums of Lean, Python and uv. Check their releases and security advisories, then run `mise lock --bump --platform linux-x64,linux-arm64,macos-arm64`. A newer Lean, or a new Python or uv minor version, needs an edit of `.config/mise/config.toml` first; Lean also needs one of `formal/lean-toolchain`, and Python one of `UV_PYTHON` in `.config/mise/tasks/formal/venv`.
+- `formal/gate-requirements.txt`: the version of `fastyaml-rs`, the YAML parser of the gate, and the hashes of its wheels. Check its releases and advisories on PyPI.
+
+A statement approval is a `statements_approved` file under `formal/events/`. The gate checks that its digest matches the statements, not who wrote it. When a pull request adds one, the reviewer confirms that a maintainer gave that approval.
+
 Pull requests that change a path in `.github/formal-filters.yml` run the `formal-*` CI jobs. Every push to `master` runs them too, so it needs `bug-ops/pjs` to be reachable. A nightly run (`.github/workflows/formal.yml`) uses more differential cases.
 
 ---

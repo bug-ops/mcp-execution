@@ -7,6 +7,7 @@ formal:
   - 'crates/mcp-core/src/command.rs'
   - 'crates/mcp-core/src/confinement.rs'
   - 'crates/mcp-core/src/confinement/**'
+  - 'crates/mcp-core/src/masking.rs'
   - 'crates/mcp-core/src/path.rs'
   - 'crates/mcp-core/src/provenance.rs'
   - 'crates/mcp-core/src/redact.rs'

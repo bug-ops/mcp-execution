@@ -328,6 +328,11 @@ pub struct SignInStore<S>;       // new(dir, secrets), save, load, remove; with_
 #[non_exhaustive] pub enum SignInStoreError { Busy, TooLarge { len, max }, Secret(SecretStoreError), ReadBackMismatch, UnsupportedIndex { version }, Index(io::Error) }
 ```
 
+**Secret memory (#924).** `SecretBytes` zeroizes its buffer on drop. `load` collects the parts into a `SecretBytes`
+preallocated for the count of parts times the part bound, so no reallocation leaves a copy behind, and a part longer
+than the bound counts as missing. `MemorySecretStore` keeps `SecretBytes`. Not covered: the caller's own copy of the
+payload and the internal state of SHA-256.
+
 A `SecretStore` implementation must give back exactly the bytes of the last successful `set`, give `None` for an absent
 part, succeed when it deletes an absent one, and put no secret into its errors. A part is at most 2048 bytes.
 
@@ -366,6 +371,18 @@ key deletes it.
   the unbounded `session_id` at `INFO`, also after a failed deletion. The
   binaries' log cap ([[../core/spec]]) hides it; a library consumer needs the
   directive `rmcp::transport::streamable_http_client=error` in its own filter.
+- A connect that fails after the server assigned a session deletes that session
+  (#926). `CheckedHttpClient` notes the URI, session id, authorization and
+  headers when an `initialize` answer carries a session, in state shared by its
+  clones; a later message of that session replaces the noted headers, so the
+  negotiated `MCP-Protocol-Version` is included once known. On any error of the
+  bounded connect, the note is taken and one `DELETE` is sent with the same
+  bound and logging as above; `delete_session` takes a matching note, so a
+  session is deleted at most once. A failed connect is at most that bound
+  slower, and the error is unchanged. Best effort: an answer that arrives after
+  the connect timed out can still leave a session on the server. Residual: the
+  session of an `initialize` answer that does not decode, or that has another
+  content type, is not noted and so not deleted; the server expires it.
 
 ### Replies that do not decode
 

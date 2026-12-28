@@ -1372,6 +1372,8 @@ pub(crate) async fn connect_http_client(
     let gate = SignInGate::new(server_id, config);
     let client = CheckedHttpClient::new(client).resending(&gate, config);
     let refusals = client.refusals();
+    // Outlives the transport: `rmcp` deletes no session after a handshake that fails (#926).
+    let noted = client.clone();
     let transport = StreamableHttpClientTransport::with_client(
         client,
         StreamableHttpClientTransportConfig::with_uri(url)
@@ -1384,9 +1386,13 @@ pub(crate) async fn connect_http_client(
     // The caller closes the client, which lets the worker delete the session; a dropped client
     // is only cancelled, and the session then expires on the server (#907).
     let handshake = async { ().serve(transport).await.map_err(WithHttpCauses::from) };
-    connect_bounded(server_id, config, handshake)
-        .await
-        .map_err(|error| gate.explain_handshake(error, &refusals))
+    match connect_bounded(server_id, config, handshake).await {
+        Ok(connected) => Ok(connected),
+        Err(error) => {
+            noted.delete_abandoned_session().await;
+            Err(gate.explain_handshake(error, &refusals))
+        }
+    }
 }
 
 /// Whether the caller sets an `Authorization` header.

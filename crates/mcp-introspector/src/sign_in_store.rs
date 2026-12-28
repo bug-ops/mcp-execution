@@ -106,7 +106,23 @@ impl<S: SecretStore> SignInStore<S> {
     ///
     /// # Examples
     ///
-    /// See [`SignInStore`].
+    /// ```
+    /// # #[cfg(feature = "test-fixtures")]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use mcp_execution_introspector::{MemorySecretStore, RecordKey, SecretBytes, SignInStore};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let store = SignInStore::new(dir.path().join("sign-in"), MemorySecretStore::default());
+    /// let key = RecordKey::new(&url::Url::parse("https://example.com/mcp")?);
+    ///
+    /// store.save(&key, &SecretBytes::new(b"first".to_vec()))?;
+    /// store.save(&key, &SecretBytes::new(b"second".to_vec()))?;
+    /// assert_eq!(store.load(&key)?.ok_or("not signed in")?.expose(), b"second");
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "test-fixtures"))]
+    /// # fn main() {}
+    /// ```
     pub fn save(&self, key: &RecordKey, secret: &SecretBytes) -> Result<(), SignInStoreError> {
         let image = SlotImage::of(secret)?;
         let lock = self.lock(key)?;
@@ -129,7 +145,24 @@ impl<S: SecretStore> SignInStore<S> {
     ///
     /// # Examples
     ///
-    /// See [`SignInStore`].
+    /// ```
+    /// # #[cfg(feature = "test-fixtures")]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use mcp_execution_introspector::{MemorySecretStore, RecordKey, SecretBytes, SignInStore};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let store = SignInStore::new(dir.path().join("sign-in"), MemorySecretStore::default());
+    /// let key = RecordKey::new(&url::Url::parse("https://example.com/mcp")?);
+    ///
+    /// assert!(store.load(&key)?.is_none());
+    ///
+    /// store.save(&key, &SecretBytes::new(b"token".to_vec()))?;
+    /// assert_eq!(store.load(&key)?.ok_or("not signed in")?.expose(), b"token");
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "test-fixtures"))]
+    /// # fn main() {}
+    /// ```
     pub fn load(&self, key: &RecordKey) -> Result<Option<SecretBytes>, SignInStoreError> {
         // A concurrent save can move the secret between the two reads of one look.
         for _ in 0..2 {
@@ -151,7 +184,25 @@ impl<S: SecretStore> SignInStore<S> {
     ///
     /// # Examples
     ///
-    /// See [`SignInStore`].
+    /// ```
+    /// # #[cfg(feature = "test-fixtures")]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use mcp_execution_introspector::{MemorySecretStore, RecordKey, SecretBytes, SignInStore};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let store = SignInStore::new(dir.path().join("sign-in"), MemorySecretStore::default());
+    /// let key = RecordKey::new(&url::Url::parse("https://example.com/mcp")?);
+    ///
+    /// store.save(&key, &SecretBytes::new(b"token".to_vec()))?;
+    ///
+    /// store.remove(&key)?;
+    /// store.remove(&key)?;
+    /// assert!(store.load(&key)?.is_none());
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "test-fixtures"))]
+    /// # fn main() {}
+    /// ```
     pub fn remove(&self, key: &RecordKey) -> Result<(), SignInStoreError> {
         let lock = self.lock(key)?;
         self.remove_locked(&lock)

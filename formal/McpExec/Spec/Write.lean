@@ -1,7 +1,8 @@
 import McpExec.Model.Write
 import McpExec.Spec.Confinement
 
-/-! Statement CONF-004: where the write that follows an accepted walk lands. -/
+/-! Statement CONF-004: what opening a name in a held directory for writing does. File content is
+not modelled; the differential test covers it. -/
 
 namespace McpExec.Spec
 
@@ -13,61 +14,76 @@ def Unchanged (fs : Fs) : Ino → List (Name × Ino) → Prop
   | parent, (name, i) :: rest =>
     fs.lookup parent name = some i ∧ fs.isDir i = true ∧ Unchanged fs i rest
 
-/-- CONF-004: if at the open every entry along the parent of the returned path leads to the
-directory the walk held there, the write lands in the directory the walk ended in, at that path
-under `base/segment`. The open may happen in any state, after any walk. -/
+/-- CONF-004, the effect: a successful open changes no entry of any other directory and no other
+entry of the held one, leaves every other existing inode as it was, and opens the inode the name
+leads to afterwards: the one it led to before, or a new one; a regular or a special file. -/
+def writeStaysAtName : Prop :=
+  ∀ (fs after : Fs) (d ino : Ino) (name : EntryName),
+    Unused fs → openWrite fs d name = .ok (ino, after) →
+    (∀ d' name', d' ≠ d ∨ name' ≠ name.val → after.lookup d' name' = fs.lookup d' name') ∧
+    (∀ i, i ≠ d → i < fs.next → after.nodes i = fs.nodes i) ∧
+    after.lookup d name.val = some ino ∧
+    (fs.lookup d name.val = some ino ∨ (fs.lookup d name.val = none ∧ ino = fs.next)) ∧
+    (after.nodes ino = some .file ∨ after.nodes ino = some .special)
+
+/-- CONF-004: a link at the name is refused, whatever else the state holds. -/
+def writeRefusesTerminalLink : Prop :=
+  ∀ (fs : Fs) (d : Ino) (name : EntryName) (target : Bytes),
+    fs.entry d name.val = some (.symlink target) → openWrite fs d name = .error .loop
+
+/-- CONF-004, the place: if at the open every entry from the base down to the held directory still
+leads where the walk went, the opened file is `name` in that directory, under `base/segment`. The
+open may happen in any state, after any walk. -/
 def writeLandsInHeldDir : Prop :=
-  ∀ (adv : Adversary) (hops hops' : Nat) (fs : Fs) (baseIno : Ino) (base : List Name)
-    (segment rel : Bytes) (segName name : Name) (out : Resolved) (w : World) (atOpen after : Fs)
-    (landing : Landing),
-    validSegment segment = some segName → SimpleName name →
-    runWalk adv hops fs baseIno base segment rel (some (.file name)) = (.ok out, w) →
+  ∀ (adv : Adversary) (hops : Nat) (fs : Fs) (baseIno : Ino) (base : List Name)
+    (segment rel : Bytes) (segName : Name) (name : EntryName) (out : Resolved) (w : World)
+    (atOpen after : Fs) (ino : Ino),
+    validSegment segment = some segName →
+    runWalk adv hops fs baseIno base segment rel (some name) = (.ok out, w) →
     Unused atOpen → atOpen.chain rootIno base = some baseIno →
     Unchanged atOpen baseIno out.held →
-    openWrite atOpen hops' out.path = .ok (landing, after) →
-    landing.dir = heldDir baseIno out.held ∧
-      landing.dirs = base ++ out.held.map Prod.fst ∧
-      (base ++ [segName]) <+: landing.dirs ∧ landing.name = name ∧
-      after.lookup landing.dir name = some landing.ino
+    openWrite atOpen (heldDir baseIno out.held) name = .ok (ino, after) →
+    (base ++ [segName]) <+: base ++ out.held.map Prod.fst ∧
+      out.path = base ++ out.held.map Prod.fst ++ [name.val] ∧
+      after.chain rootIno (base ++ out.held.map Prod.fst) = some (heldDir baseIno out.held) ∧
+      after.lookup (heldDir baseIno out.held) name.val = some ino
 
-/-- CONF-004: an open whose last name is a link fails, whatever else the state holds. -/
-def writeRefusesTerminalLink : Prop :=
-  ∀ (fs : Fs) (hops : Nat) (path dirs : List Name) (name : Name) (d : Ino) (target : Bytes),
-    path.getLast? = some name →
-    canonicalize fs hops (path.dropLast.map Component.normal) = .ok (dirs, d) →
-    fs.entry d name = some (.symlink target) →
-    openWrite fs hops path = .error .loop
-
-/-- A new symbolic link to `target` as `name` in directory `d`. -/
-def plantLink (fs : Fs) (d : Ino) (name : Name) (target : Bytes) : Fs :=
-  setEntry { fs.set fs.next (some (.symlink target)) with next := fs.next + 1 } d name (some fs.next)
-
-/-- Residual: the segment directory renamed aside and replaced by a link after the walk is
-followed by the write into a directory the walk did not hold, outside `base/segment`. -/
-def residualParentSwap : Prop :=
+/-- Residual: the held directory renamed out of the segment after the walk takes the write with
+it. -/
+def residualHeldDirMovedOutWrite : Prop :=
   ∃ (hops : Nat) (fs : Fs) (baseIno : Ino) (base : List Name) (segment rel : Bytes)
-    (segName name : Name) (out : Resolved) (w : World) (after : Fs) (landing : Landing)
-    (held : Ino) (aside : Name) (target : Bytes),
-    Start fs base baseIno ∧ validSegment segment = some segName ∧ SimpleName name ∧
-    runWalk quiet hops fs baseIno base segment rel (some (.file name)) = (.ok out, w) ∧
-    w.fs.lookup baseIno segName = some held ∧ w.fs.lookup baseIno aside = none ∧
-    openWrite (plantLink (setEntry (setEntry w.fs baseIno segName none) baseIno aside (some held))
-      baseIno segName target) hops out.path = .ok (landing, after) ∧
-    landing.dir ≠ heldDir baseIno out.held ∧ ¬ (base ++ [segName]) <+: landing.dirs
+    (segName : Name) (name : EntryName) (out : Resolved) (w : World) (moved after : Fs) (ino : Ino)
+    (outside : List Name),
+    Start fs base baseIno ∧ validSegment segment = some segName ∧
+    runWalk quiet hops fs baseIno base segment rel (some name) = (.ok out, w) ∧
+    Renamed w.fs moved ∧
+    openWrite moved (heldDir baseIno out.held) name = .ok (ino, after) ∧
+    after.lookup (heldDir baseIno out.held) name.val = some ino ∧
+    after.chain rootIno outside = some (heldDir baseIno out.held) ∧
+    ¬ (base ++ [segName]) <+: outside ∧
+    ∀ below, after.chain rootIno (base ++ segName :: below) ≠ some (heldDir baseIno out.held)
 
-/-- Residual: a hard link made at the target after the walk is written through, so a file also
-named outside `base/segment` is opened for writing. -/
+/-- Residual: a hard link made at the name after the walk is written through, so a file also named
+outside `base/segment` is opened for writing. -/
 def residualHardlink : Prop :=
   ∃ (hops : Nat) (fs : Fs) (baseIno : Ino) (base : List Name) (segment rel : Bytes)
-    (segName name : Name) (out : Resolved) (w : World) (after : Fs) (landing : Landing)
-    (outside : Ino) (other : Name),
-    Start fs base baseIno ∧ validSegment segment = some segName ∧ SimpleName name ∧
-    runWalk quiet hops fs baseIno base segment rel (some (.file name)) = (.ok out, w) ∧
-    w.fs.lookup outside other = some landing.ino ∧ outside ≠ landing.dir ∧
+    (segName : Name) (name : EntryName) (out : Resolved) (w : World) (after : Fs)
+    (ino outside : Ino) (other : Name),
+    Start fs base baseIno ∧ validSegment segment = some segName ∧
+    runWalk quiet hops fs baseIno base segment rel (some name) = (.ok out, w) ∧
+    w.fs.lookup outside other = some ino ∧ outside ≠ heldDir baseIno out.held ∧
     (∀ below, w.fs.chain rootIno (base ++ segName :: below) ≠ some outside) ∧
-    openWrite (setEntry w.fs (heldDir baseIno out.held) name (some landing.ino)) hops out.path =
-      .ok (landing, after) ∧
-    after.lookup outside other = some landing.ino
+    openWrite (setEntry w.fs (heldDir baseIno out.held) name.val (some ino))
+      (heldDir baseIno out.held) name = .ok (ino, after) ∧
+    after.lookup outside other = some ino
+
+/-! Witnesses. -/
+
+/-- CONF-004, the effect, is not vacuous: opening a free name in the base succeeds. -/
+theorem writeStaysAtName_witness :
+    let fs := fsOf [some (.dir noEntries)]
+    Unused fs ∧ ∃ ino after, openWrite fs 0 ⟨[102], by decide⟩ = .ok (ino, after) :=
+  ⟨fsOf_unused _, _, _, rfl⟩
 
 /-- A directory entry of `/` that is a directory canonicalizes to itself. -/
 theorem canonicalize_child (fs : Fs) (hops : Nat) (name : Name) (i : Ino)
@@ -82,34 +98,22 @@ def addUnrelated : Adversary := fun t fs =>
     fsOf [some (.dir (addEntry (oneEntry [115] 1) [117] 2)), some (.dir noEntries), some .file]
   else fs
 
-/-- CONF-004 is not vacuous: an unrelated entry changes, the walk is accepted, the held chain is
-unchanged and the open succeeds. -/
+/-- CONF-004, the place, is not vacuous: an unrelated entry changes, the walk is accepted, the held
+chain is unchanged and the open succeeds. -/
 theorem writeLandsInHeldDir_witness :
     let fs := fsOf [some (.dir (oneEntry [115] 1)), some (.dir noEntries)]
-    ∃ out w landing after,
-      runWalk addUnrelated 8 fs 0 [] [115] [] (some (.file [102])) = (.ok out, w) ∧
-      SimpleName [102] ∧ Unused w.fs ∧ w.fs.chain rootIno [] = some 0 ∧
-      Unchanged w.fs 0 out.held ∧
-      openWrite w.fs 8 out.path = .ok (landing, after) := by
+    ∃ out w ino after,
+      runWalk addUnrelated 8 fs 0 [] [115] [] (some ⟨[102], by decide⟩) = (.ok out, w) ∧
+      Unused w.fs ∧ w.fs.chain rootIno [] = some 0 ∧ Unchanged w.fs 0 out.held ∧
+      openWrite w.fs (heldDir 0 out.held) ⟨[102], by decide⟩ = .ok (ino, after) := by
   intro fs
-  let changed : Fs :=
-    fsOf [some (.dir (addEntry (oneEntry [115] 1) [117] 2)), some (.dir noEntries), some .file]
-  have resolved : canonicalize changed 8 [.normal [115]] = .ok ([[115]], 1) :=
-    canonicalize_child changed 8 [115] 1 noEntries rfl rfl rfl
-  have opened : openWrite changed 8 [[115], [102]] =
-      .ok (⟨[[115]], 1, [102], 3⟩, changed.create 1 noEntries [102] .file) := by
-    have split : [[115], [102]].dropLast.map Component.normal = [.normal [115]] := rfl
-    simp only [openWrite, split, resolved]
-    rfl
-  refine ⟨⟨[([115], 1)], [[115], [102]]⟩, _, _, _, rfl, by decide, fsOf_unused _, rfl, ?_, opened⟩
+  refine ⟨⟨[([115], 1)], [[115], [102]]⟩, _, _, _, rfl, fsOf_unused _, rfl, ?_, rfl⟩
   exact ⟨rfl, rfl, trivial⟩
 
-/-- CONF-004 is not vacuous: a link at the last name of a path whose parent resolves. -/
+/-- CONF-004, the refusal, is not vacuous: a link at a name of the base. -/
 theorem writeRefusesTerminalLink_witness :
-    let fs := fsOf [some (.dir (oneEntry [102] 1)), some (.symlink [47, 111])]
-    canonicalize fs 8 [] = .ok ([], 0) ∧ fs.entry 0 [102] = some (.symlink [47, 111]) := by
-  intro fs
-  refine ⟨?_, rfl⟩
-  simp [canonicalize, walkPath, cursor, Except.map, rootIno]
+    (fsOf [some (.dir (oneEntry [102] 1)), some (.symlink [47, 111])]).entry 0 [102] =
+      some (.symlink [47, 111]) :=
+  rfl
 
 end McpExec.Spec

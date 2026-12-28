@@ -19,7 +19,7 @@ use serde::Serialize;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
-use super::dirs::{RunId, RuntimeDirs, ensure_private_dir};
+use super::dirs::{RunId, RuntimeDirs};
 use super::exec::ProcessTree;
 use super::path_lookup::find_on_path;
 
@@ -158,8 +158,9 @@ pub async fn detect_alternative_runtime() -> Option<DetectedRuntime> {
 }
 
 async fn probe(candidate: Alternative, program: &Path) -> Result<String> {
-    let dir = RuntimeDirs::resolve()?.root().join("probe");
-    ensure_private_dir(&dir).await?;
+    let dirs = RuntimeDirs::resolve()?;
+    let dir = dirs.root().join("probe");
+    dirs.ensure_private_dir(&dir).await?;
     let script = ProbeFile::create(&dir, candidate.script())?;
 
     let mut command = Command::new(program);

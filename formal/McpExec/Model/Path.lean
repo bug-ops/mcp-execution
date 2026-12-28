@@ -41,6 +41,9 @@ def SimpleName (name : Bytes) : Prop :=
 instance (name : Bytes) : Decidable (SimpleName name) :=
   inferInstanceAs (Decidable (_ ∧ _ ∧ _ ∧ _))
 
+/-- `EntryName`: the name of exactly one child. An unaccepted name is not a value of the type. -/
+abbrev EntryName := { name : Bytes // SimpleName name }
+
 /-- `validate_path_segment`: exactly one `Normal` component. -/
 def validSegment (segment : Bytes) : Option Name :=
   match components segment with

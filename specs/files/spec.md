@@ -22,7 +22,7 @@ related:
 > files, plus a high-performance, **atomic** export to the real filesystem.
 > Depends on `mcp-execution-codegen` (for `GeneratedCode` and its derived
 > resource bounds) and, since #504, `mcp-execution-core` directly (for
-> `confinement::open_confined_write`).
+> `confinement::{DirTarget, HeldDir, open_confined_write}`).
 
 ## 1. Responsibility
 
@@ -69,6 +69,7 @@ impl FileSystem {
     pub fn clear(&mut self);
     pub fn export_to_filesystem(&self, base_path: impl AsRef<Path>) -> Result<()>;
     pub fn export_to_filesystem_with_options(&self, base_path: impl AsRef<Path>, options: &ExportOptions) -> Result<()>;
+    pub fn export_to_target(&self, target: &DirTarget, options: &ExportOptions) -> Result<()>; // #912
     #[cfg(feature = "parallel")]
     pub fn export_to_filesystem_parallel(&self, base_path: impl AsRef<Path>) -> Result<()>;
 }
@@ -126,42 +127,44 @@ single-file "group" swap the shared base directory wholesale in
 
 ## 5. Atomic Export (`export_to_filesystem_with_options`)
 
+`export_to_target` takes a `mcp_execution_core::DirTarget` ([[../core/spec]], #912): a held parent directory and the
+name of the directory to publish. `export_to_filesystem*` keep their signatures: they check that the parent exists (so a
+bare relative name is still `FileNotFound`), build a `DirTarget::at` and run the same implementation. A destination
+ending in a path separator or `/.` is refused when a file or a link is there, and nothing is replaced. The export holds
+the parent, never the target, because the target is renamed. On Windows nobody may hold the target directory or
+anything below it during the call.
+
 1. `check_export_bounds()` — file count ≤ `MAX_EXPORT_FILES`, total content
    bytes ≤ `MAX_EXPORT_BYTES` (CWE-400).
-2. `stage_export(target, confine_to)`:
-   - Confirms `target`'s parent directory exists.
-   - If `options.confine_to` is set (via `ExportOptions::with_confine_to`),
-     canonicalizes both the parent and `confine_to` and rejects the export
-     with `FilesError::PathEscapesBase` unless the canonicalized parent
-     starts with the canonicalized `confine_to` — see
-     [[#Confinement check (`with_confine_to`)]]. A canonicalization failure
-     on either path (missing directory, permission denied) is a plain
-     `FilesError::IoError`, not `PathEscapesBase`, since the confinement
-     check itself never ran.
+2. Stage:
+   - If `options.confine_to` is set, the check of
+     [[#Confinement check (`with_confine_to`)]].
    - Sweeps stale sibling artifacts from a **previous crashed** export of
      the *same* target (`sweep_stale_artifacts`, age-gated — see
      [[#Stale-artifact sweep]]).
    - Creates a fresh sibling temp directory via `tempfile::Builder`
-     (prefix `.{target-stem}.staging-...`), canonicalizes it.
-   - Pre-creates every directory the file set needs, in one pass.
-3. Writes every file in place into the staging directory (`write_staged_file`;
-   no temp file or rename, since the directory is invisible until step 4),
-   opened through a symlink guard rather than a plain create; see
-   [[#Symlink guard]]. With `options.atomic` each file gets a plain sync
-   (`rustix::fs::fsync` on Unix, `File::sync_all` elsewhere), then on Unix
-   one `File::sync_all` (`F_FULLFSYNC` on macOS) on the last written file
-   flushes the drive cache for the whole export (#833; before, one full flush
-   per file dominated export time on macOS). Without `options.atomic` nothing
-   is synced.
-4. `publish_staged_export`: renames the staging directory into `target`.
-   - If `target` doesn't exist yet: a single `rename`.
+     (prefix `.{target-stem}.staging-...`) and opens it from the held parent
+     (`HeldDir::open_dir`).
+3. Writes every file into the staging directory, grouped by directory and one
+   chain of handles at a time, so open handles are bounded by the depth. Each
+   file is opened with `HeldDir::open_write` in its held directory, so modes come
+   from the umask as before and nothing is written by path. No temp file or
+   rename is needed, since the directory is invisible until step 4. With
+   `options.atomic` each file gets a plain sync (`rustix::fs::fsync` on Unix,
+   `File::sync_all` elsewhere), then on Unix one `File::sync_all` (`F_FULLFSYNC`
+   on macOS) on the last written file flushes the drive cache for the whole
+   export (#833). Without `options.atomic` nothing is synced.
+4. Publish into the held parent:
+   - If `target` doesn't exist yet: `HeldDir::publish_dir`, which consumes the
+     staging handle and fails unless the staging name is still the directory
+     that was written.
    - If it does: `options.replace_policy` is checked (see
      [[#Replace policy]]), then `target` is moved aside to a unique `.{stem}.stale-{pid}-{nanos}-{seq}`
-     sibling first (a directory rename can't replace a non-empty
-     destination on any supported platform), the staged directory is
-     renamed into `target`, then the displaced original is removed.
-     If the *second* rename fails, the displaced original is renamed
-     **back** into `target`. If that rollback fails too, the export returns
+     sibling with `HeldDir::rename` (a directory rename can't replace a non-empty
+     destination on any supported platform), the staging directory is
+     published under `target`, then the displaced original is removed.
+     If publishing fails, the displaced original is renamed **back** into
+     `target`. If that rollback fails too, the export returns
      `FilesError::RollbackFailed`, which names the `.stale-*` sibling holding
      the previous content and carries both I/O errors (#817); a later export
      of the same target may sweep that sibling. Apart from this error,
@@ -213,11 +216,18 @@ against a caller-built `target` that was assembled by joining untrusted
 input (e.g. a server id) onto a base directory: `PathBuf::join` silently
 discards `base_dir` entirely if the joined component is absolute, and a
 `..`-bearing component can walk back out of it even for a relative join.
-Only `export_to_filesystem_with_options` accepts `ExportOptions`, so this
-check is unavailable through `export_to_filesystem` (which always uses
-`ExportOptions::default()`, `confine_to: None`) or
-`export_to_filesystem_parallel` (which passes `None` directly to
-`stage_export`). `mcp-cli`'s `generate` command wires this in as a second
+The export canonicalizes the target's parent and `base_dir` and rejects it with
+`FilesError::PathEscapesBase` unless the first starts with the second (a
+canonicalization failure is a plain `FilesError::IoError`). The check is made
+after the parent was opened; the staging directory is created in the checked
+directory and then opened from the held parent, which fails unless the two are
+one directory. A check that passed therefore applies to the directory written to.
+Messages name the path as the caller gave it.
+Only `export_to_target` and `export_to_filesystem_with_options` accept
+`ExportOptions`, so this check is unavailable through `export_to_filesystem`
+(which always uses `ExportOptions::default()`, `confine_to: None`) or
+`export_to_filesystem_parallel` (which passes none). `mcp-cli`'s `generate`
+command wires this in as a second
 layer behind its primary guard (sanitizing the server-id-derived directory
 name) — see [[../cli/spec#generate]].
 
@@ -229,9 +239,8 @@ a co-located attacker process could pre-plant as a symlink before this call
 creates it; opening it via a plain `fs::File::create` would make the write
 land on whatever that symlink points to instead of inside the staging
 directory (issue #504). The temp file is instead opened via
-`mcp_execution_core::open_confined_write`, the same primitive `mcp-core`'s
-`confinement::write_confined_file` uses internally (see
-[[../core/spec#`open_confined_write` exposes the same guard as its own synchronous primitive (issue #504)]]).
+`mcp_execution_core::open_confined_write` (see
+[[../core/spec#`confinement` module (`src/confinement.rs`)]]).
 On Unix, the open carries `O_NOFOLLOW`, so the kernel rejects a symlinked
 terminal path component as part of the same syscall that creates/truncates
 the file. Non-Unix platforms have no equivalent flag combinable with
@@ -242,12 +251,10 @@ process between the check and the open. A pre-existing *regular* file at
 the temp path is still opened and truncated normally; only a symlink at
 that exact path is rejected.
 
-The same primitive guards the other two predictable-path writes in this
-crate: `write_staged_file` opens each staged file through it (issue #506), and `touch_dir`'s
-`.mtime-touch-{pid}` marker file instead unlinks any pre-existing entry
-(without following it) and creates the marker with `create_new` (`O_EXCL`),
-since a marker never needs truncation: a planted symlink or hardlink can
-neither redirect the write nor have its target truncated (issue #505).
+Staged files are not opened this way: they are opened through the held staging
+directory (step 3 above). `touch_dir` sets the modification time with
+`std::fs::set_times_nofollow` and creates no marker file in the target
+(issues #505, #912).
 
 ### Non-goals / accepted gaps
 
@@ -256,12 +263,19 @@ neither redirect the write nor have its target truncated (issue #505).
   `create`+`truncate`. A symlink planted by a racing process in the gap
   between the `symlink_metadata` check and the open is not caught. Unix
   closes this entirely via `O_NOFOLLOW`.
-- Concurrent exports of the **same** `base_path` from different processes
-  are not locked against each other; the last writer wins (a "lost
-  update"), though the sweep guarantees neither loses its own staging/
-  rollback artifacts to the other. `mcp-server` mitigates this at a higher
-  layer with a per-output-directory `Mutex` — see
-  [[../server/spec#Per-resource locking]].
+- The stale-artifact sweep, the removal of staging and displaced directories and
+  `ReplacePolicy::check` work by path, not through the held parent. If the parent
+  directory or an ancestor of it is exchanged for a link during the call, they act
+  on what the path then names: old `.{stem}.staging-*`/`.stale-*` entries there can
+  be swept, the staging directory can be made and removed there, the replaced
+  directory is removed by path, and the policy can judge another directory than
+  the one displaced. No exported file is written outside the held parent.
+- Concurrent exports of the **same** target from different processes are not
+  locked against each other. One can fail (`ENOENT`, `ENOTEMPTY`,
+  `NotAGeneratedPackage` or `RollbackFailed`), and a successful one can be
+  overwritten by the other. The age gate of the sweep keeps each export's own
+  staging and rollback directories from the other. `mcp-server` serializes only
+  its own calls ([[../server/spec#5. Per-Resource Locking]]).
 - A process killed **between** `swap_into_place`'s two renames leaves
   `target` transiently absent, with the previous export sitting at a
   `.stale-*` sibling until a later export's sweep reclaims it — accepted as
@@ -376,15 +390,16 @@ is outside the base" (#311).
   artifact is a plain file rather than a directory — preventing a
   permanently-unremovable `.stale-*` artifact (a real bug found in review,
   per test comments).
-  `touch_dir` similarly handles both directory (marker-file trick) and
+  `touch_dir` similarly handles both directory (`set_times_nofollow`) and
   plain-file (`File::set_modified`) mtime refresh, since the thing being
   displaced isn't always a directory.
 - `export_to_filesystem`'s documented performance target is **<50ms for a
   30-file export** (typical GitHub-server case).
 - `#[cfg(feature = "parallel")]` `export_to_filesystem_parallel` shares the
-  exact same staging/atomic-rename mechanism, writing files via `rayon`
-  instead — faster for >50 files, may not preserve write order (order
-  doesn't matter for a flat file tree).
+  same staging and publish steps. Directories are visited one after another, so
+  open handles stay bounded by the depth; only the files of one directory are
+  written in parallel with `rayon`, and the last of them after the others. A
+  tree with few files per directory gains little. Write order is not preserved.
 - `vfs_to_disk_path` is the single VFS-to-disk resolver (`pub(crate)`):
   `FilesBuilder::build_and_export`'s bare top-level files go through it too,
   so the `..` check and Windows separator handling are not duplicated
@@ -393,10 +408,9 @@ is outside the base" (#311).
   behind `FilePath::new`'s own validation) used to `assert!` on a match,
   panicking the whole process if a `..` ever reached it. It now returns
   `Result<PathBuf, FilesError>`, surfacing `FilesError::InvalidPathComponent`
-  instead. All three call sites — `collect_directories`, `write_files`, and
-  `export_to_filesystem_parallel`'s own inline call inside its `rayon`
-  closure — propagate this via `?` (#318), so a bug that would have reached
-  this check is now a normal `Err`, not a crash.
+  instead. Its callers, `files_by_directory` (the staged export) and the bare
+  top-level files of `build_and_export`, propagate this via `?` (#318), so a bug
+  that would have reached this check is a normal `Err`, not a crash.
 
 ## 10. Export Bounds Follow the Code-Generation Bounds (#566, #567, #482)
 

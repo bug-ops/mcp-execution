@@ -13,17 +13,17 @@
 //! `generate`/`skill` never touch the `scripts/` directory.
 
 use std::ffi::OsStr;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mcp_execution_core::metadata::ServerMetadata;
 use mcp_execution_core::{
-    BoundedBytes, ConfinementError, ConfinementTarget, ServerId, ToolName, is_reserved_device_name,
-    open_regular_file, read_bounded, resolve_confined_path,
+    BoundedBytes, ConfinementError, EntryName, FileTarget, HeldDir, ServerId, ToolName,
+    is_reserved_device_name, open_regular_file, read_bounded, resolve_confined_file,
 };
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt as _;
 
 /// Longest saved script, in bytes.
 pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
@@ -744,43 +744,38 @@ async fn read_header(dir: &Path, file_name: &str) -> Result<ScriptHeader, Invali
     Ok(header)
 }
 
-/// Writes `bytes` to a new hidden file in `dir` and returns its path.
+/// Writes `bytes` to a new hidden file in `dir` and returns its name.
 ///
-/// The file is created with `create_new` (`O_EXCL`: an existing path of any kind, including a
-/// planted symlink or hard link, is never opened) under a name that is not predictable, with
-/// mode 0600 on Unix, so nothing already on disk can be written through.
-async fn stage_exclusively(
-    dir: &Path,
+/// The file is created with [`HeldDir::create_new`] (`O_EXCL`: an existing entry of any kind,
+/// including a planted symlink or hard link, is never opened) under a name that is not
+/// predictable, with mode 0600 on Unix, so nothing already on disk can be written through.
+fn stage_exclusively(
+    dir: &HeldDir,
     name: &RecipeName,
     bytes: &[u8],
-) -> Result<PathBuf, ScriptError> {
+) -> Result<EntryName, ScriptError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     for _ in 0..MAX_STAGING_ATTEMPTS {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        let path = dir.join(format!(
+        let staging = EntryName::new(format!(
             ".{}.{:x}{:x}{:x}.tmp",
             name.as_str(),
             std::process::id(),
             nanos,
             COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        match options.open(&path).await {
+        ))
+        .map_err(|_| ScriptError::NotConfined)?;
+        match dir.create_new(&staging) {
             Ok(mut file) => {
-                let written = match file.write_all(bytes).await {
-                    Ok(()) => file.flush().await,
-                    Err(e) => Err(e),
-                };
+                let written = file.write_all(bytes);
+                drop(file);
                 return match written {
-                    Ok(()) => Ok(path),
+                    Ok(()) => Ok(staging),
                     Err(e) => {
-                        tokio::fs::remove_file(&path).await.ok();
+                        dir.remove_file(&staging).ok();
                         Err(ScriptError::Io(e))
                     }
                 };
@@ -797,7 +792,9 @@ async fn stage_exclusively(
 /// The header must be valid and its name equal to `name`; an existing script is refused unless
 /// `overwrite` is [`Overwrite::Replace`]. Nothing is written on error and nothing is executed.
 /// The text is staged in a hidden temporary file and then linked (refuse) or renamed (replace)
-/// into place, so a reader never sees a partial script.
+/// into place, so a reader never sees a partial script. The `scripts/` directory is walked once
+/// and held: the existence check, staging, publishing and cleanup all go through the handle, so
+/// exchanging it for a link during the call writes nothing outside the skill directory.
 ///
 /// # Errors
 ///
@@ -846,39 +843,61 @@ pub async fn save(
         return Err(ScriptError::NotConfined);
     }
     let file_name = file_name_of(name);
-    let target = resolve_confined_path(
-        base,
-        segment,
-        Path::new(SCRIPTS_DIR),
-        Some(ConfinementTarget::File(OsStr::new(&file_name))),
-    )
-    .await
-    .map_err(confinement_error)?;
-    let dir = target.parent().ok_or(ScriptError::NotConfined)?;
+    let entry = EntryName::new(&file_name).map_err(|_| ScriptError::NotConfined)?;
+    let target = resolve_confined_file(base, segment, Path::new(SCRIPTS_DIR), entry)
+        .await
+        .map_err(confinement_error)?;
+    // Counted by path: it only reads, and only decides whether a new script is one too many.
+    let full = script_entries(target.dir().path(), usize::MAX)
+        .await?
+        .regular
+        .len()
+        >= MAX_SCRIPTS_PER_SKILL;
 
-    let exists = tokio::fs::symlink_metadata(&target).await.is_ok();
+    let (name, text) = (name.clone(), text.to_owned());
+    let stored = tokio::task::spawn_blocking(move || {
+        store(&target, &name, text.as_bytes(), overwrite, full)
+    });
+    match stored.await {
+        Ok(outcome) => outcome?,
+        Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+        Err(join) => return Err(ScriptError::Io(std::io::Error::other(join))),
+    }
+    Ok(skill_dir.join(SCRIPTS_DIR).join(file_name))
+}
+
+/// The blocking part of [`save`]. Every step goes through the held `scripts/` directory of
+/// `target`; `full` says that the skill takes no further script.
+fn store(
+    target: &FileTarget,
+    name: &RecipeName,
+    bytes: &[u8],
+    overwrite: Overwrite,
+    full: bool,
+) -> Result<(), ScriptError> {
+    let dir = target.dir();
+    let exists = dir.entry(target.name()).map_err(ScriptError::Io)?.is_some();
     if exists && overwrite == Overwrite::Refuse {
         return Err(ScriptError::AlreadyExists {
             name: name.as_str().to_owned(),
         });
     }
-    if !exists && script_entries(dir, usize::MAX).await?.regular.len() >= MAX_SCRIPTS_PER_SKILL {
+    if !exists && full {
         return Err(ScriptError::TooManyScripts {
             limit: MAX_SCRIPTS_PER_SKILL,
         });
     }
 
-    let staging = stage_exclusively(dir, name, text.as_bytes()).await?;
+    let staging = stage_exclusively(dir, name, bytes)?;
     let published = match overwrite {
-        Overwrite::Replace => tokio::fs::rename(&staging, &target).await,
-        Overwrite::Refuse => tokio::fs::hard_link(&staging, &target).await,
+        Overwrite::Replace => dir.rename(&staging, target.name()),
+        Overwrite::Refuse => dir.hard_link(&staging, target.name()),
     };
     if overwrite == Overwrite::Refuse || published.is_err() {
         // Best effort: the staging file is hidden and bounded, a leftover is harmless.
-        tokio::fs::remove_file(&staging).await.ok();
+        dir.remove_file(&staging).ok();
     }
-    published.map_err(|e| publish_error(overwrite, name, e))?;
-    Ok(skill_dir.join(SCRIPTS_DIR).join(file_name))
+    published.map_err(|e| publish_error(overwrite, name, e))
 }
 
 /// Classifies a failed publish step. A refused hard link that is not "already exists" means the
@@ -1175,6 +1194,38 @@ mod tests {
             std::thread::spawn(move || sender.send(read_script_bytes(&path)));
             let outcome = receiver.recv_timeout(std::time::Duration::from_secs(10));
             assert_eq!(outcome, Ok(Err(InvalidScriptReason::Unreadable)));
+        }
+    }
+
+    /// #912: `scripts/` is exchanged for a link after it was walked and before it is written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn store_writes_nothing_through_an_exchanged_scripts_directory() {
+        let skill = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let moved = skill.path().join("moved");
+        let name = RecipeName::new("a").unwrap();
+
+        for overwrite in [Overwrite::Refuse, Overwrite::Replace] {
+            let target = resolve_confined_file(
+                skill.path(),
+                "github",
+                Path::new(SCRIPTS_DIR),
+                EntryName::new(file_name_of(&name)).unwrap(),
+            )
+            .await
+            .unwrap();
+            let scripts = skill.path().join("github").join(SCRIPTS_DIR);
+            std::fs::rename(&scripts, &moved).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &scripts).unwrap();
+
+            store(&target, &name, b"text", overwrite, false).unwrap();
+
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+            assert_eq!(std::fs::read(moved.join("a.ts")).unwrap(), b"text");
+            assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+            std::fs::remove_file(&scripts).unwrap();
+            std::fs::rename(&moved, &scripts).unwrap();
         }
     }
 

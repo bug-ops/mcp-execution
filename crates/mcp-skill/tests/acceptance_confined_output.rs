@@ -5,6 +5,7 @@
     reason = "test, bench and example code may panic on failure"
 )]
 
+#[cfg(unix)]
 use std::path::Path;
 
 use mcp_execution_core::ServerSlug;

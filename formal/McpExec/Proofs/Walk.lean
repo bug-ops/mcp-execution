@@ -2,7 +2,7 @@ import McpExec.Proofs.Fs
 import McpExec.Proofs.Path
 
 /-! The walk seen as a sequence of ticks: what one kernel call does to the world, and a rule that
-carries an invariant and the held directories through `resolve_confined_path`. -/
+carries an invariant and the held directories through the walk. -/
 
 namespace McpExec.Proofs
 
@@ -229,40 +229,23 @@ theorem grows_walkDirs (adv : Adversary) (hops : Nat) (base : List Name) (segNam
         | error _ => exact grows_fail _
         | ok resolved =>
           dsimp only
-          split
-          · exact grows_bind (grows_reopen adv _ _ _) fun _ => ih _ _
-          · exact grows_fail _
-
-/-- `terminalStat` only adds steps. -/
-theorem grows_terminalStat (adv : Adversary) (hops : Nat) (d : Ino) (dirs : List Name)
-    (raw : Bytes) : Grows (terminalStat adv hops d dirs raw) :=
-  grows_tick _ _
+          refine grows_bind (grows_tick _ _) fun root => ?_
+          cases root with
+          | error _ => exact grows_fail _
+          | ok segReal =>
+            dsimp only
+            split
+            · exact grows_bind (grows_reopen adv _ _ _) fun _ => ih _ _
+            · exact grows_fail _
 
 /-- `terminal` only adds steps. -/
-theorem grows_terminal (adv : Adversary) (hops : Nat) (segPath dirs : List Name) (d : Ino)
-    (t : Target) : Grows (terminal adv hops segPath dirs d t) := by
-  cases t with
-  | file raw =>
-    unfold terminal
-    refine grows_bind (grows_terminalStat _ _ _ _ _) fun found => ?_
-    rcases found with e | node
-    · cases e <;> first | exact grows_pure _ | exact grows_fail _
-    · cases node <;> first | exact grows_pure _ | exact grows_fail _
-  | directory raw =>
-    unfold terminal
-    dsimp only
-    split
-    · refine grows_bind (grows_terminalStat _ _ _ _ _) fun found => ?_
-      rcases found with e | node
-      · cases e <;> first | exact grows_pure _ | exact grows_fail _
-      · cases node with
-        | symlink _ => exact grows_fail _
-        | dir _ | file | special =>
-          dsimp only
-          refine grows_bind (grows_tick _ _) fun answer => ?_
-          cases answer <;> dsimp only <;> (repeat' split) <;>
-            first | exact grows_pure _ | exact grows_fail _
-    · exact grows_fail _
+theorem grows_terminal (adv : Adversary) (d : Ino) (dirs : List Name) (name : EntryName) :
+    Grows (terminal adv d dirs name) := by
+  unfold terminal
+  refine grows_bind (grows_tick _ _) fun found => ?_
+  rcases found with _ | node
+  · exact grows_pure _
+  · cases node <;> first | exact grows_pure _ | exact grows_fail _
 
 /-! Invariants carried through the walk. -/
 
@@ -513,9 +496,14 @@ theorem keeps_walkDirs {hops : Nat} {base : List Name} {seg baseIno : Ino}
           | error _ => exact grows_fail _
           | ok resolved =>
             dsimp only
-            split
-            · exact grows_bind (grows_reopen _ _ _ _) fun _ => grows_walkDirs _ _ _ _ _ _ _ _
-            · exact grows_fail _
+            refine grows_bind (grows_tick _ _) fun root => ?_
+            cases root with
+            | error _ => exact grows_fail _
+            | ok segReal =>
+              dsimp only
+              split
+              · exact grows_bind (grows_reopen _ _ _ _) fun _ => grows_walkDirs _ _ _ _ _ _ _ _
+              · exact grows_fail _
       · cases found with
         | dir i =>
           exact ih w₁ i _ (heldFrom_snoc from_) (by simpa using opened i rfl) (stable₁ _ _ segment)
@@ -530,80 +518,62 @@ theorem keeps_walkDirs {hops : Nat} {base : List Name} {seg baseIno : Ino}
             | error _ => exact grows_fail _
             | ok resolved =>
               dsimp only
-              split
-              · exact grows_bind (grows_reopen _ _ _ _) fun _ => grows_walkDirs _ _ _ _ _ _ _ _
-              · exact grows_fail _
+              refine grows_bind (grows_tick _ _) fun root => ?_
+              cases root with
+              | error _ => exact grows_fail _
+              | ok segReal =>
+                dsimp only
+                split
+                · exact grows_bind (grows_reopen _ _ _ _) fun _ => grows_walkDirs _ _ _ _ _ _ _ _
+                · exact grows_fail _
           · cases answer with
             | error _ => exact keeps_fail R
             | ok resolved =>
               dsimp only
-              split
-              · have segment₂ := stable₂ _ _ (stable₁ _ _ segment)
-                have start : HeldFrom segName seg baseIno seg [(segName, seg)] :=
-                  ⟨⟨[], rfl⟩, rfl⟩
-                refine keeps_bind R (keeps_reopen R _ w₂ seg _ start segment₂)
-                  (fun _ => grows_walkDirs _ _ _ _ _ _ _ _) fun out w₃ stable₃ reopened => ?_
-                exact ih w₃ out.1 out.2 reopened.1 reopened.2 (stable₃ _ _ segment₂)
-              · exact keeps_fail R
+              refine keeps_bind R (mid := fun _ _ => True)
+                (keeps_observe R (call := .canonicalizeSegment _) rfl (by simp) fun _ _ _ _ => trivial)
+                (fun root => ?_) fun root w₃ stable₃ _ => ?_
+              · cases root with
+                | error _ => exact grows_fail _
+                | ok segReal =>
+                  dsimp only
+                  split
+                  · exact grows_bind (grows_reopen _ _ _ _) fun _ => grows_walkDirs _ _ _ _ _ _ _ _
+                  · exact grows_fail _
+              · cases root with
+                | error _ => exact keeps_fail R
+                | ok segReal =>
+                  dsimp only
+                  split
+                  · have segment₃ := stable₃ _ _ (stable₂ _ _ (stable₁ _ _ segment))
+                    have start : HeldFrom segName seg baseIno seg [(segName, seg)] :=
+                      ⟨⟨[], rfl⟩, rfl⟩
+                    refine keeps_bind R (keeps_reopen R _ w₃ seg _ start segment₃)
+                      (fun _ => grows_walkDirs _ _ _ _ _ _ _ _) fun out w₄ stable₄ reopened => ?_
+                    exact ih w₄ out.1 out.2 reopened.1 reopened.2 (stable₄ _ _ segment₃)
+                  · exact keeps_fail R
 
 /-! The terminal check only observes. -/
 
-/-- The terminal lookup only observes. -/
-theorem keeps_terminalStat {w : World} {hops : Nat} {d : Ino} {dirs : List Name} {raw : Bytes} :
-    Keeps R (terminalStat adv hops d dirs raw) w fun _ _ => True :=
-  keeps_observe R (call := .terminalStat) rfl (by simp) fun _ _ _ _ => trivial
-
 /-- The terminal check only observes. -/
-theorem keeps_terminal {w : World} {hops : Nat} {segPath dirs : List Name} {d : Ino}
-    {t : Target} : Keeps R (terminal adv hops segPath dirs d t) w fun _ _ => True := by
+theorem keeps_terminal {w : World} {d : Ino} {dirs : List Name} {name : EntryName} :
+    Keeps R (terminal adv d dirs name) w fun _ _ => True := by
   have done : ∀ (path : List Name) (w : World), Keeps R (pure path) w fun _ _ => True :=
     fun _ _ => keeps_pure R fun _ _ => trivial
-  cases t with
-  | file raw =>
-    unfold terminal
-    refine keeps_bind R (keeps_terminalStat R) (fun found => ?_) fun found w' _ _ => ?_
-    all_goals rcases found with e | node
-    · cases e <;> first | exact grows_pure _ | exact grows_fail _
-    · cases node <;> first | exact grows_pure _ | exact grows_fail _
-    · cases e <;> first | exact done _ _ | exact keeps_fail R
-    · cases node <;> first | exact done _ _ | exact keeps_fail R
-  | directory raw =>
-    unfold terminal
-    dsimp only
-    split
-    · refine keeps_bind R (keeps_terminalStat R) (fun found => ?_) fun found w' _ _ => ?_
-      all_goals rcases found with e | node
-      · cases e <;> first | exact grows_pure _ | exact grows_fail _
-      · cases node with
-        | symlink _ => exact grows_fail _
-        | dir _ | file | special =>
-          dsimp only
-          refine grows_bind (grows_tick _ _) fun answer => ?_
-          cases answer <;> dsimp only <;> (repeat' split) <;>
-            first | exact grows_pure _ | exact grows_fail _
-      · cases e <;> first | exact done _ _ | exact keeps_fail R
-      · cases node with
-        | symlink _ => exact keeps_fail R
-        | dir _ | file | special =>
-          dsimp only
-          refine keeps_bind R (mid := fun _ _ => True)
-            (keeps_observe R (call := .canonicalize _) rfl (by simp) fun _ _ _ _ => trivial)
-            (fun answer => ?_) fun answer w'' _ _ => ?_
-          all_goals
-            cases answer with
-            | error _ => first | exact grows_fail _ | exact keeps_fail R
-            | ok resolved =>
-              dsimp only
-              split
-              · first | exact grows_pure _ | exact grows_fail _ | exact done _ _ |
-                  exact keeps_fail R
-              · first | exact grows_fail _ | exact keeps_fail R
-    · exact keeps_fail R
+  unfold terminal
+  refine keeps_bind R (mid := fun _ _ => True)
+    (keeps_observe R (call := .terminalStat) rfl (by simp) fun _ _ _ _ => trivial)
+    (fun found => ?_) fun found w' _ _ => ?_
+  all_goals rcases found with _ | node
+  · exact grows_pure _
+  · cases node <;> first | exact grows_pure _ | exact grows_fail _
+  · exact done _ _
+  · cases node <;> first | exact done _ _ | exact keeps_fail R
 
 /-- The whole walk keeps the invariant, and an accepted one ends holding the directory the
 returned chain says. -/
 theorem keeps_walk {w : World} {hops : Nat} {baseIno : Ino} {base : List Name}
-    {segment rel : Bytes} {target : Option Target}
+    {segment rel : Bytes} {target : Option EntryName}
     (valid : validSegment segment = some segName) (start : R.dir w [] baseIno) :
     Keeps R (walk adv hops baseIno base segment rel target) w fun out w' =>
       ∃ seg, HeldFrom segName seg baseIno (heldDir baseIno out.held) out.held ∧
@@ -614,13 +584,12 @@ theorem keeps_walk {w : World} {hops : Nat} {baseIno : Ino} {base : List Name}
   have afterDirs : ∀ (seg : Ino) (held : List (Name × Ino)), Grows (match target with
       | none => (pure ⟨held, base ++ held.map Prod.fst⟩ : WalkM Resolved)
       | some t => do
-        let path ← terminal adv hops (base ++ [segName]) (base ++ held.map Prod.fst)
-          (heldDir baseIno held) t
+        let path ← terminal adv (heldDir baseIno held) (base ++ held.map Prod.fst) t
         pure ⟨held, path⟩) := by
     intro _ held
     cases target with
     | none => exact grows_pure _
-    | some t => exact grows_bind (grows_terminal _ _ _ _ _ _) fun _ => grows_pure _
+    | some t => exact grows_bind (grows_terminal _ _ _ _) fun _ => grows_pure _
   refine keeps_bind R (keeps_obtain R start fun _ => rfl) (fun found => ?_)
     fun found w₁ _ opened => ?_
   · cases found with
@@ -655,30 +624,15 @@ theorem keeps_walk {w : World} {hops : Nat} {baseIno : Ino} {base : List Name}
 
 /-! What an accepted walk returns. -/
 
-/-- Joining a simple name appends it. -/
-theorem joinRaw_simple (dirs : List Name) {raw : Bytes} (simple : SimpleName raw) :
-    joinRaw dirs raw = dirs ++ [raw] := by
-  obtain ⟨filled, noSlash, notDot, _⟩ := simple
-  have whole := splitOn_whole 47 raw noSlash
-  have relative : isAbsolute raw = false := by
-    cases raw with
-    | nil => rfl
-    | cons c rest =>
-      simp only [List.mem_cons, not_or] at noSlash
-      simpa [isAbsolute] using fun same => noSlash.1 same.symm
-  have kept : (!raw.isEmpty && raw != [46]) = true := by
-    simp [filled, notDot]
-  simp [joinRaw, relative, whole, kept]
-
 /-- The returned path is the held chain, plus what the terminal check accepted. -/
 theorem walk_ok {hops : Nat} {baseIno : Ino} {base : List Name} {segment rel : Bytes}
-    {segName : Name} {target : Option Target} {out : Resolved} {w w' : World}
+    {segName : Name} {target : Option EntryName} {out : Resolved} {w w' : World}
     (valid : validSegment segment = some segName)
     (run : walk adv hops baseIno base segment rel target w = (.ok out, w')) :
     match target with
     | none => out.path = base ++ out.held.map Prod.fst
-    | some t => ∃ w₁, terminal adv hops (base ++ [segName]) (base ++ out.held.map Prod.fst)
-        (heldDir baseIno out.held) t w₁ = (.ok out.path, w') := by
+    | some t => ∃ w₁, terminal adv (heldDir baseIno out.held) (base ++ out.held.map Prod.fst)
+        t w₁ = (.ok out.path, w') := by
   unfold walk at run
   rw [valid] at run
   dsimp only at run
@@ -709,8 +663,8 @@ theorem walk_ok {hops : Nat} {baseIno : Ino} {base : List Name} {segment rel : B
         | some t =>
           dsimp only at run ⊢
           rw [run_bind] at run
-          rcases checked : terminal adv hops (base ++ [segName]) (base ++ held.map Prod.fst)
-            (heldDir baseIno held) t w₂ with ⟨path, w₃⟩
+          rcases checked : terminal adv (heldDir baseIno held) (base ++ held.map Prod.fst)
+            t w₂ with ⟨path, w₃⟩
           rw [checked] at run
           cases path with
           | error e => cases run

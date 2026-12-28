@@ -1,15 +1,17 @@
 //! Confinement of the directories the server writes to and lists.
 //!
-//! Generated packages live in `base_dir/server_id`. [`resolve_output_dir`] resolves that
-//! directory, rejecting a symlink planted at it that would redirect the file tree
-//! [`mcp_execution_files::FileSystem::export_to_filesystem`] publishes (see issue #216). It does
+//! Generated packages live in `base_dir/server_id`. [`resolve_output_dir`] holds `base_dir` and
+//! checks that directory, rejecting a symlink planted at it that would redirect the file tree
+//! [`mcp_execution_files::FileSystem::export_to_target`] publishes (see issue #216). It does
 //! real filesystem work, so `save_categorized_tools` calls it immediately before exporting.
 //!
 //! [`relative_subpath`] is the I/O-free check of the caller-supplied `base_dir` of
 //! `list_generated_servers`.
 
 use mcp_execution_core::untrusted::sanitize_untrusted_inline;
-use mcp_execution_core::{ConfinementError, DirTarget, ServerSlug, sanitize_path_for_error};
+use mcp_execution_core::{
+    ConfinementError, DirTarget, ServerSlug, resolve_confined_segment, sanitize_path_for_error,
+};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -185,19 +187,20 @@ pub fn relative_subpath(subpath: Option<&Path>) -> Result<PathBuf, OutputDirErro
 /// Resolves the directory the package of `server_id` is generated into: `base_dir/server_id`.
 ///
 /// `server_id` is validated against the slug rule of [`ServerSlug::new`], then confined by
-/// [`mcp_execution_core::resolve_confined_segment`], which creates `base_dir` and the server's directory when missing
-/// and rejects a server directory that is a symlink.
+/// [`mcp_execution_core::resolve_confined_segment`], which creates `base_dir` when missing and
+/// rejects a server directory that is a symlink. The server's directory itself is not created: the
+/// export publishes it. [`DirTarget::path`] is `base_dir` as spelled, joined with `server_id`.
 ///
 /// `save_categorized_tools` calls it immediately before the export rather than caching a result on
-/// the session, so a symlink planted during the session's lifetime is still rejected. A symlink
-/// planted between this call and the export is outside the threat model, as for
-/// `resolve_skill_output_path`.
+/// the session, so a symlink planted during the session's lifetime is still rejected. The target
+/// holds `base_dir`, so exchanging it for a link after this call does not redirect the export; an
+/// entry put at `server_id` meanwhile is for the export's replace policy to decide.
 ///
 /// # Errors
 ///
 /// Returns [`OutputDirError`] if `server_id` fails [`ServerSlug::new`], if its directory already
-/// exists as a symlink or as something other than a directory, if the resolved path escapes
-/// `base_dir`, or if a directory could not be created.
+/// exists as a symlink or as something other than a directory, or if `base_dir` could not be
+/// created or held.
 ///
 /// # Examples
 ///
@@ -212,7 +215,6 @@ pub fn relative_subpath(subpath: Option<&Path>) -> Result<PathBuf, OutputDirErro
 /// # Ok(())
 /// # }
 /// ```
-#[expect(unused_variables, reason = "stub")]
 pub async fn resolve_output_dir(
     base_dir: &Path,
     server_id: &str,
@@ -221,7 +223,7 @@ pub async fn resolve_output_dir(
         server_id: sanitize_untrusted_inline(server_id),
         source,
     })?;
-    todo!()
+    Ok(resolve_confined_segment(base_dir, server_id).await?)
 }
 
 #[cfg(test)]
@@ -262,15 +264,14 @@ mod tests {
             .await
             .unwrap()
             .path();
-        let canonical_base = base.path().canonicalize().unwrap();
-        assert_eq!(resolved, canonical_base.join("my-server"));
+        assert_eq!(resolved, base.path().join("my-server"));
+        assert!(!resolved.exists(), "the export publishes the directory");
     }
 
     #[tokio::test]
     async fn regeneration_into_an_existing_directory_is_accepted() {
         let base = TempDir::new().unwrap();
-        let canonical_base = base.path().canonicalize().unwrap();
-        tokio::fs::create_dir_all(canonical_base.join("my-server"))
+        tokio::fs::create_dir_all(base.path().join("my-server"))
             .await
             .unwrap();
 
@@ -278,7 +279,7 @@ mod tests {
             .await
             .unwrap()
             .path();
-        assert_eq!(resolved, canonical_base.join("my-server"));
+        assert_eq!(resolved, base.path().join("my-server"));
     }
 
     #[test]

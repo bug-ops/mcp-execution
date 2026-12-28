@@ -1,0 +1,10 @@
+event: formal_statements_proposed
+id: evt-2026-12-28T13-47-04Z-formal_statements_proposed
+created: "2026-12-28T13:47:04Z"
+package: McpExec
+commit: "5e5303bd54c1a3c9ef8eeaf8c88114a027e5e369"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [CONF-001, CONF-002, CONF-003, CONF-004, CONF-005, PROV-001, PROV-002, PROV-003, ENV-001]
+statement_files: [formal/McpExec/Spec]
+statements_sha256: "115b6eabf11fbdc58032d55d1ae597ac4999d689936f5882fbd0df54ba8ceca0"

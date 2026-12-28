@@ -8,10 +8,20 @@
 //! confinement already used by [`crate::scan_tools_directory`], adapted for
 //! a target that may not exist yet.
 
-use mcp_execution_core::{ConfinementError, FileTarget, ServerSlug, sanitize_path_for_error};
+use mcp_execution_core::{
+    ConfinementError, EntryName, FileTarget, ServerSlug, resolve_confined_file,
+    sanitize_path_for_error,
+};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
+
+/// Most components a caller's `output_path` may have, the file name included.
+const MAX_OUTPUT_PATH_COMPONENTS: usize = 16;
+
+/// Longest `output_path` of a caller, in bytes. It leaves room for the skills directory below the
+/// 1024 bytes of the macOS path limit.
+const MAX_OUTPUT_PATH_BYTES: usize = 512;
 
 /// Errors from resolving and confining a skill output path to its base directory.
 #[derive(Debug, Error)]
@@ -55,6 +65,15 @@ pub enum OutputPathError {
         /// Sanitized display form of the rejected path.
         path: String,
     },
+
+    /// The caller-supplied `output_path` has more than 16 components or 512 bytes. The path is
+    /// not repeated, since it can be arbitrarily long.
+    #[error(
+        "output_path is too long: at most {components} components and {bytes} bytes",
+        components = MAX_OUTPUT_PATH_COMPONENTS,
+        bytes = MAX_OUTPUT_PATH_BYTES
+    )]
+    TooLong,
 
     /// `server_id`'s own directory already exists as a symlink, which is
     /// rejected outright regardless of where it points - including at a
@@ -161,6 +180,22 @@ fn relative_target(output_path: Option<&Path>) -> Result<PathBuf, OutputPathErro
     Ok(path.to_path_buf())
 }
 
+/// Bounds the size of a relative output path: the walk creates a directory for every component,
+/// in one blocking task that cancellation does not stop.
+fn check_size(path: &Path) -> Result<(), OutputPathError> {
+    // A leading `.` names no directory.
+    let components = path
+        .components()
+        .filter(|component| *component != Component::CurDir)
+        .count();
+    let too_long =
+        path.as_os_str().len() > MAX_OUTPUT_PATH_BYTES || components > MAX_OUTPUT_PATH_COMPONENTS;
+    if too_long {
+        return Err(OutputPathError::TooLong);
+    }
+    Ok(())
+}
+
 /// Resolves a `save_skill` output path, confining it to `base_dir/server_id`.
 ///
 /// `server_id` is a [`ServerSlug`], so the slug rule is enforced by the type rather than here.
@@ -170,7 +205,8 @@ fn relative_target(output_path: Option<&Path>) -> Result<PathBuf, OutputPathErro
 /// is resolved as the confined segment, followed by `output_path`'s directory components, if
 /// any. `output_path`, when supplied, is treated as *relative* to `base_dir/server_id`: an
 /// absolute path, a path containing a `..` component, or a path with no file name is rejected by
-/// `relative_target` before any filesystem work happens. `None` resolves to the default
+/// `relative_target` before any filesystem work happens. So is one of more than 16 components,
+/// file name included, or more than 512 bytes. `None` resolves to the default
 /// `SKILL.md`. Confining to `base_dir/server_id` (rather than just `base_dir`) matches the
 /// documented `save_skill` contract, in the sense that both the default path and every accepted
 /// `output_path` land under `server_id`'s own directory.
@@ -182,20 +218,17 @@ fn relative_target(output_path: Option<&Path>) -> Result<PathBuf, OutputPathErro
 /// then confined to that resolved `server_id` directory specifically, not merely to `base_dir` as
 /// a whole, so no deeper component can reach a different server's directory either.
 ///
-/// Each component is created and confinement-checked one at a time (rather than via a single
-/// recursive create-and-canonicalize), so that a symlink already present under `base_dir` when
-/// this call starts — whether *at* `server_id` or at any deeper `output_path` directory component
-/// — is resolved and rejected *before* this function creates anything under it or descends into
-/// it. This is a check against pre-existing state, not a concurrency guarantee — it does not
-/// defend against a symlink planted by a racing process between this function's checks and the
-/// caller's subsequent write. The final path component is rejected outright if it already exists
-/// as a symlink, dangling or not: a dangling symlink can't be resolved by `canonicalize`, but
-/// would still be followed by a subsequent write, so it is checked with `symlink_metadata`
-/// instead.
+/// Each component is created and confinement-checked one at a time, relative to the handle of the
+/// directory above it, so that a symlink under `base_dir` — whether *at* `server_id` or at any
+/// deeper `output_path` directory component — is resolved and rejected *before* this function
+/// creates anything under it or descends into it. The returned [`FileTarget`] holds the directory
+/// it reached: exchanging a directory of the path for a link afterwards does not redirect
+/// [`FileTarget::write`]. The final path component is rejected outright if it already exists as a
+/// symlink, dangling or not, and [`FileTarget::write`] refuses one that appears later.
 ///
 /// # Errors
 ///
-/// Returns [`OutputPathError`] if `output_path` is absolute, contains a `..` component, contains a literal `~` component, or has no file name,
+/// Returns [`OutputPathError`] if `output_path` is absolute, contains a `..` component, contains a literal `~` component, has no file name or is too long,
 /// if the resolved path escapes `base_dir` (including via a symlink at `server_id` itself or any
 /// deeper component), if a required directory could not be created, or if a path component that
 /// must be a directory (or must hold the output file) already exists as the wrong kind of entry.
@@ -207,22 +240,30 @@ fn relative_target(output_path: Option<&Path>) -> Result<PathBuf, OutputPathErro
 /// use mcp_execution_skill::resolve_skill_output_path;
 /// use std::path::Path;
 ///
-/// # async fn example() -> Result<(), mcp_execution_skill::OutputPathError> {
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let server_id = ServerSlug::new("github").unwrap();
-/// let path =
+/// let target =
 ///     resolve_skill_output_path(Path::new("/home/user/.claude/skills"), &server_id, None).await?;
-/// println!("Resolved to {}", path.path().display());
+/// println!("Resolved to {}", target.path().display());
+/// target.write(b"# Skill").await?;
 /// # Ok(())
 /// # }
 /// ```
-#[expect(unused_variables, reason = "stub")]
 pub async fn resolve_skill_output_path(
     base_dir: &Path,
     server_id: &ServerSlug,
     output_path: Option<&Path>,
 ) -> Result<FileTarget, OutputPathError> {
-    relative_target(output_path)?;
-    todo!()
+    let relative = relative_target(output_path)?;
+    check_size(&relative)?;
+    let name = relative
+        .file_name()
+        .and_then(|name| EntryName::new(name).ok())
+        .ok_or_else(|| OutputPathError::InvalidPath {
+            path: sanitize_path_for_error(&relative),
+        })?;
+    let directories = relative.parent().unwrap_or_else(|| Path::new(""));
+    Ok(resolve_confined_file(base_dir, server_id.as_str(), directories, name).await?)
 }
 
 /// Name of the directory a skill file is written into: the parent of a custom `output_path`, or
@@ -422,6 +463,64 @@ mod tests {
             .await
             .unwrap_err();
         assert_matches!(err, OutputPathError::InvalidPath { .. });
+    }
+
+    #[tokio::test]
+    async fn oversized_path_is_rejected_before_anything_is_created() {
+        let base = TempDir::new().unwrap();
+        let deep = format!("{}SKILL.md", "a/".repeat(20_000));
+        let one_too_deep = format!("{}SKILL.md", "a/".repeat(MAX_OUTPUT_PATH_COMPONENTS));
+        let long = format!("{}SKILL.md", format!("{}/", "a".repeat(200)).repeat(3));
+
+        for path in [deep, one_too_deep, long] {
+            let err =
+                resolve_skill_output_path(base.path(), &slug("my-server"), Some(Path::new(&path)))
+                    .await
+                    .unwrap_err();
+            assert_matches!(err, OutputPathError::TooLong);
+            assert!(err.to_string().len() < 100, "{err}");
+        }
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn path_at_the_component_limit_is_accepted() {
+        let base = TempDir::new().unwrap();
+        let path = format!("{}SKILL.md", "a/".repeat(MAX_OUTPUT_PATH_COMPONENTS - 1));
+
+        let target =
+            resolve_skill_output_path(base.path(), &slug("my-server"), Some(Path::new(&path)))
+                .await
+                .unwrap();
+
+        assert!(target.path().ends_with(&path), "{:?}", target.path());
+    }
+
+    #[tokio::test]
+    async fn path_byte_limit_is_exact() {
+        let base = TempDir::new().unwrap();
+        let directories = format!("{}/", "d".repeat(100)).repeat(4);
+        let name = |bytes: usize| "n".repeat(bytes - directories.len());
+        let at_limit = format!("{directories}{}", name(MAX_OUTPUT_PATH_BYTES));
+        let over = format!("{directories}{}", name(MAX_OUTPUT_PATH_BYTES + 1));
+
+        let refused =
+            resolve_skill_output_path(base.path(), &slug("my-server"), Some(Path::new(&over)))
+                .await;
+        assert_matches!(refused, Err(OutputPathError::TooLong));
+        resolve_skill_output_path(base.path(), &slug("my-server"), Some(Path::new(&at_limit)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn leading_current_directory_is_not_a_component() {
+        let base = TempDir::new().unwrap();
+        let path = format!("./{}SKILL.md", "a/".repeat(MAX_OUTPUT_PATH_COMPONENTS - 1));
+
+        resolve_skill_output_path(base.path(), &slug("my-server"), Some(Path::new(&path)))
+            .await
+            .unwrap();
     }
 
     // Windows path semantics differ enough from Unix (root-without-prefix

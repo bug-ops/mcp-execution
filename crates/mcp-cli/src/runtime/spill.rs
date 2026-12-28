@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result};
 use mcp_execution_core::state_dir::create_private_file;
 
-use super::dirs::{PrunePolicy, RuntimeDirs, ensure_private_dir, prune_dir};
+use super::dirs::{PrunePolicy, RuntimeDirs, prune_dir};
 
 /// Largest number of bytes stored in one spill file.
 pub const MAX_SPILL_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -65,7 +65,7 @@ pub struct SpilledFile {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Spill {
-    dir: PathBuf,
+    dirs: RuntimeDirs,
 }
 
 impl Spill {
@@ -81,9 +81,7 @@ impl Spill {
     /// ```
     #[must_use]
     pub fn new(dirs: &RuntimeDirs) -> Self {
-        Self {
-            dir: dirs.spill_dir(),
-        }
+        Self { dirs: dirs.clone() }
     }
 
     /// Prunes old files, then stores `content` (cut at [`MAX_SPILL_FILE_BYTES`]) in a new file
@@ -106,12 +104,11 @@ impl Spill {
     /// # }
     /// ```
     pub async fn write(&self, content: &[u8]) -> Result<SpilledFile> {
-        ensure_private_dir(&self.dir).await?;
-        prune_dir(&self.dir, spill_policy(), SystemTime::now()).await?;
+        let dir = self.dirs.spill_dir();
+        self.dirs.ensure_private_dir(&dir).await?;
+        prune_dir(&dir, spill_policy(), SystemTime::now()).await?;
 
-        let path = self
-            .dir
-            .join(format!("spill-{}.txt", uuid::Uuid::new_v4().simple()));
+        let path = dir.join(format!("spill-{}.txt", uuid::Uuid::new_v4().simple()));
         let stored = content[..content.len().min(MAX_SPILL_FILE_BYTES)].to_vec();
         let original_bytes = content.len();
         let truncated = stored.len() < original_bytes;
@@ -164,6 +161,21 @@ mod tests {
             let mode = std::fs::metadata(&file.path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_refuses_a_linked_state_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let root = temp.path().join("state");
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+
+        let written = Spill::new(&RuntimeDirs::from_root(root)).write(b"x").await;
+
+        assert!(written.is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[tokio::test]
