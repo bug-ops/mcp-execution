@@ -45,11 +45,11 @@ fn record_key_ignores_the_fragment_only() {
 #[test]
 fn record_key_and_secret_bytes_debug_show_no_secret() {
     let key = key("https://SENTINELuser:SENTINELpw@example.test/SENTINELpath?t=SENTINELquery");
-    let secret = SecretBytes::new(b"SENTINELsecret".to_vec());
+    let payload = SecretBytes::new(b"SENTINELsecret".to_vec());
 
-    let text = format!("{key:?} {secret:?}");
+    let text = format!("{key:?} {payload:?}");
 
-    assert!(!text.contains("SENTINEL"), "{text}");
+    assert!(!text.contains("SENTINEL"));
 }
 
 #[test]
