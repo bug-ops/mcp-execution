@@ -47,7 +47,9 @@ pub struct CheckArgs {
 pub enum ScriptsAction {
     /// List saved scripts by signature, without their bodies
     List(ScriptsArgs),
-    /// Check saved scripts against the server's current tools (exit 5 on problems)
+    /// Check saved scripts against the metadata recorded at generation (exit 5 on problems)
+    ///
+    /// Connects to no server. Use `drift` to compare the recorded metadata with the live server.
     Check(CheckArgs),
 }
 

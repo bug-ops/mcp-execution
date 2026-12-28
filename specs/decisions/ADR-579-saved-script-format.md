@@ -31,7 +31,7 @@ related:
 ## 1. Context
 
 A saved script is model-written code that runs again later. It must be validated without executing it, listed by
-signature without its body, checked against the server's current tools, and survive regeneration of both the skill and
+signature without its body, checked against the tools recorded at generation, and survive regeneration of both the skill and
 the server directory. A server directory is replaced wholesale on every `generate`
 (`crates/mcp-files/src/filesystem.rs:816-840`), so it cannot hold scripts. The skill directory receives one file,
 `SKILL.md` (`crates/mcp-cli/src/commands/skill.rs:336-352`), so `<skill-dir>/scripts/` is free and is the location
@@ -85,7 +85,7 @@ the Agent Skills format provides.
   implementer and stated in the skill spec; proposed starting point is small, for example 64 KiB per script and 50
   scripts).
 - `generate` and `skill` never touch `scripts/`; nothing in `scripts/` is executed by any command.
-- `check` never modifies anything and reports scripts that reference tools the server no longer has.
+- `check` never modifies anything and reports scripts that reference tools missing from the recorded metadata.
 
 ## 5. Recommendation
 

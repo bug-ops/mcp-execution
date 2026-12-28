@@ -1508,6 +1508,7 @@ dependencies = [
 name = "mcp-execution-core"
 version = "0.13.0"
 dependencies = [
+ "dirs",
  "jiff",
  "libc",
  "proptest",
@@ -1574,7 +1575,9 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-util",

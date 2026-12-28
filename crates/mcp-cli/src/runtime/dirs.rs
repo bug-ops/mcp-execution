@@ -1,24 +1,16 @@
 //! Per-OS runner state directories and bounded pruning of what they hold.
 //!
 //! All runner-owned state (spill files, journals, the journal key, per-run scratch) lives under
-//! one root:
-//!
-//! | OS | Root |
-//! |----|------|
-//! | Linux | `dirs::state_dir()/mcp-execution` |
-//! | macOS | `dirs::data_local_dir()/mcp-execution` |
-//! | Windows | `%LOCALAPPDATA%/mcp-execution` (absolute), else `dirs::data_local_dir()/mcp-execution` |
+//! the state root of [`mcp_execution_core::state_dir`], which also states the permissions.
 //!
 //! The policy file lives under the config directory instead; on Windows that is an absolute
-//! `%APPDATA%`, else `dirs::config_dir()`.
-//!
-//! A missing base directory is an error, never a silent temp-dir fallback. On Unix the
-//! directories are `0700`; on Windows the profile ACL applies and no mode bits are set.
+//! `%APPDATA%`, else `dirs::config_dir()`. A missing base directory is an error there too.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use mcp_execution_core::state_dir::{self, BaseDirKind, STATE_DIR_NAME};
 
 /// How long a per-run scratch directory is kept before pruning removes it.
 pub const RUN_DIR_RETENTION: Duration = Duration::from_hours(24);
@@ -30,7 +22,6 @@ pub const MAX_RUN_DIRS: usize = 32;
 /// keeps its scratch.
 pub const RUN_DIR_COUNT_PRUNE_MIN_AGE: Duration = Duration::from_secs(600);
 
-const STATE_DIR_NAME: &str = "mcp-execution";
 const POLICY_FILE_NAME: &str = "policy.json";
 
 /// Identifier of one `run` invocation; names its scratch directory.
@@ -142,12 +133,7 @@ impl RuntimeDirs {
     /// assert!(dirs.root().ends_with("mcp-execution"));
     /// ```
     pub fn resolve() -> Result<Self> {
-        let base = absolute_base(
-            platform_state_base()
-                .context("cannot determine the state directory for this platform")?,
-            "state",
-        )?;
-        Ok(Self::from_root(base.join(STATE_DIR_NAME)))
+        Ok(Self::from_root(state_dir::state_root()?))
     }
 
     pub(crate) const fn from_root(root: PathBuf) -> Self {
@@ -255,10 +241,10 @@ impl RuntimeDirs {
     /// assert!(path.ends_with("policy.json"));
     /// ```
     pub fn policy_path() -> Result<PathBuf> {
-        let base = absolute_base(
+        let base = state_dir::absolute_base(
             platform_config_base()
                 .context("cannot determine the config directory for this platform")?,
-            "config",
+            BaseDirKind::Config,
         )?;
         Ok(base.join(STATE_DIR_NAME).join(POLICY_FILE_NAME))
     }
@@ -293,30 +279,6 @@ const RUN_DIRS_POLICY: PrunePolicy = PrunePolicy {
     count_prune_min_age: RUN_DIR_COUNT_PRUNE_MIN_AGE,
 };
 
-/// Refuses a relative platform base, which a relative `HOME` or XDG variable would make depend on
-/// the working directory.
-fn absolute_base(base: PathBuf, kind: &str) -> Result<PathBuf> {
-    anyhow::ensure!(
-        base.is_absolute(),
-        "the {kind} directory '{}' is not an absolute path; check HOME and the XDG base directory variables",
-        base.display()
-    );
-    Ok(base)
-}
-
-#[cfg(target_os = "linux")]
-fn platform_state_base() -> Option<PathBuf> {
-    dirs::state_dir()
-}
-
-#[cfg(windows)]
-fn platform_state_base() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(dirs::data_local_dir)
-}
-
 #[cfg(windows)]
 fn platform_config_base() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
@@ -328,11 +290,6 @@ fn platform_config_base() -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn platform_config_base() -> Option<PathBuf> {
     dirs::config_dir()
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn platform_state_base() -> Option<PathBuf> {
-    dirs::data_local_dir()
 }
 
 /// Creates `path` (and parents) as a private directory and refuses a symlink there.
@@ -355,59 +312,7 @@ fn platform_state_base() -> Option<PathBuf> {
 /// # }
 /// ```
 pub async fn ensure_private_dir(path: &Path) -> Result<()> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || ensure_private_dir_blocking(&path))
-        .await
-        .context("directory creation task failed")?
-}
-
-/// Creates (truncating) a regular file at `path` without following a symlink, mode `0600` on
-/// Unix. Shared by the spill and journal writers.
-///
-/// # Errors
-///
-/// Returns an error when the file cannot be created or restricted.
-pub(crate) fn create_private_file(path: &Path) -> Result<std::fs::File> {
-    let file = mcp_execution_core::open_confined_write(path)
-        .with_context(|| format!("cannot create {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("cannot restrict {}", path.display()))?;
-    }
-    Ok(file)
-}
-
-/// Blocking form of [`ensure_private_dir`].
-pub(crate) fn ensure_private_dir_blocking(path: &Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(path)
-        .with_context(|| format!("cannot create {}", path.display()))?;
-
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("cannot inspect {}", path.display()))?;
-    anyhow::ensure!(
-        meta.is_dir(),
-        "{} is not a directory (symlinks are refused)",
-        path.display()
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("cannot restrict {}", path.display()))?;
-        }
-    }
-    Ok(())
+    Ok(state_dir::ensure_private_dir(path).await?)
 }
 
 /// Removes entries of `dir` until it satisfies `policy`; returns how many were removed.
@@ -522,15 +427,6 @@ mod tests {
     #[cfg(unix)]
     use crate::commands::common::test_isolation::process_per_test;
 
-    #[test]
-    fn absolute_base_refuses_a_relative_directory_and_names_it() {
-        let error = absolute_base(PathBuf::from("relative/home/.local/state"), "state")
-            .expect_err("a relative base must be refused");
-        let message = error.to_string();
-        assert!(message.contains("relative/home/.local/state"), "{message}");
-        assert!(message.contains("not an absolute path"), "{message}");
-    }
-
     // Unix only: on Windows the base comes from LOCALAPPDATA/APPDATA or the known-folder API, not
     // from HOME, so a relative HOME cannot reach it.
     #[cfg(unix)]
@@ -552,12 +448,6 @@ mod tests {
             );
             assert!(message.contains("relative/home"), "{name}: {message}");
         }
-    }
-
-    #[test]
-    fn absolute_base_keeps_an_absolute_directory() {
-        let base = std::env::current_dir().unwrap();
-        assert_eq!(absolute_base(base.clone(), "config").unwrap(), base);
     }
 
     fn touch(path: &Path, bytes: usize, age: Duration) {
@@ -643,24 +533,6 @@ mod tests {
                 .unwrap(),
             0
         );
-    }
-
-    #[tokio::test]
-    async fn ensure_private_dir_creates_and_rejects_a_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("a").join("b");
-        ensure_private_dir(&dir).await.unwrap();
-        assert!(dir.is_dir());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0);
-        }
-
-        let file = temp.path().join("file");
-        std::fs::write(&file, "x").unwrap();
-        assert!(ensure_private_dir(&file).await.is_err());
     }
 
     #[test]

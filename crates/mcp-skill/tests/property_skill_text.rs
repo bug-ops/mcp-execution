@@ -6,6 +6,7 @@
     reason = "the shared oracle reports a form by panicking, which proptest shrinks"
 )]
 
+#[expect(dead_code, reason = "this crate uses a subset of the shared helpers")]
 mod inert_oracle;
 
 use inert_oracle::{PAYLOADS, assert_inert};

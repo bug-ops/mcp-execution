@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use http::header::AUTHORIZATION;
 use http::{HeaderName, HeaderValue};
+use mcp_execution_core::untrusted::MAX_UNTRUSTED_FIELD_LEN;
 use rmcp::model::{ErrorData, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_client::{StreamableHttpError, StreamableHttpPostResponse};
 
@@ -15,6 +16,14 @@ use super::error_reply;
 const MIN_SECRET_LEN: usize = 6;
 
 const WITHHELD: &str = "withheld: it repeats part of the request";
+
+const TOO_LONG: &str = "cut: it is too long";
+
+/// Cuts server text to the length of a field, so that it cannot flood an error or a log (#909).
+fn bounded(mut text: String) -> String {
+    text.truncate(text.floor_char_boundary(MAX_UNTRUSTED_FIELD_LEN));
+    text
+}
 
 /// The parts of one request that may be secret: the path, query and userinfo of its URL, and
 /// the values of the caller's headers.
@@ -80,12 +89,13 @@ impl RequestSecrets {
         if self.repeated_in(&text) {
             WITHHELD.to_owned()
         } else {
-            text
+            bounded(text)
         }
     }
 
-    /// A `WWW-Authenticate` value. One that repeats the request is cut to what tells the kind
-    /// of refusal: a server that names its metadata often repeats the path of the request.
+    /// A `WWW-Authenticate` value. One that repeats the request, or is too long, is cut to what
+    /// tells the kind of refusal: a server that names its metadata often repeats the path of the
+    /// request.
     fn challenge_text(&self, header: String) -> String {
         let challenge = BearerChallenge::parse(&header);
         // Looked for apart from the header, where its quoted pairs would hide it.
@@ -93,15 +103,18 @@ impl RequestSecrets {
             .as_ref()
             .and_then(|challenge| challenge.scope.as_ref())
             .is_some_and(|scope| self.repeated_in(&scope.value));
-        if !scope_repeats && !self.repeated_in(&header) {
+        let repeats = scope_repeats || self.repeated_in(&header);
+        if !repeats && header.len() <= MAX_UNTRUSTED_FIELD_LEN {
             return header;
         }
+        let note = if repeats { WITHHELD } else { TOO_LONG };
         match challenge {
             Some(mut challenge) => {
                 challenge.scope = challenge.scope.filter(|_| !scope_repeats);
-                challenge.reduced(WITHHELD)
+                challenge.reduced(note)
             }
-            None => WITHHELD.to_owned(),
+            None if repeats => WITHHELD.to_owned(),
+            None => bounded(header),
         }
     }
 
@@ -119,8 +132,8 @@ impl RequestSecrets {
         repeats
     }
 
-    /// `error` without the request URL, which `reqwest` prints in `Display` and `Debug`, and
-    /// without the response body, which `rmcp` quotes.
+    /// `error` without the request URL, which `reqwest` prints in `Display` and `Debug`, without
+    /// the response body, which `rmcp` quotes, and with the server's header values bounded.
     pub(super) fn clean(
         &self,
         error: StreamableHttpError<reqwest::Error>,
@@ -335,6 +348,37 @@ mod tests {
         let text = secrets.challenge_text(r#"Basic realm="tenant-42""#.to_owned());
 
         assert_eq!(text, WITHHELD);
+    }
+
+    #[test]
+    fn an_oversized_challenge_is_cut_and_still_tells_the_refusal() {
+        let secrets = secrets("https://h/mcp");
+        let long = "s".repeat(4 * MAX_UNTRUSTED_FIELD_LEN);
+        let header = format!(r#"Bearer error="insufficient_scope", scope="{long}""#);
+
+        let text = secrets.challenge_text(header);
+
+        assert!(text.len() < MAX_UNTRUSTED_FIELD_LEN + 100, "{text}");
+        let challenge = BearerChallenge::parse(&text).unwrap();
+        assert!(challenge.insufficient_scope, "{text}");
+        assert_eq!(
+            challenge.kept_scope(),
+            Some(&long[..MAX_UNTRUSTED_FIELD_LEN])
+        );
+    }
+
+    #[test]
+    fn an_oversized_challenge_of_another_scheme_is_cut() {
+        let secrets = secrets("https://h/mcp");
+        let header = format!(
+            r#"Basic realm="{}""#,
+            "\u{e9}".repeat(MAX_UNTRUSTED_FIELD_LEN)
+        );
+
+        let text = secrets.challenge_text(header);
+
+        assert!(text.len() <= MAX_UNTRUSTED_FIELD_LEN);
+        assert!(text.starts_with("Basic realm="), "{text}");
     }
 
     #[test]

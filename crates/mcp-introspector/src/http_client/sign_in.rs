@@ -15,19 +15,19 @@ use crate::{has_authorization_header, has_userinfo};
 
 /// Why the server refused a message.
 #[derive(Debug, Clone)]
-enum Refusal {
+pub(super) enum Refusal {
     SignIn,
     Scope(Option<String>),
 }
 
 impl Refusal {
     /// A 401 with a `Bearer` challenge asks for a sign-in.
-    fn unauthorized(challenge: &str) -> Option<Self> {
+    pub(super) fn unauthorized(challenge: &str) -> Option<Self> {
         BearerChallenge::parse(challenge).map(|_| Self::SignIn)
     }
 
     /// A 403 asks for more scope only when its `Bearer` challenge says `insufficient_scope`.
-    fn forbidden(challenge: &str) -> Option<Self> {
+    pub(super) fn forbidden(challenge: &str) -> Option<Self> {
         let challenge = BearerChallenge::parse(challenge)?;
         challenge.insufficient_scope.then(|| {
             Self::Scope(
@@ -76,6 +76,11 @@ impl SignInGate {
                 && !Url::parse(url).is_ok_and(|url| has_userinfo(&url))
         });
         Self(without_credential.then(|| server.clone()))
+    }
+
+    /// Whether a refusal of this connection is reported as such.
+    pub(super) const fn is_open(&self) -> bool {
+        self.0.is_some()
     }
 
     /// `error` of a handshake, replaced when one of its messages was refused.
@@ -134,9 +139,7 @@ mod tests {
             )
             .build()
             .unwrap();
-        SignInGate::new(&ServerId::new("s").unwrap(), &config)
-            .0
-            .is_some()
+        SignInGate::new(&ServerId::new("s").unwrap(), &config).is_open()
     }
 
     #[test]

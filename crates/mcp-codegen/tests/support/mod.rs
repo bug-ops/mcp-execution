@@ -4,7 +4,7 @@
 //! runtime-bridge execution harness so every test crate reaches them through `mod support;`
 //! instead of copying them.
 
-#![allow(
+#![expect(
     dead_code,
     reason = "shared by several test crates; each uses a subset"
 )]

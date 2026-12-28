@@ -10,6 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
+use mcp_execution_core::state_dir::create_private_file;
 use mcp_execution_core::{ServerId, ToolName, counted, lower_hex};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -18,9 +19,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::dirs::{
-    PrunePolicy, RunId, RuntimeDirs, create_private_file, ensure_private_dir, prune_dir,
-};
+use super::dirs::{PrunePolicy, RunId, RuntimeDirs, ensure_private_dir, prune_dir};
 
 /// Most entries written to one journal.
 pub const MAX_JOURNAL_ENTRIES: usize = 2000;

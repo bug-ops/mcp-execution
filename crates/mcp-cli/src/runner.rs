@@ -1081,7 +1081,7 @@ mod tests {
                 "raw untrusted peer line"
             );
             tracing::debug!(target: "mcp_execution_cli", "own debug event");
-            tracing::info!(target: "rmcp::service", "rmcp info event");
+            tracing::info!(target: "rmcp::handler", "rmcp info event");
         });
 
         String::from_utf8(buf.lock().unwrap().clone()).unwrap()
@@ -1143,7 +1143,13 @@ mod tests {
         if !process_per_test("the_cap_does_not_raise_rmcp_above_the_base_filter") {
             return;
         }
-        for env in ["error", "rmcp=error", "rmcp::transport=debug"] {
+        for env in [
+            "error",
+            "warn",
+            "rmcp=error",
+            "info,rmcp=error",
+            "rmcp::transport=debug",
+        ] {
             let filter = log_filter(false, LogProfile::Standard, Some(EnvFilter::new(env)));
             let written = captured_log(filter.unwrap());
             assert!(!written.contains("rmcp info event"), "{env}: {written}");

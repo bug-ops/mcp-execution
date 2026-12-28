@@ -393,8 +393,9 @@ default). The subscriber applies base, then cap, then the format layer.
 
 **AND filter (#702).** An event is emitted only if the base filter enables it **and** the cap does, so the cap only
 lowers verbosity. The cap is a `Targets` filter parsed from `cap_filter_directives(&base.to_string())`: `rmcp` at
-`info` (`warn` for the quiet profile default) and the HTTP client transport at `error` ([[../core/spec]]), plus the
-base filter's `rmcp::` target directives (without span or
+`info` (`warn` for the quiet profile default), the HTTP client transport at `error` and its `reqwest` module
+`rmcp::transport::common::reqwest::streamable_http_client` off and `rmcp::service` at `error` (#909, [[../core/spec]]),
+plus the base filter's `rmcp::` target directives (without span or
 field parts) as exemptions. `cap_filter_directives` returns a `trace` default; `rmcp_log_cap_targets!` (#815) replaces
 it with the base filter's max level hint and clamps every cap directive to that hint, so the combined hint follows the
 base filter at every level (`error` gives ERROR, `warn` gives WARN) (#713). With the `info` cap:
@@ -406,16 +407,13 @@ base filter at every level (`error` gives ERROR, `warn` gives WARN) (#713). With
 | `RUST_LOG=rmcp=debug` | up to `info` |
 | `RUST_LOG=rmcp=error` | errors only |
 | `RUST_LOG=rmcp::transport=debug` | `rmcp::transport` up to `debug`, nothing else under `rmcp` |
+| `RUST_LOG=rmcp::service=info` | `rmcp::service` up to `info`, which includes the whole handshake answer of a server |
 
 The last row is the escape hatch: a directive naming an `rmcp::` submodule is a deliberate request and is not capped.
 Directives with a span or field part are not exempt.
 
-The cap is level-based, not a content filter: `rmcp` also logs a `Debug`-formatted peer
-notification at `info` (`service.rs`'s `tracing::info!(?notification, ...)`), which an `info` cap
-does not suppress. That site is mitigated (`?` renders via `Debug`, which escapes
-control characters, unlike the raw-`Display` `message`-field sites this cap targets), not
-eliminated — the full notification content still reaches stderr. Closing it would require
-content-level sanitization of `rmcp`'s own event, not a level directive, and is out of scope here.
+The levels of the table hold outside the targets capped above: `rmcp::service` emits only errors unless a directive names
+it (#909). The cap is level-based, not a content filter: an event it lets through is not sanitized.
 
 Being a pure function (no `std::env` access), `log_filter` is unit-tested directly with a scoped
 subscriber rather than by mutating `RUST_LOG` in-process (parallel test threads share one
@@ -1463,10 +1461,10 @@ Architect-approved rulings, relayed by the lead, 2026-11-24; all are built and w
 
 ## 18. Journal, Dry Run, Policy and Harness (as built)
 
-### Runner state directories (`runtime/dirs.rs`, `platform_state_base`)
+### Runner state directories (`runtime/dirs.rs`, `mcp_execution_core::state_dir`)
 
 All runner-owned state (spill files, journals, `journal.key`, per-run scratch) lives under one root,
-`<base>/mcp-execution`, where `<base>` is per OS:
+`<base>/mcp-execution`, resolved by `state_dir::state_root` ([[../core/spec]], #897), where `<base>` is per OS:
 
 | OS | Base |
 |----|------|

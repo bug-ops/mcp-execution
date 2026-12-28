@@ -136,6 +136,8 @@ sections 16 to 19.
   call-time definition check (D7) is implemented (#876), and so are sources, approval and expansion.
 - Accepted: `specs/decisions/ADR-884-distribution-channels.md` (#884), how the MCP server is distributed: a `cargo`
   entry in the official MCP Registry (#883) and a plugin bundle (#885) now, an npm wrapper only when users ask.
+- Accepted: `specs/decisions/ADR-897-sign-in-storage.md` (#897), how sign-in records of remote servers are stored, and
+  the residual risks of the sign-in feature (#787).
 
 `mcp-server` and `mcp-cli` are **parallel front doors** onto the same lower
 four crates (`introspector`/`codegen`/`files`/`skill`) — they do not depend

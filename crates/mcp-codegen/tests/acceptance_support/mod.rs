@@ -3,11 +3,6 @@
 //! Complements `support/mod.rs` (toolchain checks and the bridge harness) with a scriptable fake
 //! MCP server and a runner for `node --experimental-strip-types <tool>.ts '<json>'`.
 
-#![allow(
-    dead_code,
-    reason = "shared by several test crates; each uses a subset"
-)]
-
 use mcp_execution_codegen::{GeneratedCode, PackageGenerator};
 use mcp_execution_core::{ServerConfig, ServerId, ToolName};
 use mcp_execution_introspector::{ServerCapabilities, ServerInfo, ToolInfo};

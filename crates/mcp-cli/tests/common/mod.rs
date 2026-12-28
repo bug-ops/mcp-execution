@@ -4,7 +4,7 @@
 //! Included only by test files gated on the `test-fixtures` feature, which builds
 //! `fixture-tools-mcp-server`.
 
-#![allow(
+#![expect(
     dead_code,
     reason = "shared by several test crates; each uses a subset"
 )]

@@ -7,6 +7,7 @@
     reason = "test, bench and example code may panic on failure"
 )]
 
+#[expect(dead_code, reason = "this crate uses a subset of the shared helpers")]
 mod acceptance_support;
 
 use acceptance_support::{file, server_info, tool};

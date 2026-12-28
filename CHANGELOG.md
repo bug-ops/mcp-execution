@@ -60,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`mcp-execution-core`, `-introspector`, `-cli`**: internal storage layer for sign-in records and shared state directory functions, with no user-visible change yet; issue #897 (#929)
 - **Tests**: resolve CodeQL alerts in the challenge redaction test (#911)
 - **Workspace**: five library crates forbid unsafe code and lint suppressions require a reason; issues #811, #829, #830 (#859)
 - **CI**: Windows release binaries are built and checked on pull requests; issue #842 (#859)
@@ -73,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`mcp-execution-core`**: on Unix, `resolve_confined_path` no longer creates a directory through a link planted during the walk; issue #777 (#919)
 - **`mcp-execution-core`**: `resolve_confined_path` reports an unreadable target directory instead of treating the target as absent; issue #777 (#919)
+- **`mcp-execution-core`, `-introspector`, `-cli`, `-server`**: text of a remote server in the transport log is bounded, one noisy `rmcp` log target is off and `rmcp::service` logs errors only unless a directive names them, so `mcp-execution-server` no longer logs a failed tool call by default (#927); issue #909 (#929)
+- **`mcp-execution-introspector`**: a `Bearer` challenge on a later or non-ASCII `WWW-Authenticate` line is reported as sign-in required, not as a connection failure; issue #904 (#929)
+- **`mcp-execution-introspector`**: a successful command no longer logs an error when the HTTP session is closed or its deletion fails; issue #907 (#929)
+- **`mcp-execution-cli`**: `scripts check` help and documentation say it compares with the metadata recorded at generation; issue #906 (#929)
 - **`mcp-execution-cli`**: `setup` names the servers of every configuration source instead of requiring `~/.claude/mcp.json`; issue #893 (#895)
 - **`mcp-execution-cli`**: `call` and `run --save` name the cause of a file failure; issue #887 (#894)
 - **`mcp-execution-introspector`**: errors and logs no longer hold the request URL or HTTP error bodies; issue #888 (#894)

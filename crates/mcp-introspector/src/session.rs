@@ -22,8 +22,17 @@ use crate::{
     connect_http_client, spawn_introspection_child, stdio_halves, take_child_stdio,
 };
 
-/// Longest wait for the protocol layer to wind down in [`Session::close`].
+/// Longest wait for the protocol layer to wind down when a client is closed.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// Closes the connection to `server` and waits, at most [`CLOSE_GRACE`], for its task, which
+/// deletes the session of an HTTP server. A dropped client is cancelled with the runtime, so
+/// neither would happen (#907).
+pub async fn close_client(server: &ServerId, client: &mut RunningService<RoleClient, ()>) {
+    if let Err(error) = client.close_with_timeout(CLOSE_GRACE).await {
+        tracing::warn!(server = %server, %error, "MCP client task ended abnormally");
+    }
+}
 
 /// Per-call timeout, validated to `1..=600` seconds.
 ///
@@ -375,9 +384,7 @@ impl Session {
     /// # }
     /// ```
     pub async fn close_with_exit_grace(mut self, grace: Duration) {
-        if let Err(error) = self.client.close_with_timeout(CLOSE_GRACE).await {
-            tracing::warn!(server = %self.server_id, %error, "MCP client task ended abnormally");
-        }
+        close_client(&self.server_id, &mut self.client).await;
         if let Some(mut child) = self.child.take()
             && (grace.is_zero()
                 || !matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))))
