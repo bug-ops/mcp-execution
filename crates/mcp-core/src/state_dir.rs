@@ -192,7 +192,8 @@ pub fn absolute_base(base: PathBuf, kind: BaseDirKind) -> Result<PathBuf, StateD
 
 /// Creates `path` (and parents) as a private directory and refuses a symlink there.
 ///
-/// On Unix the leaf is forced to `0700`, also when it pre-existed with looser bits.
+/// On Unix the leaf is forced to `0700`, also when it pre-existed with looser bits. A trailing
+/// separator or `/.` is ignored.
 ///
 /// # Errors
 ///
@@ -208,6 +209,10 @@ pub fn absolute_base(base: PathBuf, kind: BaseDirKind) -> Result<PathBuf, StateD
 /// ensure_private_dir_blocking(&temp.path().join("state")).unwrap();
 /// ```
 pub fn ensure_private_dir_blocking(path: &Path) -> Result<(), StateDirError> {
+    // `symlink_metadata` follows a link before a trailing separator or `/.` (#938).
+    let path = path.components().collect::<PathBuf>();
+    let path = path.as_path();
+
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -274,13 +279,14 @@ pub async fn ensure_private_dir(path: &Path) -> Result<(), StateDirError> {
 ///
 /// [`ensure_private_dir_blocking`] examines only the leaf, so a symlinked parent is followed. This
 /// function applies it to `root` and then to each level below, so a linked level is refused before
-/// anything below it is created or changed. `root` must be absolute; the directories above it are
-/// not examined. `dir` may be `root` itself.
+/// anything below it is created or changed. The directories above `root` are not examined. `dir`
+/// may be `root` itself.
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError::OutsideRoot`], creating nothing, when `dir` is not at or below `root`
-/// or holds `..` below it, and otherwise the error of [`ensure_private_dir_blocking`] for the
+/// Returns [`StateDirError::NotAbsolute`] for a relative `root` and
+/// [`StateDirError::OutsideRoot`] when `dir` is not at or below `root` or holds `..` below it, both
+/// creating nothing, and otherwise the error of [`ensure_private_dir_blocking`] for the
 /// first level that fails.
 ///
 /// # Examples
@@ -294,6 +300,7 @@ pub async fn ensure_private_dir(path: &Path) -> Result<(), StateDirError> {
 /// assert!(ensure_private_dir_below_blocking(&root, temp.path()).is_err());
 /// ```
 pub fn ensure_private_dir_below_blocking(root: &Path, dir: &Path) -> Result<(), StateDirError> {
+    absolute_base(root.to_path_buf(), BaseDirKind::State)?;
     let below = dir
         .strip_prefix(root)
         .ok()
@@ -614,6 +621,43 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, kept);
+    }
+
+    /// A trailing separator or `/.` follows a link, so the link check must not see either (#938).
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_directory_spelled_with_a_trailing_separator_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, temp.path().join("state")).unwrap();
+
+        for suffix in ["/", "/.", "//", "/./"] {
+            let root = PathBuf::from(format!("{}/state{suffix}", temp.path().display()));
+            for outcome in [
+                ensure_private_dir_blocking(&root),
+                ensure_private_dir_below_blocking(&root, &root.join("sign-in")),
+            ] {
+                assert!(
+                    matches!(outcome, Err(StateDirError::NotDirectory { .. })),
+                    "{suffix}: {outcome:?}"
+                );
+            }
+        }
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_relative_state_root_is_refused_and_creates_nothing() {
+        let root = Path::new("relative-state-root-that-must-not-appear");
+
+        let outcome = ensure_private_dir_below_blocking(root, &root.join("sign-in"));
+
+        assert!(
+            matches!(outcome, Err(StateDirError::NotAbsolute { .. })),
+            "{outcome:?}"
+        );
+        assert!(!root.exists());
     }
 
     #[cfg(unix)]

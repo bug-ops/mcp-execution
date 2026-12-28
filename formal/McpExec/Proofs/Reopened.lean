@@ -178,7 +178,7 @@ private theorem obtain_log (adv : Adversary) (d : Ino) (name : Name) (w : World)
         | exist =>
           obtain ⟨new, log, says⟩ := retried
           exact ⟨new, by dsimp only; rw [secondLook_world]; exact log, says⟩
-        | noent | notdir | isdir | loop => exact ⟨mk :: first, mkLog, trivial⟩
+        | noent | notdir | isdir | loop | notRegular => exact ⟨mk :: first, mkLog, trivial⟩
 
 private theorem reopen_log (adv : Adversary) (base : Ino) (names : List Name) :
     ∀ (d : Ino) (held : List (Name × Ino)) (w : World), heldDir base held = d →

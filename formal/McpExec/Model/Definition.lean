@@ -1,7 +1,7 @@
 import McpExec.Model.Fingerprint
 
 /-! `DefinitionFingerprint::compute` over texts that are already masked. Which parts of a text are
-credentials (`masking.rs`) is outside the model. -/
+credentials is `Model/Masking.lean`, compared with `masking.rs` by the differential test only. -/
 
 namespace McpExec.Model
 

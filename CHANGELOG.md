@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **`mcp-execution-core`**: writes refuse FIFOs, sockets and other special files, and on Windows also deduplicated files and cloud placeholders; `HeldDir::publish_dir` returns `PublishError`, and `ensure_private_dir_below` refuses a relative root; issues #934, #931, #938 (#945)
+- **`mcp-execution-files`**: exports deeper than 64 directories are refused with `FilesResourceKind::ExportDepth`, and the `RollbackFailed` message changed; issues #935, #933 (#945)
+- **`mcp-execution-introspector`**: `SignInStore::new` takes the state root instead of the store directory; issue #938 (#945)
+- **`mcp-execution-skill`, `-server`**: an `output_path` spelled as a directory is refused; issue #939 (#945)
 - **`mcp-execution-core`**: `resolve_confined_path` and `ConfinementTarget` are replaced by `resolve_confined_dir`, `-file` and `-segment`, which return `HeldDir`, `FileTarget` or `DirTarget` and take an `EntryName`; issues #912, #914 (#940)
 - **`mcp-execution-core`**: the confinement walk refuses `..` and an absolute path in `relative_dirs`, keeps the caller's spelling of existing directories, on macOS returns `Io` for a walk ending in a directory without search permission, and on Unix targets other than Linux, Android and Apple platforms needs read permission on each directory it goes through; issue #777 (#919)
 - **`mcp-execution-skill`, `-server`**: `resolve_skill_output_path` returns `FileTarget`, and `resolve_output_dir` returns `DirTarget` without creating the server directory; issue #912 (#940)
@@ -80,6 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mcp-execution-cli`, `-server`**: a FIFO at a write target no longer hangs `skill` and `save_skill`; issue #934 (#945)
+- **`mcp-execution-files`**: concurrent exports of one target from several processes succeed, and the export benchmark runs every group; issues #933, #932 (#945)
 - **`mcp-execution-core`**: a segment spelled in another case no longer refuses in-segment links; issue #918 (#940)
 - **`mcp-execution-introspector`**: a failed HTTP handshake deletes the session it opened; issue #926 (#940)
 - **`mcp-execution-server`**: a failed tool call logs one warning with the tool name and error code; issue #927 (#940)
@@ -135,6 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`mcp-execution-core`**: on Windows a write refuses a link at the target name through the handle it opened; issue #931 (#945)
+- **`mcp-execution-introspector`**: the sign-in store refuses a linked state root; issue #938 (#945)
 - **`mcp-execution-core`, `-files`, `-skill`, `-server`, `-cli`**: confined writes and package exports go through the directory the walk checked instead of reopening its path; issue #912 (#940)
 - **`mcp-execution-core`**: on Windows the walk holds each directory without delete sharing; issue #913 (#940)
 - **`mcp-execution-cli`**: every writer under the state root checks the whole chain before writing or pruning; issue #925 (#940)
@@ -153,6 +161,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **Specs**: ADR-897 records the unsalted record-name risk, and the masking rules have an executable formal model; issues #930, #937 (#945)
 - Runnable examples for `SignInStore` methods, and the hand-bumped formal gate pins in `CONTRIBUTING.md`; issues #928, #917 (#940)
 
 ## [0.13.0] - 2026-11-30

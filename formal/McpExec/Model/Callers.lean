@@ -1,6 +1,6 @@
 import McpExec.Model.Path
 
-/-! The pre-checks callers run before `resolve_confined_path`. -/
+/-! The pre-checks callers run before `resolve_confined_dir` and `resolve_confined_file`. -/
 
 namespace McpExec.Model
 

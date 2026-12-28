@@ -62,7 +62,7 @@ impl SecretStore for Shared {
 fn loaded_after_moving(extra: usize) -> Option<usize> {
     let dir = tempfile::tempdir().unwrap();
     let parts = Shared::default();
-    let store = SignInStore::new(dir.path().join("sign-in"), parts.clone());
+    let store = SignInStore::new(dir.path().to_path_buf(), parts.clone());
     let key = RecordKey::new(&url::Url::parse("https://example.test/mcp").unwrap());
     store.save(&key, &SecretBytes::new(vec![7; 5000])).unwrap();
     {

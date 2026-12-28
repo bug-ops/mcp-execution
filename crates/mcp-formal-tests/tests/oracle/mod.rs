@@ -1,6 +1,7 @@
 //! The oracle process and the proptest driver shared by all operations.
 
 mod env_name;
+mod masking;
 mod provenance;
 
 #[cfg(unix)]
@@ -8,6 +9,7 @@ mod confinement;
 
 use std::cell::RefCell;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -106,4 +108,22 @@ pub fn unhex(value: &Value) -> Vec<u8> {
 /// SHA-256 of a preimage the oracle returned as hex, in hex.
 pub fn sha256_of(preimage: &Value) -> String {
     hex(Sha256::digest(unhex(preimage)))
+}
+
+/// The pieces of `text` whose credential ranges are `ranges`.
+pub fn pieces(text: &str, ranges: Vec<Range<usize>>) -> Vec<Value> {
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    let kept = |part: &str| json!(["kept", hex(part)]);
+    for range in ranges {
+        if range.start > at {
+            pieces.push(kept(&text[at..range.start]));
+        }
+        pieces.push(json!(["marker"]));
+        at = range.end;
+    }
+    if at < text.len() {
+        pieces.push(kept(&text[at..]));
+    }
+    pieces
 }

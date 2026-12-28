@@ -8,9 +8,8 @@ use mcp_execution_core::{ServerConfig, argument_credentials, env_credentials, ur
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::ops::Range;
 
-use super::{Oracle, check, hex, sha256_of};
+use super::{Oracle, check, hex, pieces, sha256_of};
 
 #[derive(Debug, Clone)]
 struct Tool {
@@ -359,26 +358,8 @@ fn fingerprint_projection_agrees() {
     );
 }
 
-/// The pieces of `text` whose credential ranges are `ranges`.
-fn pieces(text: &str, ranges: Vec<Range<usize>>) -> Vec<Value> {
-    let mut pieces = Vec::new();
-    let mut at = 0;
-    let kept = |part: &str| json!(["kept", hex(part)]);
-    for range in ranges {
-        if range.start > at {
-            pieces.push(kept(&text[at..range.start]));
-        }
-        pieces.push(json!(["marker"]));
-        at = range.end;
-    }
-    if at < text.len() {
-        pieces.push(kept(&text[at..]));
-    }
-    pieces
-}
-
-/// The oracle's view of a transport with the masking already applied: the masking rules are
-/// outside the model.
+/// The oracle's view of a transport with the masking already applied: the model's preimage takes
+/// masked pieces, and `masking` compares the rules themselves.
 fn definition_input(transport: &Transport) -> Value {
     match transport {
         Transport::Stdio {

@@ -214,7 +214,8 @@ generated TypeScript runtime bridge (see NFR-SEC-023); `MAX_REQUEST_LINE_SIZE`/
 project controls); `MAX_CONCURRENT_REQUESTS` (8, server binary);
 `MAX_TOOL_FILES` (500, skill scanning); `MAX_FILE_SIZE` (1 MiB, `_meta.json`);
 `MAX_FRONTMATTER_SIZE` (8 KiB, SKILL.md YAML block); `MAX_SKILL_CONTENT_SIZE`
-(100 KiB, `save_skill`).
+(100 KiB, `save_skill`); `MAX_EXPORT_DEPTH` (64 directories above an exported
+file, `mcp-execution-files`, #935).
 
 ### 4.4 Non-repudiation / Accountability
 

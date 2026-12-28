@@ -18,12 +18,16 @@ request.
 `open_write` takes `{nodes, dir: [hex], name}`, `dir` being link-free names from `/`, and answers
 `["ok", [path..]]`: every link-free path that names the opened inode afterwards, in no particular
 order. The model has no file content: the caller shows with a marker that exactly those paths hold
-what is written. A special file (FIFO) cannot hold a marker; the caller compares device and inode
-of the listed paths instead and writes nothing.
+what is written. A special file at the name answers `["err","not_regular"]`.
 
 `resolve_existing` takes `{nodes, base: [hex], rel, hops}` and answers `["ok", names]` or
 `["err", "escape" | "io"]`. It reports no `hops_used`: a caller discards a case in the ambiguous hop
 range by asking with the hop bounds at both ends of it.
+
+`mask_argument` takes `{previous: hex | null, argument: hex}`, `mask_env_value` takes
+`{name: hex, value: hex}` and `mask_url` takes the URL as hex, every text being the UTF-8 of a Rust
+`str`. Each answers the masked text as the list of pieces that `definition_projection` takes:
+`["kept",hex]` or `["marker"]`.
 -/
 
 def hexDigit (n : UInt8) : Char :=
@@ -158,6 +162,13 @@ def pieceOfJson (json : Json) : Except String Piece := do
   | [.str "marker"] => pure .marker
   | _ => throw s!"not a piece: {json.compress}"
 
+def pieceJson : Piece → Json
+  | .kept text => tagged "kept" [hexJson text]
+  | .marker => tagged "marker" []
+
+def piecesJson (pieces : List Piece) : Json :=
+  arr (pieces.map pieceJson)
+
 def definitionOfJson (json : Json) : Except String Definition := do
   let pieces := listOfJson pieceOfJson
   match ← (← field json "transport").getStr? with
@@ -247,6 +258,7 @@ def openWriteErrno : Errno → String
   | .isdir => "isdir"
   | .loop => "loop"
   | .exist => "exist"
+  | .notRegular => "not_regular"
 
 /-- Every link-free path, at most `fuel` names long, from directory `dir` to the inode `target`
 through the listed entries. -/
@@ -321,6 +333,13 @@ def dispatch (op : String) (input : Json) : Except String Json := do
   | "entry_name" => pure (Json.bool (decide (SimpleName (← bytesOfJson input))))
   | "definition_projection" =>
     pure (Json.mkObj [("preimage", hexJson (definitionPreimage (← definitionOfJson input)))])
+  | "mask_argument" =>
+    pure (piecesJson (maskArgument (← optionOfJson bytesOfJson (← field input "previous"))
+      (← bytesOfJson (← field input "argument"))))
+  | "mask_env_value" =>
+    pure (piecesJson (maskEnvValue (← bytesOfJson (← field input "name"))
+      (← bytesOfJson (← field input "value"))))
+  | "mask_url" => pure (piecesJson (maskUrl (← bytesOfJson input)))
   | other => throw s!"unknown op: {other}"
 where
   refusal : PathRefusal → String

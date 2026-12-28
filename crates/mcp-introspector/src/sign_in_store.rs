@@ -1,10 +1,10 @@
 //! Storage of the sign-in data of remote MCP servers (issue #897).
 //!
-//! One index file and one lock file per server live in a private state directory, and the secret
-//! itself goes to a [`SecretStore`] in parts. A new secret is written to the slot the index does
-//! not name, read back, and only then made the live one by replacing the index file, so a reader
-//! never sees a mix. The adapters for the stores of the operating systems are not part of this
-//! module (issue #898).
+//! One index file and one lock file per server live in `sign-in` below the state root, and the
+//! secret itself goes to a [`SecretStore`] in parts. A new secret is written to the slot the
+//! index does not name, read back, and only then made the live one by replacing the index file, so
+//! a reader never sees a mix. The adapters for the stores of the operating systems are not part of
+//! this module (issue #898).
 //!
 //! Workspace-internal: not part of this crate's API.
 
@@ -28,6 +28,9 @@ pub use record::{PartIndex, RecordKey, Slot};
 pub use secret::MemorySecretStore;
 pub use secret::{SecretBytes, SecretStore, SecretStoreError};
 
+/// Directory of the index and lock files below the state root.
+const INDEX_DIR: &str = "sign-in";
+
 /// Longest wait for another process to release a key.
 const LOCK_WAIT: Duration = Duration::from_secs(15);
 
@@ -40,7 +43,7 @@ enum Look {
     Mismatch,
 }
 
-/// The sign-in data of all servers: the index in `dir`, the secrets in `S`.
+/// The sign-in data of all servers: the index below the state root, the secrets in `S`.
 ///
 /// All methods block; async callers use `spawn_blocking`.
 ///
@@ -52,7 +55,7 @@ enum Look {
 /// use mcp_execution_introspector::{MemorySecretStore, RecordKey, SecretBytes, SignInStore};
 ///
 /// let dir = tempfile::tempdir()?;
-/// let store = SignInStore::new(dir.path().join("sign-in"), MemorySecretStore::default());
+/// let store = SignInStore::new(dir.path().to_path_buf(), MemorySecretStore::default());
 /// let key = RecordKey::new(&url::Url::parse("https://example.com/mcp")?);
 ///
 /// store.save(&key, &SecretBytes::new(b"token".to_vec()))?;
@@ -67,13 +70,19 @@ enum Look {
 /// ```
 #[derive(Debug)]
 pub struct SignInStore<S> {
+    state_root: PathBuf,
     dir: PathBuf,
     secrets: S,
     lock_wait: Duration,
 }
 
 impl<S: SecretStore> SignInStore<S> {
-    /// A store that keeps its index in `dir` and its secrets in `secrets`. Touches no file.
+    /// A store that keeps its index in `<state_root>/sign-in` and its secrets in `secrets`.
+    /// Touches no file.
+    ///
+    /// `state_root` must be absolute. [`save`](Self::save) and [`remove`](Self::remove) refuse a
+    /// linked `state_root` or `sign-in` directory before they create anything below it; the
+    /// directories above `state_root` are not examined.
     ///
     /// # Examples
     ///
@@ -82,12 +91,14 @@ impl<S: SecretStore> SignInStore<S> {
     /// # {
     /// use mcp_execution_introspector::{MemorySecretStore, SignInStore};
     ///
-    /// let _store = SignInStore::new("sign-in".into(), MemorySecretStore::default());
+    /// let state_root = std::env::temp_dir().join("state");
+    /// let _store = SignInStore::new(state_root, MemorySecretStore::default());
     /// # }
     /// ```
-    pub const fn new(dir: PathBuf, secrets: S) -> Self {
+    pub fn new(state_root: PathBuf, secrets: S) -> Self {
         Self {
-            dir,
+            dir: state_root.join(INDEX_DIR),
+            state_root,
             secrets,
             lock_wait: LOCK_WAIT,
         }
@@ -112,7 +123,7 @@ impl<S: SecretStore> SignInStore<S> {
     /// use mcp_execution_introspector::{MemorySecretStore, RecordKey, SecretBytes, SignInStore};
     ///
     /// let dir = tempfile::tempdir()?;
-    /// let store = SignInStore::new(dir.path().join("sign-in"), MemorySecretStore::default());
+    /// let store = SignInStore::new(dir.path().to_path_buf(), MemorySecretStore::default());
     /// let key = RecordKey::new(&url::Url::parse("https://example.com/mcp")?);
     ///
     /// store.save(&key, &SecretBytes::new(b"first".to_vec()))?;
@@ -130,6 +141,8 @@ impl<S: SecretStore> SignInStore<S> {
     }
 
     /// The secret of `key`, or `None` when the server is not signed in.
+    ///
+    /// Reading the index does not check for links; only taking the lock does.
     ///
     /// Takes the lock of the key only when the stored parts do not match the index, and marks the
     /// entry unreadable when they still do not match under the lock.
@@ -151,7 +164,7 @@ impl<S: SecretStore> SignInStore<S> {
     /// use mcp_execution_introspector::{MemorySecretStore, RecordKey, SecretBytes, SignInStore};
     ///
     /// let dir = tempfile::tempdir()?;
-    /// let store = SignInStore::new(dir.path().join("sign-in"), MemorySecretStore::default());
+    /// let store = SignInStore::new(dir.path().to_path_buf(), MemorySecretStore::default());
     /// let key = RecordKey::new(&url::Url::parse("https://example.com/mcp")?);
     ///
     /// assert!(store.load(&key)?.is_none());
@@ -190,7 +203,7 @@ impl<S: SecretStore> SignInStore<S> {
     /// use mcp_execution_introspector::{MemorySecretStore, RecordKey, SecretBytes, SignInStore};
     ///
     /// let dir = tempfile::tempdir()?;
-    /// let store = SignInStore::new(dir.path().join("sign-in"), MemorySecretStore::default());
+    /// let store = SignInStore::new(dir.path().to_path_buf(), MemorySecretStore::default());
     /// let key = RecordKey::new(&url::Url::parse("https://example.com/mcp")?);
     ///
     /// store.save(&key, &SecretBytes::new(b"token".to_vec()))?;
@@ -217,7 +230,8 @@ impl<S: SecretStore> SignInStore<S> {
     /// use mcp_execution_introspector::{MemorySecretStore, SignInStore};
     /// use std::time::Duration;
     ///
-    /// let _store = SignInStore::new("sign-in".into(), MemorySecretStore::default())
+    /// let state_root = std::env::temp_dir().join("state");
+    /// let _store = SignInStore::new(state_root, MemorySecretStore::default())
     ///     .with_lock_wait(Duration::from_millis(50));
     /// ```
     #[cfg(any(test, feature = "test-fixtures"))]
@@ -228,7 +242,7 @@ impl<S: SecretStore> SignInStore<S> {
     }
 
     fn lock(&self, key: &RecordKey) -> Result<KeyLock, SignInStoreError> {
-        KeyLock::acquire(&self.dir, key, self.lock_wait)
+        KeyLock::acquire(&self.state_root, &self.dir, key, self.lock_wait)
     }
 
     fn index_path(&self, key: &RecordKey) -> PathBuf {
@@ -383,7 +397,7 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, SignInStore<MemorySecretStore>) {
         let temp = tempfile::tempdir().unwrap();
-        let store = SignInStore::new(temp.path().join("sign-in"), MemorySecretStore::default());
+        let store = SignInStore::new(temp.path().to_path_buf(), MemorySecretStore::default());
         (temp, store)
     }
 

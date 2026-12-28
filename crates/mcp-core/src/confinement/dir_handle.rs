@@ -32,7 +32,7 @@ mod unix {
     };
     use rustix::io::{Errno, retry_on_intr};
 
-    use super::super::{EntryKind, EntryName};
+    use super::super::{EntryKind, EntryName, regular_for_write};
     use super::Entry;
 
     /// Path-only or search-only access where the platform has it, so that a directory without
@@ -109,10 +109,10 @@ mod unix {
             Ok(File::from(file))
         }
 
-        /// Creates or truncates `name`; the umask decides the mode of a new file.
+        /// Creates or truncates the regular file `name`; the umask decides the mode of a new one.
         pub(in super::super) fn open_write(&self, name: &EntryName) -> io::Result<File> {
             let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
-            self.open_file(name, OFlags::TRUNC, mode)
+            regular_for_write(self.open_file(name, OFlags::TRUNC | OFlags::NONBLOCK, mode))
         }
 
         pub(in super::super) fn create_new(&self, name: &EntryName) -> io::Result<File> {
@@ -146,18 +146,25 @@ mod unix {
             Ok(unlinkat(&self.0, name.as_os_str(), AtFlags::empty())?)
         }
 
-        /// Gives up the handle before a rename, unless `name` of `parent` is no longer it.
-        pub(in super::super) fn release_as_entry(
+        /// Renames `from` of `parent` to `to`, unless `from` is no longer this directory. A
+        /// failure gives the descriptor back while `from` may still name it.
+        pub(in super::super) fn publish(
             self,
             parent: &Self,
-            name: &EntryName,
-        ) -> io::Result<()> {
-            let held = fstat(&self.0)?;
-            let named = statat(&parent.0, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-            if (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino) {
-                Ok(())
-            } else {
-                Err(super::exchanged())
+            from: &EntryName,
+            to: &EntryName,
+        ) -> Result<(), (io::Error, Option<Self>)> {
+            let held = match fstat(&self.0) {
+                Ok(held) => held,
+                Err(error) => return Err((error.into(), Some(self))),
+            };
+            match statat(&parent.0, from.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(named) if (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino) => {
+                    parent.rename(from, to).map_err(|error| (error, Some(self)))
+                }
+                Ok(_) => Err((super::exchanged(), None)),
+                Err(error @ Errno::NOENT) => Err((error.into(), None)),
+                Err(error) => Err((error.into(), Some(self))),
             }
         }
     }
@@ -170,6 +177,7 @@ mod windows {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::super::{EntryKind, EntryName, open_confined_write};
     use super::Entry;
@@ -179,6 +187,11 @@ mod windows {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     // Lets a directory open.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    /// How often, and how far apart, a directory another process briefly holds is opened again.
+    const REOPEN_ATTEMPTS: u32 = 10;
+    const REOPEN_PAUSE: Duration = Duration::from_millis(5);
 
     /// Opens what is at `path` itself, so that it cannot be renamed or removed until the handle is
     /// closed.
@@ -306,18 +319,43 @@ mod windows {
             std::fs::remove_file(self.join(name))
         }
 
-        /// Gives up the handle before a rename, which the pin would refuse; then `name` of
-        /// `parent` must still be a real directory.
-        pub(in super::super) fn release_as_entry(
+        /// The child directory `name`, waiting out a short foreign handle on it.
+        fn reopen(&self, name: &EntryName) -> Option<Self> {
+            for _ in 0..REOPEN_ATTEMPTS {
+                match self.child(name) {
+                    Ok(Some(Entry::Dir(dir))) => return Some(dir),
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                        ) =>
+                    {
+                        std::thread::sleep(REOPEN_PAUSE);
+                    }
+                    _ => break,
+                }
+            }
+            None
+        }
+
+        /// Renames `from` of `parent` to `to`. The handle is given up first, since the pin would
+        /// refuse the rename, so only the kind of `from` is checked. A failure opens `from` again.
+        pub(in super::super) fn publish(
             self,
             parent: &Self,
-            name: &EntryName,
-        ) -> io::Result<()> {
+            from: &EntryName,
+            to: &EntryName,
+        ) -> Result<(), (io::Error, Option<Self>)> {
             drop(self);
-            match parent.entry(name)? {
-                Some(EntryKind::Dir) => Ok(()),
-                _ => Err(super::exchanged()),
-            }
+            let error = match parent.entry(from) {
+                Ok(Some(EntryKind::Dir)) => match parent.rename(from, to) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => error,
+                },
+                Ok(_) => return Err((super::exchanged(), None)),
+                Err(error) => error,
+            };
+            Err((error, parent.reopen(from)))
         }
     }
 }

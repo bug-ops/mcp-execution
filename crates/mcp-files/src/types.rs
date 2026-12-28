@@ -55,6 +55,8 @@ pub enum FilesResourceKind {
     ExportFileCount,
     /// Combined byte size of every file's content in a single export batch.
     ExportTotalSize,
+    /// Number of directories below the export target that a file lies in.
+    ExportDepth,
 }
 
 impl fmt::Display for FilesResourceKind {
@@ -62,6 +64,7 @@ impl fmt::Display for FilesResourceKind {
         match self {
             Self::ExportFileCount => f.write_str("export file count"),
             Self::ExportTotalSize => f.write_str("export total size"),
+            Self::ExportDepth => f.write_str("export directory depth"),
         }
     }
 }
@@ -129,21 +132,22 @@ pub enum FilesError {
         source: std::io::Error,
     },
 
-    /// The publish step failed and the directory it had moved aside could not
-    /// be moved back, so the export target is missing and the previous content
-    /// sits at `displaced`.
+    /// The publish step failed and the directory it had moved aside was not put back: the export
+    /// target is missing, or something that is no generated package has taken it, and the
+    /// previous content sits at `displaced`.
     #[error(
         "I/O error at {path}; the previous directory could not be restored ({rollback}) and \
-         remains at {displaced}: move it back before the next export, which may delete it"
+         remains at {displaced}: save it before the next export, which may delete it"
     )]
     RollbackFailed {
-        /// The export target that is now missing.
+        /// The export target, now missing or holding something else.
         path: String,
         /// The sibling that holds the previous content.
         displaced: String,
         /// The error that stopped the publish step.
         source: std::io::Error,
-        /// The error that stopped the rollback.
+        /// The error that stopped the rollback, also when the target is taken and no rename was
+        /// tried.
         rollback: std::io::Error,
     },
 

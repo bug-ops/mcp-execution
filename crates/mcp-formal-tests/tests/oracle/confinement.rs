@@ -13,8 +13,8 @@ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, symlink};
 use std::path::{Component, Path, PathBuf};
 
 use mcp_execution_core::{
-    ConfinementError, EntryName, FileTarget, HeldDir, ServerSlug, resolve_confined_dir,
-    resolve_confined_existing, resolve_confined_file,
+    ConfinementError, EntryName, FileTarget, HeldDir, RegularFileError, ServerSlug,
+    resolve_confined_dir, resolve_confined_existing, resolve_confined_file,
 };
 use mcp_execution_server::relative_subpath;
 use mcp_execution_skill::scripts::{Overwrite, RecipeName, save};
@@ -624,9 +624,20 @@ struct OpenWrite {
     /// Which directory of the tree is held, counted round; `0` is `base`.
     directory: usize,
     name: &'static str,
+    /// Whether a FIFO at the name has a reader, without which the kernel itself refuses it.
+    fifo_reader: bool,
 }
 
-fn errno_name(error: &std::io::Error) -> String {
+/// The model's name for a refused open: an `errno`, or the typed refusal of a special file.
+fn errno_name(error: &std::io::Error) -> &'static str {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<RegularFileError>())
+    {
+        Some(RegularFileError::NotRegularFile) => return "not_regular",
+        Some(other) => panic!("unexpected refusal: {other}"),
+        None => {}
+    }
     let errno = Errno::from_raw(error.raw_os_error().expect("an OS error"));
     match errno {
         Errno::ENOENT => "noent",
@@ -636,7 +647,6 @@ fn errno_name(error: &std::io::Error) -> String {
         Errno::EEXIST => "exist",
         other => panic!("unexpected errno {other}"),
     }
-    .to_owned()
 }
 
 /// Content of every regular file of the tree, by names from the top.
@@ -699,21 +709,22 @@ fn open_write_agrees(oracle: &Oracle, case: &OpenWrite) -> Result<(), TestCaseEr
     let before = world.snapshot();
     let content_before = contents(&world);
     let target = FileTarget::at(&path).expect("held directory");
-    // A FIFO without a reader would block the open for writing.
-    let _reader: Option<File> = std::fs::symlink_metadata(&path)
-        .is_ok_and(|meta| meta.file_type().is_fifo())
-        .then(|| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .expect("fifo reader")
-        });
+    let _reader: Option<File> = (case.fifo_reader
+        && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_fifo()))
+    .then(|| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("fifo reader")
+    });
     let (code, opened) = match target.dir().open_write(target.name()) {
         Ok(mut file) => {
             let meta = file.metadata().expect("opened file");
             let opened = (meta.dev(), meta.ino());
-            file.write_all(MARKER).expect("marker");
+            if meta.is_file() {
+                file.write_all(MARKER).expect("marker");
+            }
             let mut holders: Vec<Value> = world
                 .snapshot()
                 .into_keys()
@@ -729,7 +740,7 @@ fn open_write_agrees(oracle: &Oracle, case: &OpenWrite) -> Result<(), TestCaseEr
                 })
                 .collect();
             holders.sort_by_key(Value::to_string);
-            (json!(["ok", holders]), Some((opened, meta.is_file())))
+            (json!(["ok", holders]), Some(opened))
         }
         Err(error) => (json!(["err", errno_name(&error)]), None),
     };
@@ -756,7 +767,7 @@ fn open_write_agrees(oracle: &Oracle, case: &OpenWrite) -> Result<(), TestCaseEr
         }
     }
     prop_assert!(before.keys().all(|names| after.contains_key(names)));
-    if let Some((identity, true)) = opened {
+    if let Some(identity) = opened {
         for (names, content) in contents(&world) {
             let mut full = top.clone();
             full.extend(names.iter().cloned());
@@ -789,18 +800,24 @@ fn open_write_agrees_with_the_model() {
             entry(Root::Base, &["p"], Kind::Hardlink(Root::Outside, "q")),
         ],
     ] {
-        let case = OpenWrite {
-            entries,
-            directory: 0,
-            name: "p",
-        };
-        open_write_agrees(&oracle, &case).unwrap_or_else(|error| panic!("{error}"));
+        for fifo_reader in [false, true] {
+            let case = OpenWrite {
+                entries: entries.clone(),
+                directory: 0,
+                name: "p",
+                fifo_reader,
+            };
+            open_write_agrees(&oracle, &case).unwrap_or_else(|error| panic!("{error}"));
+        }
     }
-    let cases = (entries(), 0..32_usize, name()).prop_map(|(entries, directory, name)| OpenWrite {
-        entries,
-        directory,
-        name,
-    });
+    let cases = (entries(), 0..32_usize, name(), any::<bool>()).prop_map(
+        |(entries, directory, name, fifo_reader)| OpenWrite {
+            entries,
+            directory,
+            name,
+            fifo_reader,
+        },
+    );
     check(&cases, |case| open_write_agrees(&oracle, &case));
 }
 
@@ -922,36 +939,54 @@ fn output_refusal(error: &OutputPathError) -> &'static str {
     }
 }
 
+/// Compares the output path a skill file is saved at.
+///
+/// The model stops at `Path::file_name`, which drops a trailing `/` or `/.`; the code refuses such a
+/// spelling afterwards, so the expected reply is the model's with that refusal applied.
+fn relative_target_matches(
+    oracle: &Oracle,
+    runtime: &tokio::runtime::Runtime,
+    raw: &str,
+) -> Result<(), TestCaseError> {
+    let server = ServerSlug::new("s").expect("slug");
+    let base = TempDir::new().expect("temp dir");
+
+    let code = match runtime
+        .block_on(resolve_skill_output_path(
+            base.path(),
+            &server,
+            Some(Path::new(raw)),
+        ))
+        .map(|target| target.path())
+    {
+        Ok(path) => {
+            let root = base.path().canonicalize().expect("canonical").join("s");
+            let inside = path.strip_prefix(&root).expect("below the segment");
+            let mut names = names_of(inside);
+            let name = names.pop().expect("file name");
+            json!(["ok", hex_names(&names), hex(name)])
+        }
+        Err(error) => json!(["err", output_refusal(&error)]),
+    };
+
+    let mut expected = oracle.call("relative_target", &json!(hex(raw)));
+    if expected[0] == "ok" && !raw.as_bytes().ends_with(&unhex(&expected[2])) {
+        expected = json!(["err", "no_file_name"]);
+    }
+    prop_assert_eq!(code, expected, "relative_target {:?}", raw);
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs the Lean oracle"]
 fn relative_target_agrees() {
     let oracle = Oracle::start();
     let runtime = runtime();
-    let server = ServerSlug::new("s").expect("slug");
+    for raw in ["a", "a/b", "./a", "a/", "a/.", "a/b/", "a/./", "a//"] {
+        relative_target_matches(&oracle, &runtime, raw).unwrap_or_else(|error| panic!("{error}"));
+    }
     check(&caller_path(), |raw| {
-        let base = TempDir::new().expect("temp dir");
-
-        let code = match runtime
-            .block_on(resolve_skill_output_path(
-                base.path(),
-                &server,
-                Some(Path::new(&raw)),
-            ))
-            .map(|target| target.path())
-        {
-            Ok(path) => {
-                let root = base.path().canonicalize().expect("canonical").join("s");
-                let inside = path.strip_prefix(&root).expect("below the segment");
-                let mut names = names_of(inside);
-                let name = names.pop().expect("file name");
-                json!(["ok", hex_names(&names), hex(name)])
-            }
-            Err(error) => json!(["err", output_refusal(&error)]),
-        };
-
-        let model = oracle.call("relative_target", &json!(hex(&raw)));
-        prop_assert_eq!(code, model, "relative_target {:?}", raw);
-        Ok(())
+        relative_target_matches(&oracle, &runtime, &raw)
     });
 }
 

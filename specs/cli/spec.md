@@ -677,7 +677,8 @@ runs `catalog --server=<id>`; it needs `mcp-execution-cli` on the host's `PATH`.
 `write_skill_md(rendered, &HeldDir, &EntryName)` writes `SKILL.md` atomically
 through the held directory (#912): the temp file `SKILL.md.tmp` (the name of the
 output plus `.tmp`) is opened with `HeldDir::open_write`, which refuses a symlink
-pre-planted there on Unix (#501/#509) and keeps the file mode the umask gives,
+pre-planted there (#501/#509) and, without blocking, anything else that is no
+regular file, such as a FIFO (#934), and keeps the file mode the umask gives,
 and `HeldDir::rename` puts it in place. The rename replaces whatever entry sits
 at the final name and never follows it, so a symlinked `SKILL.md` (e.g. a
 dotfiles setup) is replaced, on both the default and a custom `--output` path.

@@ -23,7 +23,7 @@ use tempfile::TempDir;
 fn store() -> (TempDir, Fake, SignInStore<Fake>) {
     let temp = tempfile::tempdir().unwrap();
     let fake = Fake::default();
-    let store = SignInStore::new(temp.path().join("sign-in"), fake.clone());
+    let store = SignInStore::new(temp.path().to_path_buf(), fake.clone());
     (temp, fake, store)
 }
 

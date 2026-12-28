@@ -37,7 +37,8 @@ transaction over several items.
   non-secret index is a file. The adapters of the operating system stores are #898. Without a usable store sign-in is
   refused: there is no file fallback.
 - **Key.** SHA-256 of the parsed URL without its fragment. A changed URL is another server.
-- **Index.** Per key, `<dir>/<hex>.json` (`0600`, replaced by rename) and `<dir>/<hex>.lock` (`0600`, never deleted).
+- **Index.** Per key, `<dir>/<hex>.json` (`0600`, replaced by rename) and `<dir>/<hex>.lock` (`0600`, never deleted),
+  where `<dir>` is `sign-in` below the state root; a linked state root or `sign-in` is refused before a change (#938).
   No file is shared by two servers. The index holds `version`, `state` (`incomplete`, `signed_in` with its slot,
   `unreadable`) and the origin (scheme, host, port), never userinfo, path or query, which can be secret. #900 can list
   signed-in servers from it. Two servers of one origin look alike there; a friendlier name would be a new field.
@@ -82,3 +83,16 @@ This stage uses only SHA-256 and adds no gap. Residual risks of the whole sign-i
 
 Not a cryptographic risk, but accepted for #898: on macOS an item is readable by any program of the user, so that a new
 build stays signed in.
+
+## 6. Unsalted Record Names (#930)
+
+The record key is an unsalted SHA-256 of the whole URL, so whoever sees a record name can test a guess of the URL
+offline. **Accepted as a residual risk; no salt is added.**
+
+- A test succeeds only for someone who can guess the whole URL, secret parts of its userinfo and query included. A short
+  secret in an otherwise known URL is the case at risk.
+- A salt would have to be stored beside the names it protects, so it does not help against a reader of the state
+  directory, and losing it would orphan the secrets in the store of the operating system.
+- **Binding for #898:** names and labels of items in an operating system store hold only the digest, the slot and the
+  part, never the URL or the origin.
+- The decision is cheap to reopen only until #900 ships: a salt added later orphans the existing records.

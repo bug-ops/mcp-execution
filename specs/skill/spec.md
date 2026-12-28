@@ -702,6 +702,10 @@ delegated, and `ConfinementError` is mapped onto `OutputPathError` by a total `F
   it has more than 16 components, the file name included, or more than 512 bytes (which leaves room for the skills
   directory below the macOS path limit). The message carries the limits, not the path. These bounds are outside the
   formal model.
+- At the same stage, an `output_path` whose encoded bytes do not end in its file name is refused as
+  `OutputPathError::InvalidPath` (#939). `Path::file_name` drops a trailing separator or `/.`, so `notes/`,
+  `notes/.`, `a/b/` and, on Windows, `notes\` ask for a directory and are never written as a file. This rule is
+  outside the formal model.
 - `server_id` and `output_path`'s directory components walk the **same**
   checked, one-component-at-a-time loop, rooted at a once-canonicalized
   `base_dir`.

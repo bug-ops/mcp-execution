@@ -351,10 +351,15 @@ fn bench_export_fresh_vs_reexport(c: &mut Criterion) {
 
     group.bench_function("fresh_target", |b| {
         b.iter_batched(
-            || TempDir::new().unwrap().path().join("out"),
-            |target| {
+            // The directory has to outlive the measurement.
+            || {
+                let temp = TempDir::new().unwrap();
+                let target = temp.path().join("out");
+                (temp, target)
+            },
+            |(temp, target)| {
                 vfs.export_to_filesystem(black_box(&target)).unwrap();
-                target
+                (temp, target)
             },
             criterion::BatchSize::SmallInput,
         );

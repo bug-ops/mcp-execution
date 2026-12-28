@@ -95,8 +95,8 @@ one rename: a real directory renamed away while the walk holds it takes the new 
 
 1. WHEN the open succeeds THE SYSTEM SHALL change no entry of any other directory and no other entry
    of the held one, leave every other existing inode as it was, and open the inode the name leads to
-   afterwards: the one it led to before, or a new one; a regular or a special file, never a
-   directory or a link (`writeStaysAtName`).
+   afterwards: the one it led to before, or a new one; a regular file, never a directory, a link or
+   a special file (`writeStaysAtName`).
 2. THE SYSTEM SHALL NOT open through a link at the name (`writeRefusesTerminalLink`).
 3. WHILE every directory entry from the base down to the held directory still leads where the walk
    went THE SYSTEM SHALL open `name` in that directory, at the reported path under
@@ -188,8 +188,27 @@ kept pieces and markers. The projection is:
 - `http` and `sse`: the transport, the masked URL, and the header names, ASCII-lowercased, sorted
   and not deduplicated; header values never enter (`definitionUrlExact`).
 
-The masking rules (`masking.rs`: which parts of a text are credentials) are outside the model: the
-oracle receives the pieces the Rust code computed. This is narrower than issue #915 asks.
+The statements take the pieces as given. Which parts of a text are credentials is PROV-004, which
+has no statement, so no theorem covers masking followed by hashing.
+
+### PROV-004
+
+**Priority**: must
+**Formal**: algorithm
+**Formal target**: L0
+
+WHEN `mask_argument`, `mask_env_value` or `mask_url` masks a text THE SYSTEM SHALL produce the pieces
+that the model (`Model/Masking.lean`, a port of ADR-786 section 5) produces for it. This is checked by
+the differential test only (`mask_argument`, `mask_env_value`, `mask_url`): there is no statement and
+no proof.
+
+Not stated:
+
+- that no credential reaches a kept piece;
+- that no real change of a definition is hidden by a marker;
+- that the rules themselves are right: a mistake shared by ADR-786, the model and the code is not seen;
+- `url_userinfo`;
+- the masking of header values in the approval prompt.
 
 ## 3. Tick map
 
@@ -205,7 +224,7 @@ or reach `AlreadyExists`.
 | `canonicalize`, `canonicalizeSegment` | the walk, for an existing link in `relative_dirs`: first the link, then the segment directory | `canonicalize` |
 | `terminalStat` | the file target check, `DirHandle::entry` | `statat`, no follow |
 | `metadata`, `canonicalize` | `resolve_confined_existing`: the joined path, then the base, then the joined path | `stat`, `canonicalize` |
-| `openWrite` | `HeldDir::open_write` | `openat` of one name with `O_WRONLY`, `O_CREAT`, `O_TRUNC`, `O_NOFOLLOW` |
+| `openWrite` | `HeldDir::open_write` | `openat` of one name with `O_WRONLY`, `O_CREAT`, `O_TRUNC`, `O_NOFOLLOW`, `O_NONBLOCK`, then `fstat` of the opened file |
 
 Rules the model fixes for `child`:
 
@@ -234,7 +253,9 @@ held segment directory.
   test only.
 - File content; the other operations of `HeldDir` (`create_new`, `rename`, `publish_dir`,
   `hard_link`, `remove_file`), and `FileTarget::at` and `DirTarget::at`, which confine nothing.
-- The masking rules of PROV-003.
+- Any property of the masking rules: PROV-004 compares model and code and states nothing.
+- A spelling of an output path as a directory: since #939 `resolve_skill_output_path` refuses spellings
+  such as `notes/` and `a/.`, which the model's `relativeTarget` accepts.
 - Permissions, I/O errors other than the ones above, name length limits, mounts.
 
 `create_dir_all(base)`, `canonicalize(base)` and the open of the held base are taken as done: a walk
@@ -252,8 +273,9 @@ for `f/.`, `f` a file, as for `f`. The differential test generates no such targe
 the cases that follow 30 to 45 links, because the model takes one hop bound and the kernels give up
 at different depths in that range.
 
-For a special file at the name, `open_write` is compared by device and inode only: a marker written
-to a FIFO is in no file.
+A special file at the name is refused by the model (`not_regular`) and by `open_write`, which the
+differential test runs for a FIFO with and without a reader. The kernel refuses the second case in the
+open itself (`ENXIO`), before `fstat`; the code reports both as the same refusal.
 
 ## 5. See Also
 

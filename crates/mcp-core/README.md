@@ -130,7 +130,9 @@ Path confinement is exported at the crate root. `resolve_confined_dir`, `resolve
 `resolve_confined_segment` walk a path inside a base directory and return what they hold (`HeldDir`,
 `FileTarget`, `DirTarget`), so a directory exchanged for a link after the walk does not redirect a
 write. `resolve_confined_existing`, `write_confined_file`, `open_confined_write` and
-`open_regular_file` work by path.
+`open_regular_file` work by path. Every write open truncates and writes a regular file only and
+never blocks on a FIFO; `HeldDir::publish_dir` hands the directory back in its `PublishError`, so
+a failed publish can be retried.
 
 Timestamps in this workspace are [`jiff::Timestamp`](https://docs.rs/jiff). Serialized as RFC 3339,
 a fraction of a second drops its trailing zeros.
