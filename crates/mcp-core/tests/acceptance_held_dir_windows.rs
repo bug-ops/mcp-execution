@@ -64,7 +64,8 @@ async fn test_held_dir_entry_and_open_dir_treat_a_junction_as_a_link() {
     let (base, segment, held) = held_chain().await;
     let outside = base.path().join("outside");
     std::fs::create_dir(&outside).expect("outside");
-    junction(&segment.join("a/b/junction"), &outside);
+    // `cmd` reads a forward slash as the start of a switch.
+    junction(&segment.join("a").join("b").join("junction"), &outside);
 
     assert_matches!(held.entry(&name("junction")), Ok(Some(EntryKind::Link)));
     assert_matches!(
