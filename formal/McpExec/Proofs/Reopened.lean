@@ -280,38 +280,61 @@ theorem walkDirs_log (adv : Adversary) (hops : Nat) (base : List Name) (segName 
             have resolving : step.call = .canonicalize ((base ++ held.map Prod.fst) ++ [name]) := by
               rw [← stepEq]
             have reopenedFirst := says₁ step _ resolving
-            split
-            · rw [run_bind]
-              have segment₂ : Opened (step :: w₁.log) seg := by
-                rw [log₁]
-                exact opened_append_left (step :: first) segment
-              obtain ⟨again, log₂, quiet₂, says₂⟩ := reopen_log adv baseIno
-                (names.drop (base ++ [segName]).length) seg [(segName, seg)]
-                ⟨adv w₁.time w₁.fs, w₁.time + 1, step :: w₁.log⟩ rfl segment₂
-              rcases ran : reopen adv seg [(segName, seg)]
-                (names.drop (base ++ [segName]).length)
-                ⟨adv w₁.time w₁.fs, w₁.time + 1, step :: w₁.log⟩ with ⟨reopened, w₂⟩
-              rw [ran] at log₂ says₂
-              dsimp only at log₂
-              cases reopened with
-              | error e =>
-                exact ⟨again ++ step :: first, by simp [log₂, log₁], fun _ eq => by cases eq⟩
-              | ok pair =>
-                obtain ⟨i, held₂⟩ := pair
-                dsimp only
-                obtain ⟨ends₂, openedI⟩ := says₂ i held₂ rfl
-                have openedI : Opened w₂.log i := by rw [log₂]; exact openedI
-                obtain ⟨third, log₃, says₃⟩ := ih i held₂ w₂ ends₂ openedI
-                  (by rw [log₂]; exact opened_append_left _ segment₂)
-                refine ⟨third ++ again ++ step :: first, by simp [log₃, log₂, log₁],
-                  fun held' eq => ?_⟩
-                obtain ⟨reopenedThird, last⟩ := says₃ held' eq
-                refine ⟨reopened_append (reopened_append reopenedThird
-                  (reopened_of_notMake quiet₂)) reopenedFirst, ?_⟩
-                have logs : third ++ w₂.log = third ++ again ++ step :: first ++ w.log := by
-                  simp [log₂, log₁]
-                rwa [logs] at last
-            · exact ⟨step :: first, by simp [log₁, WalkM.fail], fun _ eq => by cases eq⟩
+            rw [run_bind]
+            simp only [tick]
+            cases root : canonicalize (adv (w₁.time + 1) (adv w₁.time w₁.fs)) hops
+                ((base ++ [segName]).map Component.normal) with
+            | error e =>
+              exact ⟨_ :: step :: first, by simp only [log₁, List.cons_append]; rfl,
+                fun _ eq => by cases eq⟩
+            | ok segReal =>
+              obtain ⟨segNames, segIno⟩ := segReal
+              dsimp only
+              generalize rootEq : (Step.mk (adv (w₁.time + 1) (adv w₁.time w₁.fs))
+                (adv (w₁.time + 1) (adv w₁.time w₁.fs))
+                (.canonicalizeSegment (base ++ [segName]))) = rootStep
+              have quietRoot : NotMake rootStep := by
+                rw [← rootEq]
+                simp [NotMake]
+              have reopenedTwo : Reopened (rootStep :: step :: first) :=
+                reopened_append (new := [rootStep]) (reopened_of_notMake (by simpa using quietRoot))
+                  reopenedFirst
+              split
+              · rw [run_bind]
+                have segment₂ : Opened (rootStep :: step :: w₁.log) seg := by
+                  rw [log₁]
+                  exact opened_append_left (rootStep :: step :: first) segment
+                obtain ⟨again, log₂, quiet₂, says₂⟩ := reopen_log adv baseIno
+                  (names.drop segNames.length) seg [(segName, seg)]
+                  ⟨adv (w₁.time + 1) (adv w₁.time w₁.fs), w₁.time + 1 + 1,
+                    rootStep :: step :: w₁.log⟩ rfl segment₂
+                rcases ran : reopen adv seg [(segName, seg)] (names.drop segNames.length)
+                  ⟨adv (w₁.time + 1) (adv w₁.time w₁.fs), w₁.time + 1 + 1,
+                    rootStep :: step :: w₁.log⟩ with ⟨reopened, w₂⟩
+                rw [ran] at log₂ says₂
+                dsimp only at log₂
+                cases reopened with
+                | error e =>
+                  exact ⟨again ++ rootStep :: step :: first, by simp [log₂, log₁],
+                    fun _ eq => by cases eq⟩
+                | ok pair =>
+                  obtain ⟨i, held₂⟩ := pair
+                  dsimp only
+                  obtain ⟨ends₂, openedI⟩ := says₂ i held₂ rfl
+                  have openedI : Opened w₂.log i := by rw [log₂]; exact openedI
+                  obtain ⟨third, log₃, says₃⟩ := ih i held₂ w₂ ends₂ openedI
+                    (by rw [log₂]; exact opened_append_left _ segment₂)
+                  refine ⟨third ++ again ++ rootStep :: step :: first, by simp [log₃, log₂, log₁],
+                    fun held' eq => ?_⟩
+                  obtain ⟨reopenedThird, last⟩ := says₃ held' eq
+                  refine ⟨reopened_append (reopened_append reopenedThird
+                    (reopened_of_notMake quiet₂)) reopenedTwo, ?_⟩
+                  have logs : third ++ w₂.log =
+                      third ++ again ++ rootStep :: step :: first ++ w.log := by
+                    simp [log₂, log₁]
+                  rwa [logs] at last
+              · exact ⟨rootStep :: step :: first, by simp [log₁, WalkM.fail],
+                  fun _ eq => by cases eq⟩
 
 /-! The terminal check makes nothing. -/
 
@@ -352,36 +375,17 @@ theorem makes0_bind {α β : Type} {m : WalkM α} {f : α → WalkM β} (first :
     · exact (List.mem_append.mp mem).elim (quietMore s) (quietNew s)
 
 /-- The terminal check creates nothing. -/
-theorem makes0_terminal (adv : Adversary) (hops : Nat) (segPath dirs : List Name) (d : Ino)
-    (t : Target) : Makes0 (terminal adv hops segPath dirs d t) := by
-  have stat : ∀ raw, Makes0 (terminalStat adv hops d dirs raw) := fun raw =>
-    makes0_tick _ _ fun _ _ _ _ => by simp
-  cases t with
-  | file raw =>
-    unfold terminal
-    refine makes0_bind (stat raw) fun found => ?_
-    rcases found with e | node
-    · cases e <;> first | exact makes0_pure _ | exact makes0_fail _
-    · cases node <;> first | exact makes0_pure _ | exact makes0_fail _
-  | directory raw =>
-    unfold terminal
-    dsimp only
-    split
-    · refine makes0_bind (stat raw) fun found => ?_
-      rcases found with e | node
-      · cases e <;> first | exact makes0_pure _ | exact makes0_fail _
-      · cases node with
-        | symlink _ => exact makes0_fail _
-        | dir _ | file | special =>
-          dsimp only
-          refine makes0_bind (makes0_tick _ _ fun _ _ _ _ => by simp) fun answer => ?_
-          cases answer <;> dsimp only <;> (repeat' split) <;>
-            first | exact makes0_pure _ | exact makes0_fail _
-    · exact makes0_fail _
+theorem makes0_terminal (adv : Adversary) (d : Ino) (dirs : List Name) (name : EntryName) :
+    Makes0 (terminal adv d dirs name) := by
+  unfold terminal
+  refine makes0_bind (makes0_tick _ _ fun _ _ _ _ => by simp) fun found => ?_
+  rcases found with _ | node
+  · exact makes0_pure _
+  · cases node <;> first | exact makes0_pure _ | exact makes0_fail _
 
 /-- CONF-003 c for any accepted walk. -/
 theorem walk_reopened {adv : Adversary} {hops : Nat} {baseIno : Ino} {base : List Name}
-    {segment rel : Bytes} {target : Option Target} {out : Resolved} {fs : Fs} {w : World}
+    {segment rel : Bytes} {target : Option EntryName} {out : Resolved} {fs : Fs} {w : World}
     (run : walk adv hops baseIno base segment rel target ⟨fs, 0, []⟩ = (.ok out, w)) :
     Opened w.log (heldDir baseIno out.held) ∧ Reopened w.log := by
   unfold walk at run
@@ -428,10 +432,10 @@ theorem walk_reopened {adv : Adversary} {hops : Nat} {baseIno : Ino} {base : Lis
           | some t =>
             dsimp only at run
             rw [run_bind] at run
-            obtain ⟨last, log₃, quiet₃⟩ := makes0_terminal adv hops (base ++ [segName])
-              (base ++ held.map Prod.fst) (heldDir baseIno held) t w₂
-            rcases checked : terminal adv hops (base ++ [segName]) (base ++ held.map Prod.fst)
-              (heldDir baseIno held) t w₂ with ⟨result₃, w₃⟩
+            obtain ⟨last, log₃, quiet₃⟩ := makes0_terminal adv (heldDir baseIno held)
+              (base ++ held.map Prod.fst) t w₂
+            rcases checked : terminal adv (heldDir baseIno held) (base ++ held.map Prod.fst)
+              t w₂ with ⟨result₃, w₃⟩
             rw [checked] at run log₃
             dsimp only at log₃
             cases result₃ with

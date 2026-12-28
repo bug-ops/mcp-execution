@@ -126,8 +126,11 @@ assert!(result.is_err());
 | `helper_protocol` | Wire constants shared by the generated runtime bridge and the `mcp-execution-cli` helper |
 | `cli` | Shared CLI types reused by the binaries (`OutputFormat`, `LogFormat`, `ExitCode`) |
 
-The path-confinement functions are exported at the crate root: `resolve_confined_path`,
-`write_confined_file`, `open_confined_write` and `open_regular_file`.
+Path confinement is exported at the crate root. `resolve_confined_dir`, `resolve_confined_file` and
+`resolve_confined_segment` walk a path inside a base directory and return what they hold (`HeldDir`,
+`FileTarget`, `DirTarget`), so a directory exchanged for a link after the walk does not redirect a
+write. `resolve_confined_existing`, `write_confined_file`, `open_confined_write` and
+`open_regular_file` work by path.
 
 Timestamps in this workspace are [`jiff::Timestamp`](https://docs.rs/jiff). Serialized as RFC 3339,
 a fraction of a second drops its trailing zeros.

@@ -59,21 +59,21 @@ related:
      `contains_parent_dir` (used by both, plus `mcp-cli`, for identical
      `..`-traversal checks); `validate_path_segment` backs `ServerId`/
      `ToolName`'s own baseline path-segment invariant and, since #395, is
-     also used internally by `confinement::resolve_confined_path` as its
+     also used internally by the `confinement::resolve_confined_*` walk as its
      generic (looser) segment check. `first_disallowed_identifier_char`
      (issue #433) is the second, independent layer `ServerId`/`ToolName`
      also gate on — a UTS #39 `Identifier_Status=Allowed` Unicode-safety
      check, unrelated to path-segment structure (see below).
      `types::ServerSlug` (issues #401, #677) is the separate,
      stricter validated type both crates' `server_id` confinement
-     requires *before* calling into `resolve_confined_path`
-     (see below) — `resolve_confined_path` itself stays generic and does
+     requires *before* calling into the walk
+     (see below) — the walk itself stays generic and does
      not know about the slug rule.
-   - `confinement` — `resolve_confined_path` (issue #395), the shared
-     component-by-component resolve-and-confine filesystem walk used by both
-     `mcp-skill::resolve_skill_output_path` and
-     `mcp-server::output_dir::resolve_output_dir`, previously two independent
-     copies of the same algorithm. The module also holds the symlink-safe terminal opens
+   - `confinement` — `resolve_confined_dir`, `resolve_confined_file` and
+     `resolve_confined_segment` (issues #395, #912), the shared
+     component-by-component resolve-and-confine filesystem walk used by
+     `mcp-skill`, `mcp-server` and `mcp-cli`. They return held directory handles
+     (`HeldDir`, `FileTarget`, `DirTarget`). The module also holds the symlink-safe terminal opens
      `open_confined_write` and `open_regular_file`.
    - `redact` — `Debug`-redaction wrapper types (`RedactedItems`,
      `RedactedMapValues`, `RedactedUrl`) used by `ServerConfig` itself and
@@ -809,11 +809,13 @@ sign-in store ([[../introspector/spec]]).
 ```rust
 pub const STATE_DIR_NAME: &str = "mcp-execution";
 pub enum BaseDirKind { State, Config }
-#[non_exhaustive] pub enum StateDirError { Unknown, NotAbsolute { kind, path }, Create { path, source }, Inspect { path, source }, Restrict { path, source }, NotDirectory { path }, Task(JoinError) }
+#[non_exhaustive] pub enum StateDirError { Unknown, NotAbsolute { kind, path }, Create { path, source }, Inspect { path, source }, Restrict { path, source }, NotDirectory { path }, OutsideRoot { path }, Task(JoinError) }
 pub fn state_root() -> Result<PathBuf, StateDirError>;            // <base>/mcp-execution, creates nothing
 pub fn absolute_base(base: PathBuf, kind: BaseDirKind) -> Result<PathBuf, StateDirError>;
 pub async fn ensure_private_dir(path: &Path) -> Result<(), StateDirError>;
 pub fn ensure_private_dir_blocking(path: &Path) -> Result<(), StateDirError>;
+pub async fn ensure_private_dir_below(root: &Path, dir: &Path) -> Result<(), StateDirError>;
+pub fn ensure_private_dir_below_blocking(root: &Path, dir: &Path) -> Result<(), StateDirError>;
 pub fn create_private_file(path: &Path) -> Result<File, StateDirError>;
 pub fn open_private_lock_file(path: &Path) -> io::Result<File>;
 pub fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<()>;
@@ -828,11 +830,16 @@ The state base is `dirs::state_dir()` on Linux, `dirs::data_local_dir()` on macO
 |---|---|---|---|
 | `state_root` | none | An absolute path, or an error: none for the platform, or relative (`HOME` or an XDG variable) | none |
 | `ensure_private_dir`, `_blocking` | none; the async form needs a tokio runtime | The directory exists, `0700` on Unix; a symlink or a non-directory is refused | none |
+| `ensure_private_dir_below`, `_blocking` (#925) | `root` is absolute | `root` first, then each directory down to `dir` (`dir == root` is allowed) is a real directory, `0700` on Unix. A linked root or level is refused before anything below it is created or changed. A `dir` outside `root` or holding `..` is `OutsideRoot` | files already in the directories are not examined |
 | `create_private_file` | the parent exists | A truncated file, `0600` on Unix; a symlink at `path` is refused | a symlinked parent is followed |
 | `open_private_lock_file` | the parent exists | The file exists; it is not truncated. A symlink or another kind of file is refused and a FIFO never blocks. The caller locks it, chooses the wait and never deletes it | deleting it while in use |
 | `replace_private_file` | the parent exists | `path` holds `bytes`, `0600` on Unix, synced before the rename; on an error `path` is unchanged and no temporary file of this call stays | none; the directory is not synced |
 | `remove_replacement_leftovers` | no replacement of `path` is running | No temporary file of a killed `replace_private_file` of `path` stays; no other file is touched | a concurrent replacement of `path` loses its file and fails |
 | `sync_dir` | `path` is a directory | On Unix its entries are durable; elsewhere it does nothing | none |
+
+A caller that keeps state below the state root uses `ensure_private_dir_below`, so a linked root is refused and not
+only a linked leaf. The sign-in store takes a directory from its caller and no command calls it yet; #898 and #900 must
+create that directory with this function.
 
 ### `path` module (`src/path.rs`)
 
@@ -883,7 +890,7 @@ module's tests), not a regression from either the #417 or #416 fix.
 separators/`..`/root components, and `validate_path_segment` says nothing about Unicode
 identifier safety. `ServerId::new`/`ToolName::new` apply both, in that order (structural check
 first, so a traversal attempt keeps reporting `InvalidFormat`). It is *not* used by
-`confinement::resolve_confined_path` or either crate's `server_id` output-confinement path —
+the `confinement` walk or either crate's `server_id` output-confinement path —
 those stay scoped to filesystem-path safety, which `validate_path_segment`/
 `ServerSlug` already cover; Unicode-identifier safety is a display/LLM-spoofing
 concern specific to `ServerId::new`/`ToolName::new`'s construction-time gate, not a filesystem
@@ -892,13 +899,13 @@ concern. Backed by the `unicode-security` crate's `GeneralSecurityProfile::ident
 above for the full rationale).
 
 `validate_path_segment` backs `ServerId::new`/`ToolName::new`'s own baseline invariant (see
-above) and, since #395, is used internally by `confinement::resolve_confined_path` as its own
+above) and, since #395, is used internally by the `confinement` walk as its own
 generic, looser structural check on the `segment` (`server_id`) it's given —
-`resolve_confined_path` stays a generic reusable primitive, not coupled to the `server_id`
+the walk stays a generic reusable primitive, not coupled to the `server_id`
 domain concept specifically. It is *not* the primary rule of the two `server_id` confinement paths:
 `mcp-skill::resolve_skill_output_path` takes a `&ServerSlug`, so the slug rule holds by type, and the
 workspace-internal `mcp-server::output_dir::resolve_output_dir` (which takes `&str`) builds a `ServerSlug`
-before calling into `resolve_confined_path`. `resolve_confined_path`'s internal re-check (and, on its
+before calling into the walk. The walk's internal re-check (and, on its
 `ConfinementError::InvalidSegment` path, each crate's `From<ConfinementError>` impl re-deriving a
 `ServerIdSlugError` through `ServerSlug::new`) exist as defense-in-depth.
 `contains_parent_dir` (issue #289) is the shared `..`-only check used by
@@ -908,10 +915,15 @@ component `..`" question, previously three byte-for-byte-identical copies.
 
 ### `confinement` module (`src/confinement.rs`)
 
-Formal requirements: CONF-001 to CONF-004 in [[../formal/spec]].
+Formal requirements: CONF-001 to CONF-005 in [[../formal/spec]].
 
 ```rust
-pub enum ConfinementTarget<'a> { Directory(&'a OsStr), File(&'a OsStr) }
+pub struct EntryName;    // exactly one plain component
+pub struct InvalidEntryName;
+pub struct HeldDir;      // Debug + Send + Sync, no Clone
+pub struct FileTarget;   // a file to write: held directory and name
+pub struct DirTarget;    // a directory an export publishes: held parent and name
+pub enum EntryKind { Dir, Link, Other }
 pub enum ConfinementError {
     InvalidSegment { segment: String },
     SegmentIsSymlink { path: String },
@@ -921,16 +933,28 @@ pub enum ConfinementError {
     CreateDir { path: String, source: std::io::Error },
     Io(#[from] std::io::Error),
 }
-pub async fn resolve_confined_path(
-    base_dir: &Path,
-    segment: &str,
-    relative_dirs: &Path,
-    target: Option<ConfinementTarget<'_>>,
-) -> Result<PathBuf, ConfinementError>;
-pub async fn resolve_confined_existing(
-    base_dir: &Path,
-    relative: &Path,
-) -> Result<PathBuf, ConfinementError>;
+impl EntryName {
+    pub fn new(name: impl Into<OsString>) -> Result<Self, InvalidEntryName>;
+    pub fn as_os_str(&self) -> &OsStr;
+}
+pub async fn resolve_confined_dir(base_dir: &Path, segment: &str, relative_dirs: &Path) -> Result<HeldDir, ConfinementError>;
+pub async fn resolve_confined_file(base_dir: &Path, segment: &str, relative_dirs: &Path, name: EntryName) -> Result<FileTarget, ConfinementError>;
+pub async fn resolve_confined_segment(base_dir: &Path, segment: &str) -> Result<DirTarget, ConfinementError>;
+pub async fn resolve_confined_existing(base_dir: &Path, relative: &Path) -> Result<PathBuf, ConfinementError>;
+impl HeldDir {                // every method but path() blocks
+    pub fn path(&self) -> &Path;
+    pub fn entry(&self, name: &EntryName) -> io::Result<Option<EntryKind>>;
+    pub fn open_dir(&self, name: &EntryName) -> Result<HeldDir, ConfinementError>;
+    pub fn obtain_dir(&self, name: &EntryName) -> Result<HeldDir, ConfinementError>;
+    pub fn open_write(&self, name: &EntryName) -> io::Result<File>;
+    pub fn create_new(&self, name: &EntryName) -> io::Result<File>;
+    pub fn rename(&self, from: &EntryName, to: &EntryName) -> io::Result<()>;
+    pub fn publish_dir(&self, child: HeldDir, from: &EntryName, to: &EntryName) -> io::Result<()>;
+    pub fn hard_link(&self, from: &EntryName, to: &EntryName) -> io::Result<()>;
+    pub fn remove_file(&self, name: &EntryName) -> io::Result<()>;
+}
+// FileTarget and DirTarget both have: at(&Path) -> io::Result<Self> (blocks), dir(), name(), path() -> PathBuf
+impl FileTarget { pub async fn write(self, content: &[u8]) -> Result<(), ConfinementError>; }
 pub async fn write_confined_file(path: &Path, content: &[u8]) -> Result<(), ConfinementError>;
 pub fn open_confined_write(path: &Path) -> std::io::Result<std::fs::File>;
 pub fn open_regular_file(path: &Path) -> Result<std::fs::File, RegularFileError>;
@@ -938,33 +962,64 @@ pub fn open_regular_file(path: &Path) -> Result<std::fs::File, RegularFileError>
 pub enum RegularFileError { NotFound, Link, NotRegularFile, Io(#[source] std::io::Error) }
 ```
 
-**The walk of `resolve_confined_path` (issue #777).** Stated in Lean as CONF-001 to CONF-004 of
-[[../formal/spec]].
+`resolve_confined_path` and `ConfinementTarget` are removed (#912, #914): the walk returns what it holds, not a path to
+open again.
+
+**What the types say.** `HeldDir` promises only that the directory stays the one that was opened. Confinement is a
+promise of the `resolve_confined_*` functions, not of a type: `FileTarget::at` and `DirTarget::at` build the same types
+for a parent the caller trusts and confine nothing. A file target and a directory target are separate types, so an
+export cannot be given a file target.
+
+| Item | Preconditions | Postconditions | Undefined or not covered |
+|---|---|---|---|
+| `EntryName::new` | none | `Ok` exactly when the name is byte-equal to its single `Component::Normal`; `""`, `.`, `..`, `a/`, `./a`, `/a`, `a/b` are refused, and the error carries the sanitized name | whether the system accepts the name (length, NUL, Windows streams and device names) |
+| `resolve_confined_dir` | none | Validates `segment`, creates the base, the segment directory and `relative_dirs` as needed. The held directory is at or below `canonical(base)/segment`; `path()` keeps the caller's spelling below the base | a real directory moved elsewhere while held |
+| `resolve_confined_file` | none | As above; the entry at `name` is absent, or neither a link (`Escape`) nor a directory (`WrongTargetKind`). Nothing is created at the name | what appears there later: the write decides |
+| `resolve_confined_segment` | none | Creates the base when missing, never the segment, and holds the base only. A linked segment is `SegmentIsSymlink`, another non-directory `NotADirectory`, a bad segment `InvalidSegment` | the entry can change afterwards |
+| `HeldDir::entry` | none | Does not follow the name and never holds the child, not even briefly | |
+| `open_dir`, `obtain_dir` | none | The only calls that hold a child. A link or a gap is `Escape`, a non-directory `NotADirectory`; `obtain_dir` creates a missing one first | |
+| `open_write`, `create_new`, `remove_file`, `hard_link` | none | Act in the held directory, also after it was renamed or a link took its old path (Unix). The last name is never followed. `open_write` creates or truncates; `create_new` fails on any existing entry and gives `0600` on Unix | `open_write` writes through an existing hard link; on Windows the check of the last name and the open are two steps |
+| `rename` | none | Both names are in this directory. A non-directory source replaces a file or a link itself, never its target. A directory source needs a free name or, on Unix, an empty directory; onto a link it fails | |
+| `publish_dir` | `child` was opened from `self` under `from`; no other handle on or below it | Consumes `child`. Renames nothing and fails unless `from` still names it (same device and inode on Unix; on Windows the handle is closed first and the entry must be a real directory), then as `rename` | an exchange between that check and the rename publishes the exchanged entry, though no file was written outside |
+| `path()` | none | For messages, results, reads and best-effort cleanup | writing through it gives up the guarantee |
+| `FileTarget::at`, `DirTarget::at` | the caller trusts the parent path | Follow links in the parent, hold it and take the last component as the name; an empty parent is `.`, a path without a file name is `InvalidInput`. A spelling ending in a separator or `/.` is `InvalidInput` for `FileTarget::at`; `DirTarget::at` accepts it for a directory or a missing entry and returns `NotADirectory` for a file or a link. `path()` returns the given spelling | no confinement |
+| `FileTarget::write` | none | Open and write run in one blocking task, so a dropped future leaves no empty file. A link at the name is `Io` and its target is unchanged | |
+
+**The walk (issue #777).** Stated in Lean as CONF-001 to CONF-005 of [[../formal/spec]].
 
 - Unix: the walk opens `canonical(base)` and then holds an open handle on every directory it stands
   in, naming one child at a time. A child is opened as a directory without following links, and a
   directory is created in the held parent and opened again, so a creation never follows a link.
   `rustix` (feature `fs`, `cfg(unix)`) provides the calls; the crate stays
   `#![forbid(unsafe_code)]`. A link at the segment is `SegmentIsSymlink`. An existing link in
-  `relative_dirs` is accepted when `canonicalize` places it under the segment directory; the walk
-  then goes through the remaining names again from the held segment handle without following links,
-  and a link or a gap found there is `Escape`.
-- Windows keeps the check-then-use on paths, through the same walk code with a handle that is only a
-  path. A directory of `relative_dirs` that was already there is resolved again as a whole path and
-  must be a directory inside the segment directory; one the walk has just created is not. Its
-  guarantee is unchanged and no statement about the walk applies to it.
-- A `..`, root or prefix component in `relative_dirs` is `Escape`; `.` is skipped. The returned path
+  `relative_dirs` is accepted when `canonicalize` of it lies under `canonicalize` of the segment
+  directory (#918: not under the caller's spelling of the segment, which differs on a
+  case-insensitive filesystem); the walk then goes through the remaining names again from the held
+  segment handle without following links, and a link or a gap found there is `Escape`.
+- Windows (#913): the walk holds a handle for every directory from the canonical base down, opened
+  without `FILE_SHARE_DELETE`, so none of them can be renamed or removed while held. A child handle
+  keeps the handles of its ancestors. The opened handle is classified by `is_symlink()`, then
+  `is_dir()`; a link or junction is refused. No statement in Lean applies to Windows. Residuals: an
+  empty held directory turned into a junction in place, and the check-then-open window at the last
+  name.
+- A `..`, root or prefix component in `relative_dirs` is `Escape`; `.` is skipped. The reported path
   keeps the caller's spelling of an existing directory on a case-insensitive filesystem.
 - The terminal name is looked up in the held parent. Only "not found" means absent; any other error
   is `Io`.
 - An entry that cannot be examined (for example a name that is too long) is `Io`, not `CreateDir`.
 - A directory is opened path-only on Linux and Android (`O_PATH`) and search-only on Apple
   (`O_SEARCH`), so on macOS a walk that ends in a directory without search permission is `Io` also
-  with no target; on Linux it is accepted. All other Unix targets open it for reading (`O_RDONLY`):
-  there the walk needs read permission on each directory it goes through.
+  for `resolve_confined_dir`; on Linux it is accepted. All other Unix targets open it for reading
+  (`O_RDONLY`): there the walk needs read permission on each directory it goes through.
 - The whole walk runs in one `spawn_blocking`: dropping the future does not stop it between
   components. A panic in the task is `Io`.
-- No signature, type or error variant changes.
+- Creation is idempotent under concurrency (issue #491): `AlreadyExists` is tolerated and the entry
+  is opened again under the same rules, so it never skips or weakens a check.
+
+**Residual gaps, deliberately not claimed as closed.** A held directory moved elsewhere takes later
+writes with it, and a real directory renamed out of the tree while the walk holds it takes a newly
+created directory with it. A hard link at the target name is written through. Both are stated as
+residual theorems in [[../formal/spec]].
 
 **`open_regular_file` is the symlink-safe read open (#719).** It is shared by the `_meta.json` reader and the CLI
 `catalog` command. It is synchronous and read-only. `Ok` means the opened handle's own metadata is a regular file and
@@ -986,12 +1041,12 @@ directory inside the base and have no `segment`: it creates nothing, returns a n
 joined path as-is (the caller's own existence check yields an empty result), rejects a rooted,
 prefixed or `..`-containing `relative` as `Escape`, and, when the path exists, canonicalizes and
 re-checks it against the canonicalized `base_dir` (an in-base symlink is resolved, not rejected,
-unlike `resolve_confined_path`'s segment directory). "Missing" is `tokio::fs::metadata` failing for any reason, as with `Path::exists`: a dangling symlink,
+unlike the walk's segment directory). "Missing" is `tokio::fs::metadata` failing for any reason, as with `Path::exists`: a dangling symlink,
 a non-directory parent or an unreadable parent (`EACCES`) are returned joined, not as errors (the
 link is never followed, so nothing escapes). An empty `relative` returns `base_dir`.
 
 Since issue #461, `ConfinementError::InvalidSegment`'s `segment` field holds a *sanitized* form
-of the rejected segment, not the raw one — `resolve_confined_path` runs it through
+of the rejected segment, not the raw one — the walk runs it through
 `untrusted::sanitize_untrusted_inline` before constructing the error, mirroring `ServerId`/
 `ToolName`'s own error-construction sanitization (see [[#ServerId / ToolName (src/types.rs)]])
 since a rejected `server_id` segment is attacker-controlled and reaches the same LLM-facing/
@@ -1003,119 +1058,27 @@ its own `InvalidServerId` variant (`mcp-server::OutputDirError`) moves this fiel
 re-sanitizing, so this is the sole sanitization point for that crate's `server_id` confinement errors.
 `mcp-skill::OutputPathError` has no such variant since #691.
 
-Issue #395: `mcp-skill::resolve_skill_output_path` and
-`mcp-server::output_dir::resolve_output_dir` independently implemented the same
-component-by-component resolve-and-confine walk (validate the `server_id` segment, canonicalize
-`base_dir` once, confine-and-create the segment directory rejecting any pre-existing symlink at
-it outright, then confine-and-create each further directory component leniently — following an
-existing symlink only if it still resolves inside the segment directory — before
-confinement-checking, but deliberately not creating, the terminal component). `resolve_confined_path`
-is that walk extracted once; the two crates differ only in what an *absent* input path means and
-in whether the terminal component is a directory or a file, both of which stay at the call site
+Issue #395: `mcp-skill::resolve_skill_output_path` and `mcp-server::output_dir::resolve_output_dir` had independent
+copies of this walk; the walk is shared, and what an absent input path means stays at each call site
 (see [[../server/spec#6. Output Directory Resolution (`output_dir.rs`)]] and
 [[../skill/spec#8. `resolve_skill_output_path` — Path Confinement]]).
 
-`ConfinementTarget` names the walk's terminal component without creating it. Both kinds return the
-walked directory joined with the name as the caller spelled it. For an existing `Directory` target
-(the typical caller publishes it itself via an atomic staged rename) `canonicalize` only checks that
-it is inside the segment directory; a `File` target (the caller is about to create it) is checked
-without being followed. `target: None` returns the walked `relative_dirs` chain itself, with nothing beyond
-the segment directory created.
-
-**Directory creation is idempotent under concurrency (issue #491).** `resolve_confined_path`'s
-segment-directory and lenient-intermediate-directory creation both tolerate
-`ErrorKind::AlreadyExists` from `create_dir`: when two callers race to resolve the same
-not-yet-existing directory, the loser's `create_dir` failing with `AlreadyExists` no longer
-surfaces as `ConfinementError::CreateDir`. Instead the loser re-runs the exact same
-existing-component validation the winner's directory would have gone through had it already been
-there when the walk started (segment directories: rejected if the winner's entry is a symlink or
-non-directory; lenient intermediate directories: resolved and re-confined if the winner's entry is
-a symlink, consistent with that walk's existing lenient policy) — tolerating `AlreadyExists` never
-skips or weakens confinement validation, it only changes which of the two racing callers performed
-the `create_dir` syscall that won. On Unix the walk also keeps a creation from following a link planted while it runs (CONF-003).
-It still does not defend the terminal `target` component against a symlink planted between this
-function's checks and a caller's subsequent write — that gap is what `write_confined_file` closes,
-below.
-
-**`write_confined_file` closes the write-time symlink race for the terminal path (issue #496).** A
-caller that resolved a [`ConfinementTarget::File`] path and is about to create it faces a gap
-`resolve_confined_path` itself cannot close: the terminal component is deliberately checked but
-never created, so a symlink planted at that exact path between the check and a plain
-`tokio::fs::write` would be followed, redirecting the write outside the confined directory.
-
-The entire check-then-write sequence runs inside one `tokio::task::spawn_blocking` call, using
-`std::fs` rather than `tokio::fs`. This is load-bearing, not incidental: an earlier async-native
-version built from `tokio::fs::OpenOptions` plus `AsyncWriteExt::write_all` had a real regression —
-each `.await` point (`open`, `write_all`, `flush`) was a place a dropped future (e.g. `rmcp`
-dropping the handler future on client disconnect) could land between `O_TRUNC` truncating the file
-and the content being written, leaving a 0-byte file where `tokio::fs::write` would have written
-the full content. A single `spawn_blocking` call restores `tokio::fs::write`'s original property:
-once the blocking task is queued, dropping the returned future does not stop or partially undo a
-write that already started running on the blocking pool.
-
-On Unix, `write_confined_file` opens with `O_CREAT | O_TRUNC | O_NOFOLLOW` in a single syscall —
-there is no separate check-then-write step for a racing process to land in between *for that exact
-path*, and a pre-existing *regular* file is still opened and truncated normally (`O_NOFOLLOW` only
-rejects a symlink at the final component), so overwrite semantics for a caller's own
-`exists()`/`overwrite` decision are unaffected.
-
-Windows has no usable equivalent for this specific open. `custom_flags` is exposed there too
-(`std::fs::OpenOptions::custom_flags` via `std::os::windows::fs::OpenOptionsExt`), but the
-candidate flag, `FILE_FLAG_OPEN_REPARSE_POINT`, is documented by `CreateFileW` as unusable
-together with `CREATE_ALWAYS` — which is exactly what `create(true).truncate(true)` maps to — and
-even where it *can* be used, it does not reject on open the way `O_NOFOLLOW` does: it hands back a
-handle to the symbolic link itself, which a subsequent write would still land on. So Windows relies
-solely on an immediately-preceding `std::fs::symlink_metadata` check, still inside the same
-blocking closure and so still with no yield point in between it and the `open` call. That narrows
-the window against a symlink already present when the check runs, but — unlike the Unix path —
-remains genuinely open, not just narrowed, against a symlink a racing *process* plants between the
-check and the open, since there is no single-syscall check-and-open available on this platform.
-This crate's test suite has no Windows symlink coverage (creating one needs a privilege most CI
-runners don't grant).
-
-**Residual gaps — deliberately not claimed as closed.** `O_NOFOLLOW` only guards the *terminal*
-path component, and only on Unix. Something with write access further up the confined path (e.g.
-`{server_id}/` itself) could rename that directory aside and drop a symlink in its place after the
-caller's confinement check but before the write — the open then traverses the symlinked *parent*
-and still escapes, one directory level up from what a flag on the terminal `open` call can see. A
-hardlink planted at the target path (same filesystem) is also not a symlink, so `O_NOFOLLOW` does
-not reject it, and the write clobbers whatever the hardlink points at. Closing the parent case would
-need the walk to hand out the directory handle it holds and callers to write through it; it does not.
-A real directory renamed out of the tree while the walk holds it also takes a newly created directory
-with it, which no Unix call prevents. All three are stated as residual theorems in
-[[../formal/spec]]. On Windows, the process-race gap
-described above is a third, platform-specific residual on top of these two.
-
-**`open_confined_write` exposes the same guard as its own synchronous primitive (issue #504).**
-`write_confined_file` writes caller-supplied content directly to its *final* path in one call; a
-caller that instead needs to stage into a separate `.tmp` path and `rename` it into place —
-`mcp-execution-files`' `write_file_atomic` — cannot reuse `write_confined_file` itself, since the
-symlink race it closes is specific to the exact path passed in (the `.tmp` staging path, not the
-final one). `open_confined_write(path: &Path) -> std::io::Result<std::fs::File>` is the check-and-open
-body extracted out of `write_confined_file`'s blocking closure — same `O_NOFOLLOW`/`symlink_metadata`
-guard, same residual gaps noted above — so both crates share one implementation instead of each
-hand-rolling its own. It is synchronous and not wrapped in `spawn_blocking`, since
-`mcp-execution-files`' export path has no `tokio` runtime dependency to preserve; callers that need
-the same future-drop atomicity `write_confined_file` provides must still run it inside their own
-`spawn_blocking` (or equivalent) rather than calling it directly from async code. Its doc comment
-carries the same "Residual gaps, even on Unix" caveats (parent-directory symlink swap, planted
-hardlink not rejected) as `write_confined_file`, so callers integrating the primitive see them at
-the call site (issue #507).
+**`write_confined_file` and `open_confined_write` (issues #496, #504)** open a path for callers that did no walk. They
+are check-and-open guards on the last component only: on Unix `O_NOFOLLOW` in the same call that creates or truncates;
+elsewhere a `symlink_metadata` check immediately before the open, which a racing process can pass. A symlinked parent
+directory is followed and a hard link is written through. `write_confined_file` runs both steps in one
+`spawn_blocking`, so a dropped future leaves no 0-byte file; `open_confined_write` is synchronous. A caller that holds
+a `HeldDir` or a `FileTarget` uses those instead. The only workspace caller left of `open_confined_write` is
+`mcp-execution-files`' `build_and_export` path.
 
 `ConfinementError` is a closed set every caller maps with a **total, 1:1** `From` impl into its
-own pre-existing, byte-identical error enum — `mcp-server::OutputDirError` and
-`mcp-skill::OutputPathError` — rather than matching on `ConfinementError` directly. The single
-`ConfinementError::WrongTargetKind` variant carries two different truthful call-site meanings:
-`OutputDirError::NotADirectory` (the terminal `resolve_output_dir` walks is always a directory)
-and `OutputPathError::NotAFile` (the terminal `resolve_skill_output_path` walks is always a
-file) — one core variant, zero unreachable arms in either `From` impl. `ConfinementError::InvalidSegment`/`SegmentIsSymlink`/`Escape`/`NotADirectory`/`CreateDir`/`Io` map
-1:1 by name to each crate's own variant of the same name (`SegmentIsSymlink` →
-`ServerDirIsSymlink`/`ServerIdIsSymlink`). `InvalidSegment` maps to `OutputDirError::InvalidServerId`; in
-`mcp-skill`, whose caller already holds a `ServerSlug`, it has no variant and is reported as `Io` (#691). The absolute-path, `..`-component,
-and file-name pre-checks (`relative_subpath`/`relative_target`) are **not** part of this module —
-they stay in each crate, since an absent path means "use the segment directory as-is" for
-`mcp-server` but "use the default `SKILL.md`" for `mcp-skill`, and only a crate-specific helper
-can express that.
+own error enum (`mcp-server::OutputDirError`, `mcp-skill::OutputPathError`). `WrongTargetKind` is
+`OutputPathError::NotAFile`. `SegmentIsSymlink` maps to `ServerDirIsSymlink`/`ServerIdIsSymlink`.
+`InvalidSegment` maps to `OutputDirError::InvalidServerId`; in `mcp-skill`, whose caller already
+holds a `ServerSlug`, it has no variant and is reported as `Io` (#691). The other variants map by
+name. The absolute-path, `..` and file-name pre-checks (`relative_subpath`/`relative_target`) stay
+in each crate, since an absent path means "use the segment directory as-is" for `mcp-server` but
+"use the default `SKILL.md`" for `mcp-skill`.
 
 ### `redact` module (`src/redact.rs`)
 
@@ -1405,10 +1368,10 @@ a capture of the function. The `untrusted_text` section of `mcp-codegen`'s `shar
 |---|---|
 | `mcp-introspector` | `counted`, `state_dir::*`, `lower_hex`, `REDACTED_PLACEHOLDER`, `read_bounded`, `BoundedBytes`, `open_regular_file` (the last six for the sign-in store, #897; `counted` to `read_bounded` workspace-internal), `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `SignInReason`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
 | `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` and `counted` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::{ToolDigestEntry, DefinitionFingerprint}` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
-| `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::open_confined_write` directly (issue #504) |
-| `mcp-skill` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path}` |
-| `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path, write_confined_file}` |
-| `mcp-cli` | `state_dir::*`, `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, DefinitionFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
+| `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::{DirTarget, HeldDir, EntryName}` (#912) and `open_confined_write` (issue #504) |
+| `mcp-skill` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, EntryName, HeldDir, FileTarget, resolve_confined_dir, resolve_confined_file}` |
+| `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `confinement::{ConfinementError, DirTarget, FileTarget, resolve_confined_segment, resolve_confined_existing}` |
+| `mcp-cli` | `state_dir::*`, `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, DefinitionFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719), `confinement::{EntryName, FileTarget, HeldDir, resolve_confined_dir}` (`skill`, #912) |
 
 ## 4. Defense in Depth
 
@@ -1421,7 +1384,7 @@ spawning/connecting anyway — not because it's needed to close a gap, but so th
 stays self-defending against a future construction path that forgets to validate, rather than
 relying solely on the invariant holding elsewhere.
 
-`resolve_confined_path` (issue #395) re-validates its `segment` argument via
+The `resolve_confined_*` walk (issue #395) re-validates its `segment` argument via
 `validate_path_segment` on every call rather than trusting a caller's own upstream check (e.g.
 `mcp-server::service::introspect_server`'s tighter `ServerSlug` charset check) to have
 already run — the same self-defending posture: a future call site that reaches this function
@@ -1456,17 +1419,17 @@ and byte-preserving of each variant's existing `Display` message.
 | `ToolName::new`/`ServerId::new` on a name containing a Unicode Tags block character, a bidi mark/control, or a zero-width/invisible-operator character | Rejected with `ToolNameError`/`ServerIdError::DisallowedCharacter` (none of these carry UTS #39 `Identifier_Status=Allowed`), not silently constructed |
 | `ToolName::new`/`ServerId::new` on a name containing even a single variation selector | Rejected with `ToolNameError`/`ServerIdError::DisallowedCharacter` — the UTS #39 allowlist has no allowed variation selector, so this is stricter than `sanitize_untrusted_text`'s display-text thresholds without a dedicated variation-selector check |
 | `RedactedUrl` on `https://user:p/w@host/mcp` (unencoded `/` in password) | Whole URL redacted — the authority-terminator ambiguity check fires |
-| `resolve_confined_path` terminal component is a dangling symlink, under either `ConfinementTarget` | Rejected as `Escape` — checked via `symlink_metadata`, not `metadata`/`canonicalize`, so a target that can't be resolved is never mistaken for "doesn't exist yet" |
-| `resolve_confined_path` terminal component exists as the other `ConfinementTarget` kind (file where `Directory` expected, or vice versa) | `WrongTargetKind`, mapped by each caller to its own truthful variant name |
-| `resolve_confined_path` with `target: None` | Returns the walked `relative_dirs` chain itself; nothing beyond the segment directory is created |
-| `resolve_confined_path`'s lenient intermediate walk hits a symlink loop (`ELOOP`) | Surfaces as `Io`, not `Escape` — `canonicalize`'s error propagates via `?` before any confinement comparison runs |
-| Two concurrent callers resolve the same not-yet-existing segment directory or lenient intermediate directory (issue #491) | Both succeed — the loser's `create_dir` `AlreadyExists` is tolerated, and the winner's directory is re-validated under the same rule (strict/symlink-rejecting for the segment directory, lenient/symlink-resolving for an intermediate directory) rather than trusted unconditionally |
-| `create_dir` fails with an error other than `AlreadyExists` (e.g. permission denied) while resolving the segment directory or a lenient intermediate directory | Surfaces as `ConfinementError::CreateDir`, unchanged from before #491 |
-| `write_confined_file` on a path whose terminal component is a symlink (dangling or not), planted after a caller's own confinement check on Unix (issue #496) | Rejected on open — the `O_NOFOLLOW` open fails (`ELOOP`, or a platform-specific equivalent errno on some BSDs) |
-| Same, on Windows | Rejected only if the pre-existing `symlink_metadata` check (run just before `open`, same blocking closure) observes the symlink — genuinely TOCTOU against a symlink a racing *process* plants between that check and `open`, since Windows has no single-syscall `O_NOFOLLOW` equivalent usable with a create+truncate open |
-| `write_confined_file` on a path that already exists as a regular file | Opened and truncated normally, same as a plain `tokio::fs::write` — `O_NOFOLLOW` does not affect non-symlink targets |
-| `write_confined_file`'s caller drops the returned future (e.g. client disconnect) after the write has started | No partial/0-byte file — the whole check-then-write sequence runs inside one `spawn_blocking` call, which cannot be interrupted once queued, matching `tokio::fs::write`'s original atomicity |
-| `write_confined_file` on a path whose *parent* directory is swapped for a symlink after the confinement check but before the call, or on a path that is a pre-existing hardlink to a file outside the confined directory | **Not** defended against on any platform — `O_NOFOLLOW` guards only the terminal component (and only on Unix); documented as a residual gap, not silently claimed as closed |
+| `resolve_confined_file` finds a symlink, dangling or not, at the target name | Rejected as `Escape`: the name is looked up without following it |
+| `resolve_confined_file` finds a directory at the target name | `WrongTargetKind`, mapped by each caller to its own variant name |
+| The walk's lenient intermediate step hits a symlink loop (`ELOOP`) | Surfaces as `Io`, not `Escape`: `canonicalize`'s error propagates before any confinement comparison |
+| A segment spelled in another case on a case-insensitive filesystem, with an existing link in `relative_dirs` that stays inside the segment directory (#918) | Accepted; a link that leaves it is `Escape` |
+| Two concurrent callers resolve the same not-yet-existing segment or intermediate directory (issue #491) | Both succeed; the entry is opened again under the same rules |
+| Creating the segment or an intermediate directory fails with an error other than `AlreadyExists` | `ConfinementError::CreateDir` |
+| A held directory is renamed aside and a link takes its old path, then `open_write`, `create_new`, `rename` or `hard_link` (Unix, #912) | The operation acts in the held directory; nothing behind the link changes |
+| A link at the name opened by `open_write`, `write_confined_file` or `open_confined_write` | Refused on Unix by the open itself (`ELOOP`, or a platform errno); elsewhere by a check before the open, which a racing process can pass |
+| An existing regular file at that name | Opened and truncated |
+| The future of `FileTarget::write` or `write_confined_file` is dropped after the write started | No partial or 0-byte file: open and write run inside one `spawn_blocking` |
+| A hard link at the target name to a file outside the confined directory | **Not** defended against on any platform |
 | `ServerId::new`/`ToolName::new` rejects an input containing `&`, `<`, `>`, a control character, or a bidi override (issue #446) | The rejected value is sanitized (`untrusted::sanitize_untrusted_inline`) and `&`/`<`/`>` entity-escaped before being stored in `ServerIdError`/`ToolNameError`, so the raw disallowed characters never reach the `Display`/`Debug`-formatted error text an LLM or terminal renders |
 | `ServerId::new`/`ToolName::new` rejects an input containing emoji | **Not** sanitized or stripped — a deliberate accepted-risk exception, not an oversight: emoji is printable, cannot forge Markdown/HTML-like structure the way `&`/`<`/`>` can, and stripping arbitrary non-identifier printables would need a new allowlist pass that risks corrupting legitimate non-ASCII text elsewhere in the sanitizer |
 
@@ -1538,7 +1501,7 @@ digest, so it is Ask First and lands only with a schema bump.
 | `ServerConfig`, `ServerConfigBuilder`, `Transport`, `KeyExchangePolicy` | configuration | Validation runs at construction |
 | `validate_server_config`, `validate_url_scheme`, the `MAX_ARG_*`, `MAX_ENV_*`, `MAX_HEADER_*`, `MAX_URL_LEN` bounds | validation | The bound values are documented limits (`NFR-COM-040`) |
 | `HomeDir`, `HomeDirError`, `ClaudeDir`, `ServersDir`, `SkillsDir`, `expand_home` | directories | One resolution of home, Claude Code, servers and skills directories |
-| `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `ConfinementTarget`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_existing`, `resolve_confined_path`, `write_confined_file` | path confinement | Shared by `mcp-execution-skill` and `mcp-execution-server` |
+| `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `EntryName`, `InvalidEntryName`, `HeldDir`, `FileTarget`, `DirTarget`, `EntryKind`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_dir`, `resolve_confined_file`, `resolve_confined_segment`, `resolve_confined_existing`, `write_confined_file` | path confinement | Shared by the other crates. `resolve_confined_path` and `ConfinementTarget` are removed (breaking, #912) |
 | `REDACTED_PLACEHOLDER`, `RedactedItems`, `RedactedMapValues`, `RedactedUrl`, `redact_urls_in_text` | redaction | Hand-written `Debug` discipline of the workspace |
 | module `annotations` | tool annotations | `Hint`, `AnnotationTitle`, `ToolAnnotations` (`not_stated()`, no `Default`) |
 | module `cli` | CLI contract types | `OutputFormat`, `LogFormat`, `ExitCode` (values frozen by `NFR-COM-061`), `ServerConnectionString`, `LOG_FORMAT_ENV_VAR` |
@@ -1574,7 +1537,7 @@ or dependency.
 `ServerMetadata`, `ToolMetadata`, `ParameterMetadata`, `GenerationProvenance`, `ToolDigestEntry`, `ToolAnnotations`.
 Structs built outside the crate have a constructor (`new` with the required fields; `ToolAnnotations::not_stated`).
 
-Closed sets (adding a variant is a major change, stated in the rustdoc): `Hint`, `ConfinementTarget`,
+Closed sets (adding a variant is a major change, stated in the rustdoc): `Hint`, `EntryKind`,
 `helper_protocol::ResultSource`, `KeyExchangePolicy`.
 
 ### Owned wire formats
@@ -1587,6 +1550,6 @@ Closed sets (adding a variant is a major change, stated in the rustdoc): `Hint`,
 - [[../introspector/spec]] — primary consumer of `ServerConfig`/`validate_server_config`
 - [[#7. Per-tool digests (#688)|Per-tool digests]] — the optional digest field; the v3 field registry is in §2 `metadata`
 - [[../cli/spec]] — consumer of `cli::{OutputFormat,ExitCode}` and the error-classification contract
-- [[../server/spec#6. Output Directory Resolution (`output_dir.rs`)]] / [[../skill/spec#8. `resolve_skill_output_path` — Path Confinement]] — the two `confinement::resolve_confined_path` consumers
+- [[../server/spec#6. Output Directory Resolution (`output_dir.rs`)]] / [[../skill/spec#8. `resolve_skill_output_path` — Path Confinement]] — the two consumers of the confinement walk
 - [[../constitution]] — security principles this crate embodies workspace-wide
 - [[../NFR-mcp-execution-2026-07-27#12. 1.0 Contract Requirements]] — 1.0 API, wire-format, CLI and release contract

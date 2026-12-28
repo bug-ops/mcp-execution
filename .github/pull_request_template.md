@@ -135,4 +135,5 @@ Relates to #
 - [ ] Security implications reviewed (if applicable)
 - [ ] Performance benchmarks reviewed (if applicable)
 - [ ] Breaking changes documented in CHANGELOG.md (if applicable)
+- [ ] Each `statements_approved` file added under `formal/events/` records an approval that a maintainer gave (if applicable)
 - [ ] Ready to merge

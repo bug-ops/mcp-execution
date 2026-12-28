@@ -60,6 +60,7 @@ uuid = "1.29"
 which = "8.0"
 win32job = "2.1"
 windows-sys = "0.101"
+zeroize = "1.9"
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

@@ -1585,6 +1585,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "win32job",
+ "zeroize",
 ]
 
 [[package]]

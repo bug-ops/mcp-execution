@@ -794,8 +794,8 @@ mod tests {
     }
 
     /// Issue #433: this newer, stricter `ToolName`/`ServerId` invariant must not leak into
-    /// `validate_path_segment`, which backs `resolve_confined_path`'s filesystem-path
-    /// confinement and must stay purely structural (see its own doc comment).
+    /// `validate_path_segment`, which backs the filesystem-path
+    /// confinement walk and must stay purely structural (see its own doc comment).
     #[test]
     fn test_validate_path_segment_unaffected_by_identifier_allowlist() {
         assert!(validate_path_segment("my notes").is_some());

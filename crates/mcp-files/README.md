@@ -110,10 +110,17 @@ fs.export_to_filesystem_with_options(target, &options)?;
 > `ExportOptions::with_confine_to` additionally requires the target to resolve inside a base
 > directory.
 
+The export holds the target's parent directory while it stages and publishes, so a directory on the
+way that is exchanged for a link does not redirect a written file. `FileSystem::export_to_target`
+takes a `DirTarget` whose parent was already walked inside a base directory with
+`mcp_execution_core::resolve_confined_segment`; its documentation lists the steps that still go by
+path.
+
 ### Parallel Export
 
 The `parallel` feature (off by default) adds `FileSystem::export_to_filesystem_parallel`, which
-writes files with [rayon](https://docs.rs/rayon):
+writes the files of one directory in parallel with [rayon](https://docs.rs/rayon), one directory
+after another. A tree with few files per directory gains little or nothing:
 
 ```toml
 [dependencies]

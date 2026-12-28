@@ -5,3 +5,5 @@ import McpExec.Proofs.Write
 import McpExec.Proofs.Callers
 import McpExec.Proofs.Provenance
 import McpExec.Proofs.EnvName
+import McpExec.Proofs.Existing
+import McpExec.Proofs.Definition

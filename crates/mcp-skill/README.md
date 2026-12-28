@@ -30,7 +30,7 @@ use mcp_execution_skill::{
     CatalogInsertion, build_skill_context, render_skill_md, resolve_skill_output_path,
     scan_tools_directory,
 };
-use tokio::io::AsyncWriteExt as _;
+use std::io::Write as _;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -45,12 +45,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let skill = render_skill_md(&context, CatalogInsertion::Static)?;
-    let path = resolve_skill_output_path(SkillsDir::resolve(None)?.as_path(), &slug, None).await?;
-    // Fails instead of replacing an existing skill.
-    let mut file = tokio::fs::File::create_new(&path).await?;
-    file.write_all(skill.as_bytes()).await?;
-    file.flush().await?;
-    println!("{} tools written to {}", context.tool_count, path.display());
+    let target = resolve_skill_output_path(SkillsDir::resolve(None)?.as_path(), &slug, None).await?;
+    // Fails instead of replacing an existing skill, in the directory the target holds.
+    let mut file = target.dir().create_new(target.name())?;
+    file.write_all(skill.as_bytes())?;
+    println!("{} tools written to {}", context.tool_count, target.path().display());
     Ok(())
 }
 ```
@@ -215,7 +214,7 @@ Server metadata is treated as untrusted input.
 - **Frontmatter** - at most `MAX_FRONTMATTER_SIZE` (8 KiB); keys that change what a host may do are
   refused
 - **Output confinement** - `resolve_skill_output_path` keeps a caller-supplied path inside the
-  server's skill directory
+  server's skill directory and refuses one of more than 16 components or 512 bytes
 
 ## Related Crates
 

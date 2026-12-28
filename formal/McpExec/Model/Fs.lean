@@ -95,37 +95,6 @@ termination_by (hops, cs.length)
 def canonicalize (fs : Fs) (hops : Nat) (cs : List Component) : Except Errno (List Name × Ino) :=
   (walkPath fs hops [] cs).map fun stack => ((stack.map Prod.fst).reverse, cursor stack)
 
-/-- The components of `dirs.join(raw)`: a `..` in `raw` is the parent, not a name. -/
-def joinComponents (dirs : List Name) (raw : Bytes) : List Component :=
-  (if isAbsolute raw then [] else dirs.map Component.normal) ++ components raw
-
-/-- `symlink_metadata` of `raw` joined to the directory `dirs`, for a name that is not simple:
-intermediate links are followed, and a trailing `/` or `/.` follows the last one and wants a
-directory. Joining an empty name leaves such a trailing `/`. -/
-def lstatPath (fs : Fs) (hops : Nat) (dirs : List Name) (raw : Bytes) : Except Errno Node :=
-  let cs := joinComponents dirs raw
-  let trailing :=
-    raw.isEmpty || raw.getLast? == some 47 || [46, 47].isPrefixOf raw.reverse
-  match trailing, cs.getLast? with
-  | false, some (.normal name) =>
-    match canonicalize fs hops cs.dropLast with
-    | .error e => .error e
-    | .ok (_, d) =>
-      if fs.isDir d then
-        match fs.entry d name with
-        | some node => .ok node
-        | none => .error .noent
-      else .error .notdir
-  | _, _ =>
-    match canonicalize fs hops cs with
-    | .error e => .error e
-    | .ok (_, i) =>
-      if trailing && !fs.isDir i then .error .notdir
-      else
-        match fs.nodes i with
-        | some node => .ok node
-        | none => .error .noent
-
 /-- A directory with one more entry. -/
 def addEntry (entries : Name → Option Ino) (name : Name) (i : Ino) : Name → Option Ino :=
   fun n => if n = name then some i else entries n

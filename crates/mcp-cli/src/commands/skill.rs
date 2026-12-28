@@ -12,16 +12,22 @@ use crate::formatters::error_chain;
 use crate::registry::{Selection, ServerRegistry};
 use anyhow::{Context, Result, bail};
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
+use mcp_execution_core::{
+    EntryName, FileTarget, HeldDir, ServerSlug, counted, resolve_confined_dir,
+};
 use mcp_execution_core::{Error as CoreError, HomeDirError};
-use mcp_execution_core::{ServerSlug, counted};
 use mcp_execution_skill::{
     CatalogInsertion, ClaudeDirText, ClaudeDirTextError, GenerateSkillResult, ParsedToolFile,
     ScanResult, ServersDirText, SkillName, TemplateError, build_skill_context_in, render_skill_md,
     scan_tools_directory, server_entry_example, skill_directory_name,
 };
 use serde::Serialize;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
+
+/// The file a skill is written to inside its directory.
+const SKILL_FILE_NAME: &str = "SKILL.md";
 
 /// Output of a successful `skill` command invocation.
 #[derive(Debug, Serialize)]
@@ -154,24 +160,23 @@ pub async fn run(
     // See this function's own doc comment (`# Side Effects`) for why the default branch below
     // creates `{server}/` this early, and why the custom branch's own directory creation is
     // deferred past the `--overwrite` gate instead of happening here.
-    let had_custom_output_path = custom_output_path.is_some();
-    let output_path = if let Some(path) = custom_output_path {
+    let (default_dir, output_path) = if let Some(path) = custom_output_path {
         // A custom `--output` path is a CLI operator's own flag, evaluated with the operator's
         // own filesystem permissions - confining it would not defend against anything a symlink
         // swapped in by a *racing local process* could not already do to any path this process
         // touches, so it keeps its existing narrower, traversal-only validation
         // (`validate_output_path`) instead of the confined walk below.
-        path
+        (None, path)
     } else {
         // No `--output` override: confine and create the default `{server}` segment directory
         // the same way `save_skill`'s own default path is confined, rejecting it outright if it
-        // already exists as a symlink - `write_skill_md`'s O_NOFOLLOW guard on its temp file
-        // only protects that file's own terminal component, not an ancestor directory planted
-        // as a symlink ahead of time (issue #501). See `resolve_default_output_path`'s own doc
-        // comment for why this leaves the terminal `SKILL.md` component's pre-existing-symlink
-        // case untouched.
+        // already exists as a symlink (issue #501). The write goes through the directory held
+        // here. See `resolve_default_skill_dir`'s own doc comment for why this leaves the
+        // terminal `SKILL.md` component's pre-existing-symlink case untouched.
         let skills_dir = SkillsDir::resolve(None)?;
-        resolve_default_output_path(skills_dir.as_path(), server.as_str()).await?
+        let dir = resolve_default_skill_dir(skills_dir.as_path(), server.as_str()).await?;
+        let output_path = dir.path().join(SKILL_FILE_NAME);
+        (Some(dir), output_path)
     };
 
     // Check if output file exists and overwrite flag
@@ -183,19 +188,21 @@ pub async fn run(
         );
     }
 
-    // A custom `--output` path's parent directory is created only now, after the rendering and the
-    // `--overwrite` gate above - matching this branch's pre-#501 behavior, where directory
-    // creation lived inside `write_skill_md` and so ran after both. Unlike the default branch,
-    // nothing here needs to run earlier: `validate_output_path` already ran in
-    // `prepare_skill_context`, and `output_path.exists()` above returns `false` regardless of
-    // whether the parent exists yet, so deferring this creates no gate-ordering hazard.
-    if had_custom_output_path && let Some(parent) = output_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create directory: {}", parent.display()))?;
+    if let Some(dir) = default_dir {
+        let name = EntryName::new(SKILL_FILE_NAME).context("invalid skill file name")?;
+        write_skill_md(&rendered, &dir, &name)?;
+    } else {
+        // A custom `--output` path's parent directory is created only now, after the rendering
+        // and the `--overwrite` gate above (issue #501).
+        if let Some(parent) = output_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("failed to create directory: {}", parent.display()))?;
+        }
+        let target = FileTarget::at(&output_path)
+            .with_context(|| format!("cannot write to: {}", output_path.display()))?;
+        write_skill_md(&rendered, target.dir(), target.name())?;
     }
-
-    write_skill_md(&rendered, &output_path).await?;
 
     let bytes_written = rendered.len();
     info!(
@@ -351,7 +358,7 @@ async fn scan_server_tools(tool_dir: &Path, server: &str) -> Result<ScanResult> 
 ///
 /// Returns `Some(path)` only when `output_path` was supplied - traversal-validated, but
 /// otherwise returned unchanged. `None` means the caller wants the default path; resolving that
-/// confined default requires an async filesystem walk (`resolve_default_output_path`) this
+/// confined default requires an async filesystem walk (`resolve_default_skill_dir`) this
 /// function cannot perform itself, since it stays synchronous for its own unit tests, so `run`
 /// resolves it separately instead of this function pre-computing a plain, unconfined join.
 ///
@@ -408,48 +415,37 @@ fn prepare_skill_context(
     Ok((context, output_path))
 }
 
-/// Writes `rendered` SKILL.md content to `output_path` atomically (write-temp then rename).
+/// Writes `rendered` to the file `name` of `dir` atomically (write a temp file, then rename).
 ///
-/// The caller is responsible for `output_path`'s parent directory already existing: the two call
-/// sites create it themselves, with different guarantees (`resolve_default_output_path`'s
-/// confined walk for the default path, a plain `create_dir_all` for a custom `--output` path) -
-/// duplicating that step here would either weaken the default path's confinement or run it
-/// twice.
+/// Both steps go through the held directory, so exchanging it for a link redirects neither. The
+/// temp file is `{name}.tmp`: a symlink planted at that predictable name is refused (issue #501),
+/// and a leftover of an earlier run is overwritten. The rename replaces whatever entry is at
+/// `name` without following it, so a `SKILL.md` symlinked into a dotfiles repository is replaced.
 ///
 /// # Errors
 ///
 /// Returns an error if the temp file cannot be written or the rename fails.
-async fn write_skill_md(rendered: &str, output_path: &Path) -> Result<()> {
-    // Atomic write: the temp file itself is written through `write_confined_file`, which opens
-    // it with `O_NOFOLLOW` on Unix, so a symlink pre-planted at the predictable `.tmp` path is
-    // rejected instead of followed (issue #501) - the same primitive `save_skill` uses for the
-    // equivalent race on its own write step (issue #496). The final `std::fs::rename` needs no
-    // equivalent guard: it replaces whatever directory entry is at `output_path` rather than
-    // following it, so a pre-existing symlink at `output_path` itself (e.g. a dotfiles setup
-    // symlinking `SKILL.md` into a repo) is safely replaced rather than followed or rejected -
-    // matching this function's pre-#501 behavior for the final path, on both the default and a
-    // custom `--output` path.
-    let tmp_path = output_path.with_added_extension("tmp");
-    mcp_execution_core::write_confined_file(&tmp_path, rendered.as_bytes())
-        .await
-        .with_context(|| format!("failed to write temp file: {}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, output_path)
-        .with_context(|| format!("failed to rename to: {}", output_path.display()))?;
+fn write_skill_md(rendered: &str, dir: &HeldDir, name: &EntryName) -> Result<()> {
+    let path = dir.path().join(name.as_os_str());
+    let tmp_path = path.with_added_extension("tmp");
+    let temp_failed = || format!("failed to write temp file: {}", tmp_path.display());
 
-    Ok(())
+    let tmp = Path::new(name.as_os_str()).with_added_extension("tmp");
+    let tmp = EntryName::new(tmp.into_os_string()).with_context(temp_failed)?;
+    dir.open_write(&tmp)
+        .and_then(|mut file| file.write_all(rendered.as_bytes()))
+        .with_context(temp_failed)?;
+    dir.rename(&tmp, name)
+        .with_context(|| format!("failed to rename to: {}", path.display()))
 }
 
-/// Resolves and confines the default `SKILL.md` output path under `skills_dir`
-/// (`skills_dir/{server}/SKILL.md`), creating and confining the `{server}` segment directory the
-/// same way `save_skill`'s own default path is confined via `resolve_skill_output_path` -
-/// rejecting it outright if it already exists as a symlink, regardless of where it points (issue
-/// #217/#501). Deliberately does *not* use `resolve_skill_output_path` itself: that helper also
-/// confinement-checks the terminal `SKILL.md` component and rejects it outright if it is already
-/// a symlink, which would break the existing `skill --overwrite` dotfiles pattern (symlinking
-/// `SKILL.md` into a repo) that `write_skill_md`'s `rename` already replaces safely. Calling
-/// `resolve_confined_path` directly with `target: None` confines and creates only the segment
-/// directory, leaving the terminal component's pre-existing-symlink case exactly as it was
-/// before this function existed.
+/// Walks and holds the default directory of the skill of `server`, `skills_dir/{server}`,
+/// creating it when missing and rejecting it outright if it is a symlink, regardless of where it
+/// points (issue #217/#501).
+///
+/// Deliberately does *not* use `resolve_skill_output_path`: that helper also rejects a
+/// `SKILL.md` that is already a symlink, which would break the `skill --overwrite` dotfiles
+/// pattern that `write_skill_md` replaces safely.
 ///
 /// Only used when the caller did not supply a custom `--output` path; a custom path keeps its
 /// existing narrower, traversal-only validation (`validate_output_path`) instead - see `run`'s
@@ -459,19 +455,10 @@ async fn write_skill_md(rendered: &str, output_path: &Path) -> Result<()> {
 ///
 /// Returns an error if the resolved path escapes `skills_dir` - including via a pre-existing
 /// symlink at the server's own segment directory.
-async fn resolve_default_output_path(skills_dir: &Path, server: &str) -> Result<PathBuf> {
-    // `server` was already validated as a `ServerSlug` at `run`'s entry, before this is ever
-    // reached, so `resolve_confined_path`'s own structural `validate_path_segment` check below is
-    // the only validation this call gets - intentionally: re-checking the slug here would just
-    // repeat what already passed.
-    let segment_dir =
-        mcp_execution_core::resolve_confined_path(skills_dir, server, Path::new(""), None)
-            .await
-            .with_context(|| {
-                format!("failed to resolve default skills directory for server: {server}")
-            })?;
-
-    Ok(segment_dir.join("SKILL.md"))
+async fn resolve_default_skill_dir(skills_dir: &Path, server: &str) -> Result<HeldDir> {
+    resolve_confined_dir(skills_dir, server, Path::new(""))
+        .await
+        .with_context(|| format!("failed to resolve default skills directory for server: {server}"))
 }
 
 /// Validate path security to prevent path traversal attacks.
@@ -1469,14 +1456,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_write_skill_md_writes_content() {
+    fn write_to(output_path: &Path, rendered: &str) -> Result<()> {
+        let target = FileTarget::at(output_path)?;
+        write_skill_md(rendered, target.dir(), target.name())
+    }
+
+    #[test]
+    fn test_write_skill_md_writes_content() {
         let base = TempDir::new().unwrap();
         let output_path = base.path().join("SKILL.md");
 
-        write_skill_md("rendered content", &output_path)
-            .await
-            .unwrap();
+        write_to(&output_path, "rendered content").unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&output_path).unwrap(),
@@ -1489,13 +1479,31 @@ mod tests {
     /// `write_skill_md` must preserve the overwrite semantics `run`'s own `--overwrite` gate
     /// relies on: a pre-existing regular `SKILL.md` is replaced with the new content, not
     /// rejected or merged with the old.
-    #[tokio::test]
-    async fn test_write_skill_md_overwrites_existing_regular_file() {
+    #[test]
+    fn test_write_skill_md_overwrites_existing_regular_file() {
         let base = TempDir::new().unwrap();
         let output_path = base.path().join("SKILL.md");
         std::fs::write(&output_path, "old content").unwrap();
 
-        write_skill_md("new content", &output_path).await.unwrap();
+        write_to(&output_path, "new content").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&output_path).unwrap(),
+            "new content"
+        );
+    }
+
+    #[test]
+    fn test_write_skill_md_overwrites_a_leftover_temp_file() {
+        let base = TempDir::new().unwrap();
+        let output_path = base.path().join("SKILL.md");
+        std::fs::write(
+            output_path.with_added_extension("tmp"),
+            "a longer leftover of an earlier run",
+        )
+        .unwrap();
+
+        write_to(&output_path, "new content").unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&output_path).unwrap(),
@@ -1509,9 +1517,9 @@ mod tests {
     /// symlink planted there was never the bug. Plants the symlink at the `.tmp` path instead and
     /// asserts the write is rejected without ever touching the symlink's target, and that no
     /// half-written `SKILL.md` is left behind at the final path.
-    #[tokio::test]
+    #[test]
     #[cfg(unix)]
-    async fn test_write_skill_md_rejects_symlink_planted_at_tmp_path() {
+    fn test_write_skill_md_rejects_symlink_planted_at_tmp_path() {
         let base = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let outside_file = outside.path().join("real.md");
@@ -1520,7 +1528,7 @@ mod tests {
         let tmp_path = output_path.with_added_extension("tmp");
         std::os::unix::fs::symlink(&outside_file, &tmp_path).unwrap();
 
-        let result = write_skill_md("attacker-controlled", &output_path).await;
+        let result = write_to(&output_path, "attacker-controlled");
 
         assert!(result.is_err());
         assert!(!outside_file.exists());
@@ -1528,15 +1536,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_default_output_path_creates_and_confines_segment_directory() {
+    async fn test_resolve_default_skill_dir_creates_and_confines_segment_directory() {
         let skills_dir = TempDir::new().unwrap();
 
-        let resolved = resolve_default_output_path(skills_dir.path(), "my-server")
+        let held = resolve_default_skill_dir(skills_dir.path(), "my-server")
             .await
             .unwrap();
 
         let canonical_base = skills_dir.path().canonicalize().unwrap();
-        assert_eq!(resolved, canonical_base.join("my-server").join("SKILL.md"));
+        assert_eq!(held.path(), canonical_base.join("my-server"));
         assert!(canonical_base.join("my-server").is_dir());
     }
 
@@ -1546,12 +1554,12 @@ mod tests {
     /// not followed by the parent-directory creation a plain `create_dir_all` would have done.
     #[tokio::test]
     #[cfg(unix)]
-    async fn test_resolve_default_output_path_rejects_symlinked_segment_directory() {
+    async fn test_resolve_default_skill_dir_rejects_symlinked_segment_directory() {
         let skills_dir = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         std::os::unix::fs::symlink(outside.path(), skills_dir.path().join("evil-server")).unwrap();
 
-        let err = resolve_default_output_path(skills_dir.path(), "evil-server")
+        let err = resolve_default_skill_dir(skills_dir.path(), "evil-server")
             .await
             .unwrap_err();
 
@@ -1561,7 +1569,7 @@ mod tests {
         assert!(!outside.path().join("SKILL.md").exists());
     }
 
-    /// Preserves pre-#501 behavior by user decision: `resolve_default_output_path` confines only
+    /// Preserves pre-#501 behavior by user decision: `resolve_default_skill_dir` confines only
     /// the `{server}` segment directory, not the terminal `SKILL.md` component, so a symlink
     /// already at `SKILL.md` itself (e.g. a dotfiles setup symlinking it into a repo) is left
     /// alone by resolution and then safely *replaced* by `write_skill_md`'s `rename` - not
@@ -1578,10 +1586,12 @@ mod tests {
         std::fs::create_dir_all(&server_dir).unwrap();
         std::os::unix::fs::symlink(&outside_file, server_dir.join("SKILL.md")).unwrap();
 
-        let output_path = resolve_default_output_path(skills_dir.path(), "my-server")
+        let held = resolve_default_skill_dir(skills_dir.path(), "my-server")
             .await
             .unwrap();
-        write_skill_md("new content", &output_path).await.unwrap();
+        let output_path = held.path().join(SKILL_FILE_NAME);
+        let name = EntryName::new(SKILL_FILE_NAME).unwrap();
+        write_skill_md("new content", &held, &name).unwrap();
 
         assert!(!output_path.is_symlink());
         assert_eq!(

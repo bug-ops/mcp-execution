@@ -636,7 +636,8 @@ pub struct SaveSkillParams {
     /// Default: `SKILL.md` under `~/.claude/skills/{server_id}/`. Must be a **bare relative
     /// path** with no leading path separator, no `..` component, and no literal `~` component —
     /// it is resolved relative to `base_dir/{server_id}`, not the caller's home directory, so a
-    /// `~` here is just a directory name, not a home-directory shortcut. In particular, do
+    /// `~` here is just a directory name, not a home-directory shortcut. At most 16 components,
+    /// the file name included, and 512 bytes. In particular, do
     /// **not** pass [`GenerateSkillResult::default_output_path_hint`] (a display-only string of
     /// the shape `~/.claude/skills/{server_id}/SKILL.md`) here — it is rejected (issue #434).
     /// See [`crate::resolve_skill_output_path`] for the full resolution/confinement contract.

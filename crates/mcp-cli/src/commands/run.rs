@@ -32,7 +32,7 @@ use super::common::{ServersDir, SkillsDir, refuse_inside_run};
 use crate::formatters::{error_chain, format_output};
 use crate::runner::CANCEL_GRACE;
 use crate::runtime::budget::OutputBudget;
-use crate::runtime::dirs::{RunId, RuntimeDirs, ensure_private_dir};
+use crate::runtime::dirs::{RunId, RuntimeDirs};
 use crate::runtime::exec::{
     Captured, ProcessOutcome, RunTimeout, ScriptProcess, ScriptStatus, run_script_process,
 };
@@ -302,8 +302,8 @@ struct PreparedScript {
 }
 
 /// Writes the script bytes to `<run dir>/script.ts` (the run directory is created private).
-async fn write_snapshot(run_dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    ensure_private_dir(run_dir).await?;
+async fn write_snapshot(dirs: &RuntimeDirs, run_dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    dirs.ensure_private_dir(run_dir).await?;
     let path = run_dir.join("script.ts");
     write_confined_file(&path, bytes)
         .await
@@ -349,7 +349,7 @@ async fn prepare_script(
                         FollowedReadError::TooLarge => too_large(),
                     })?;
                 let text = script_text(&bytes)?;
-                let snapshot = write_snapshot(&run_dir, &bytes).await?;
+                let snapshot = write_snapshot(dirs, &run_dir, &bytes).await?;
                 PreparedScript {
                     path: snapshot,
                     run_dir,
@@ -377,7 +377,7 @@ async fn prepare_script(
             if text.len() as u64 > MAX_SCRIPT_BYTES {
                 return Err(invalid(format!("script exceeds {MAX_SCRIPT_BYTES} bytes")));
             }
-            let path = write_snapshot(&run_dir, &text).await?;
+            let path = write_snapshot(dirs, &run_dir, &text).await?;
             let text = args
                 .save
                 .is_some()
@@ -392,7 +392,7 @@ async fn prepare_script(
         }
     };
     if needs_run_dir && !prepared.scratch {
-        ensure_private_dir(&prepared.run_dir).await?;
+        dirs.ensure_private_dir(&prepared.run_dir).await?;
         return Ok(PreparedScript {
             scratch: true,
             ..prepared
@@ -621,6 +621,8 @@ pub async fn run(args: RunArgs, format: OutputFormat) -> Result<ExitCode> {
     let mut termination = Termination::install();
     let servers_dir = ServersDir::resolve(args.servers_dir.clone())?;
     let dirs = RuntimeDirs::resolve()?;
+    // Before anything is pruned or written: a linked state root ends the run here.
+    dirs.ensure_private_dir(dirs.root()).await?;
     let run_id = RunId::new();
     // An uncancellable stdin read must not outlive a signal: returning `Ok` lets `main` exit.
     let script = tokio::select! {

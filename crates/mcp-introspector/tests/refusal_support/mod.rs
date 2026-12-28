@@ -25,6 +25,19 @@ pub struct Request {
     pub id: Value,
     /// How many requests with the same verb and JSON-RPC method arrived before this one.
     pub earlier: usize,
+    /// The header lines, with lowercased names.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Request {
+    /// The value of the header `name`, given in lowercase.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// The answer to one request.
@@ -154,7 +167,13 @@ fn serve(stream: TcpStream, script: &Script, log: &Mutex<Vec<Request>>) {
         return;
     }
     let verb = first.split(' ').next().unwrap_or_default().to_string();
-    let mut length = 0;
+    let mut request = Request {
+        verb,
+        rpc: String::new(),
+        id: Value::Null,
+        earlier: 0,
+        headers: Vec::new(),
+    };
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -163,33 +182,30 @@ fn serve(stream: TcpStream, script: &Script, log: &Mutex<Vec<Request>>) {
         if line == "\r\n" {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().unwrap_or(0);
+        if let Some((name, value)) = line.split_once(':') {
+            let header = (name.to_ascii_lowercase(), value.trim().to_string());
+            request.headers.push(header);
         }
     }
+    let length = request
+        .header("content-length")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     let mut body = vec![0; length];
     if reader.read_exact(&mut body).is_err() {
         return;
     }
     let message: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let rpc = message["method"].as_str().unwrap_or_default().to_string();
-    let request = {
+    request.rpc = message["method"].as_str().unwrap_or_default().to_string();
+    request.id = message["id"].clone();
+    {
         let mut log = log.lock().expect("request log");
-        let earlier = log
+        request.earlier = log
             .iter()
-            .filter(|r| r.verb == verb && r.rpc == rpc)
+            .filter(|r| r.verb == request.verb && r.rpc == request.rpc)
             .count();
-        let request = Request {
-            verb,
-            rpc,
-            id: message["id"].clone(),
-            earlier,
-        };
         log.push(request.clone());
-        request
-    };
+    }
     match script(&request) {
         Reply::Stall => std::thread::sleep(Duration::from_secs(90)),
         Reply::Send {

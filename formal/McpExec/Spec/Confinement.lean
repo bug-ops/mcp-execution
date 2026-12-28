@@ -1,6 +1,6 @@
 import McpExec.Model.Confine
 
-/-! Statements CONF-001 and CONF-003: what `resolve_confined_path` returns and creates on Unix. -/
+/-! Statements CONF-001 and CONF-003: what the confinement walk returns and creates on Unix. -/
 
 namespace McpExec.Spec
 
@@ -19,33 +19,26 @@ canonicalizes to itself. -/
 def Confined (fs : Fs) (segPath dirs : List Name) (i : Ino) : Prop :=
   segPath <+: dirs ∧ fs.chain rootIno dirs = some i
 
-/-- A target name that is its own single `Normal` component, or no target. -/
-def SimpleTarget : Option Target → Prop
-  | none => True
-  | some (.file name) => SimpleName name
-  | some (.directory name) => SimpleName name
-
-/-- What the requested kind means for the returned `path`, given the walked directory `dirs`. -/
+/-- What the returned `path` is, given the walked directory `dirs`: that directory, or the target
+name in it, where the entry is absent or neither a link nor a directory. -/
 def TargetKept (fs : Fs) (dirs : List Name) (i : Ino) (path : List Name) :
-    Option Target → Prop
+    Option EntryName → Prop
   | none => path = dirs
-  | some (.file name) =>
-    path = dirs ++ [name] ∧
-      (fs.entry i name = none ∨ fs.entry i name = some .file ∨ fs.entry i name = some .special)
-  | some (.directory name) =>
-    path = dirs ++ [name] ∧
-      (fs.entry i name = none ∨ ∃ entries, fs.entry i name = some (.dir entries))
+  | some name =>
+    path = dirs ++ [name.val] ∧
+      (fs.entry i name.val = none ∨ fs.entry i name.val = some .file ∨
+        fs.entry i name.val = some .special)
 
-/-- CONF-001: with nothing else running, an accepted call returns a path whose directory is at
-`base/segment` or below without a link, and whose terminal entry has the requested kind. With a
-target the path is that directory followed by the target name, without one the directory. -/
+/-- CONF-001: with nothing else running, the directory an accepted call holds is at
+`base/segment` or below without a link, and the returned path names it: followed by the target name
+when there is one, whose entry there is absent, a regular file or a special file. -/
 def confinedResult : Prop :=
   ∀ (hops : Nat) (fs : Fs) (baseIno : Ino) (base : List Name) (segment rel : Bytes)
-    (segName : Name) (target : Option Target) (out : Resolved) (w : World),
-    Start fs base baseIno → validSegment segment = some segName → SimpleTarget target →
+    (segName : Name) (target : Option EntryName) (out : Resolved) (w : World),
+    Start fs base baseIno → validSegment segment = some segName →
     runWalk quiet hops fs baseIno base segment rel target = (.ok out, w) →
-    ∃ dirs i, Confined w.fs (base ++ [segName]) dirs i ∧
-      TargetKept w.fs dirs i out.path target
+    ∃ dirs, Confined w.fs (base ++ [segName]) dirs (heldDir baseIno out.held) ∧
+      TargetKept w.fs dirs (heldDir baseIno out.held) out.path target
 
 /-- No directory entry leads out of the region `inside`, and the base's entry for the segment
 leads into it. -/
@@ -58,7 +51,7 @@ a closed region, every directory the walk creates has the held base or a directo
 as its parent. -/
 def createdInRegion : Prop :=
   ∀ (adv : Adversary) (hops : Nat) (fs : Fs) (baseIno : Ino) (base : List Name)
-    (segment rel : Bytes) (segName : Name) (target : Option Target) (inside : Ino → Prop),
+    (segment rel : Bytes) (segName : Name) (target : Option EntryName) (inside : Ino → Prop),
     validSegment segment = some segName →
     (∀ s ∈ (runWalk adv hops fs baseIno base segment rel target).2.log,
       Closed inside baseIno segName s.seen) →
@@ -100,7 +93,7 @@ creates is, right after its creation, at `base/segment` or below, reached withou
 for walks that fail. -/
 def createdUnderSegment : Prop :=
   ∀ (adv : Adversary) (hops : Nat) (fs : Fs) (baseIno : Ino) (base : List Name)
-    (segment rel : Bytes) (segName : Name) (target : Option Target),
+    (segment rel : Bytes) (segName : Name) (target : Option EntryName),
     Start fs base baseIno → validSegment segment = some segName →
     Between KeepsDirs fs (runWalk adv hops fs baseIno base segment rel target).2.log →
     ∀ s ∈ (runWalk adv hops fs baseIno base segment rel target).2.log,
@@ -112,7 +105,7 @@ every creation attempt, also an `AlreadyExists` one, it opened that name again. 
 that did not give a directory, that name was resolved. The log is newest first. -/
 def reopenedAfterCreate : Prop :=
   ∀ (adv : Adversary) (hops : Nat) (fs : Fs) (baseIno : Ino) (base : List Name)
-    (segment rel : Bytes) (target : Option Target) (out : Resolved) (w : World),
+    (segment rel : Bytes) (target : Option EntryName) (out : Resolved) (w : World),
     runWalk adv hops fs baseIno base segment rel target = (.ok out, w) →
     (∃ s ∈ w.log, ∃ d name, s.call = .openChild d name (some (heldDir baseIno out.held))) ∧
     ∀ newer s older, w.log = newer ++ s :: older →
@@ -177,9 +170,9 @@ theorem fsOf_unused (nodes : List (Option Node)) :
 /-- CONF-001 is not vacuous: a walk in an empty base is accepted. -/
 theorem confinedResult_witness :
     let fs := fsOf [some (.dir noEntries)]
-    Start fs [] 0 ∧ validSegment [115] = some [115] ∧ SimpleTarget (some (.file [102])) ∧
-      ∃ out w, runWalk quiet 8 fs 0 [] [115] [] (some (.file [102])) = (.ok out, w) :=
-  ⟨⟨fsOf_unused _, rfl⟩, rfl, show SimpleName [102] by decide, _, _, rfl⟩
+    Start fs [] 0 ∧ validSegment [115] = some [115] ∧
+      ∃ out w, runWalk quiet 8 fs 0 [] [115] [] (some ⟨[102], by decide⟩) = (.ok out, w) :=
+  ⟨⟨fsOf_unused _, rfl⟩, rfl, _, _, rfl⟩
 
 /-- A state that keeps itself: its unused inodes are empty. -/
 theorem keepsDirs_refl (s : Fs) (unused : ∀ i, s.next ≤ i → s.nodes i = none) : KeepsDirs s s := by
@@ -410,6 +403,12 @@ theorem canonicalize_linkToSegment :
   simp [canonicalize, walkPath, cursor, rootIno, linkToSegment, fsOf, Fs.isDir, Fs.lookup,
     oneEntry, addEntry, link, Except.map]
 
+/-- The segment of that tree is its own canonical path. -/
+theorem canonicalize_segmentOfLink :
+    canonicalize linkToSegment 8 [.normal [115]] = .ok ([[115]], 1) := by
+  simp [canonicalize, walkPath, cursor, rootIno, linkToSegment, fsOf, Fs.isDir, Fs.lookup,
+    oneEntry, addEntry, Except.map]
+
 /-- Whether a walk was accepted after a creation that found the name taken. -/
 def acceptedAfterExists (result : Except Refusal Resolved × World) : Bool :=
   match result with
@@ -431,6 +430,8 @@ theorem reopenedAfterExists_witness :
   simp [linkBeforeCreate, linkToSegment, fsOf, oneEntry, noEntries, addEntry, Fs.lookup,
     Fs.entry, Fs.mkdirat, WalkM.bind, WalkM.pure, acceptedAfterExists, tick]
   erw [canonicalize_linkToSegment]
+  simp only [tick, WalkM.bind, linkBeforeCreate, Nat.reduceAdd, Nat.reduceEqDiff, ite_false]
+  erw [canonicalize_segmentOfLink]
   rfl
 
 end McpExec.Spec

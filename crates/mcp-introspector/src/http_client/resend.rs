@@ -17,6 +17,7 @@ use rmcp::transport::streamable_http_client::{
 };
 
 use super::CheckedHttpClient;
+use super::assigned_session::Deletion;
 use super::sign_in::{Refusal, SignInGate};
 
 /// The longest a resend may take, with the deletion of a session it opened.
@@ -33,20 +34,12 @@ pub(super) fn bound(gate: &SignInGate, config: &ServerConfig) -> Option<Duration
     })
 }
 
-/// What is needed to delete the session that a resend of a sessionless message opened.
-#[derive(Debug)]
-struct Deletion {
-    uri: Arc<str>,
-    auth_header: Option<String>,
-    custom_headers: HashMap<HeaderName, HeaderValue>,
-}
-
 /// One message, ready to be sent again.
 #[derive(Debug)]
 pub(super) struct Resend {
     post: reqwest::RequestBuilder,
     bound: Duration,
-    /// Set when the message carries no session id.
+    /// Set when the message carries no session id, so that the answer may open a session.
     deletion: Option<Deletion>,
 }
 
@@ -78,11 +71,9 @@ impl Resend {
         Some(Self {
             post: post.json(message),
             bound,
-            deletion: session_id.is_none().then(|| Deletion {
-                uri: Arc::clone(uri),
-                auth_header: auth_header.map(str::to_owned),
-                custom_headers: custom_headers.clone(),
-            }),
+            deletion: session_id
+                .is_none()
+                .then(|| Deletion::new(uri, auth_header, custom_headers)),
         })
     }
 
@@ -105,14 +96,7 @@ impl Resend {
                     .get(HEADER_SESSION_ID)
                     .and_then(|value| value.to_str().ok())
             {
-                client
-                    .delete_quietly(
-                        deletion.uri,
-                        session_id.into(),
-                        deletion.auth_header,
-                        deletion.custom_headers,
-                    )
-                    .await;
+                client.delete_quietly(deletion, session_id.into()).await;
             }
             None
         };

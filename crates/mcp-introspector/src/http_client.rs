@@ -7,6 +7,7 @@
 //! #838). And neither the request URL nor server text that can repeat a secret of the request
 //! reaches an error (issue #888).
 
+mod assigned_session;
 mod challenge;
 mod key_exchange;
 mod resend;
@@ -22,7 +23,9 @@ use futures_util::StreamExt as _;
 use http::{HeaderName, HeaderValue};
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
 use mcp_execution_core::{KeyExchangePolicy, ServerConfig, ServerId, redact_urls_in_text};
-use rmcp::model::{ClientJsonRpcMessage, ErrorCode, RequestId, ServerJsonRpcMessage};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientRequest, ErrorCode, RequestId, ServerJsonRpcMessage,
+};
 use rmcp::service::{ClientInitializeError, ServiceError};
 use rmcp::transport::DynamicTransportError;
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
@@ -39,6 +42,7 @@ use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
 use serde::Deserializer as _;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 
+use assigned_session::{AssignedSession, Deletion};
 use key_exchange::ClassicalNotice;
 use resend::Resend;
 use server_text::RequestSecrets;
@@ -376,15 +380,33 @@ fn request_id(message: &ClientJsonRpcMessage) -> Option<RequestId> {
     }
 }
 
+const fn is_initialize(message: &ClientJsonRpcMessage) -> bool {
+    matches!(
+        message,
+        ClientJsonRpcMessage::Request(request)
+            if matches!(request.request, ClientRequest::InitializeRequest(_))
+    )
+}
+
+/// What is read of a message before it is moved into its `POST`.
+struct Outgoing {
+    secrets: RequestSecrets,
+    request: Option<RequestId>,
+    resend: Option<Resend>,
+    /// Set for an `initialize`, whose answer may assign a session.
+    initializing: Option<Deletion>,
+}
+
 /// `reqwest::Client` with every SSE stream checked for replies that do not decode, every
 /// failure and error reply cleared of what may repeat a secret of its request, a refusal of
-/// a message noted, and the deletion of a session never reported as a failure.
+/// a message noted, and a session deleted at most once, never reporting a failure.
 #[derive(Debug, Clone)]
 pub struct CheckedHttpClient {
     client: reqwest::Client,
     refusals: Refusals,
     /// How long a refused message may be sent again; `None` when it never is.
     resend_bound: Option<Duration>,
+    session: AssignedSession,
 }
 
 impl CheckedHttpClient {
@@ -394,6 +416,7 @@ impl CheckedHttpClient {
             client,
             refusals: Refusals::default(),
             resend_bound: None,
+            session: AssignedSession::default(),
         }
     }
 
@@ -410,6 +433,39 @@ impl CheckedHttpClient {
         self.refusals.clone()
     }
 
+    /// Reads what is needed of `message` and of the headers it is sent with.
+    fn outgoing(
+        &self,
+        uri: &Arc<str>,
+        message: &ClientJsonRpcMessage,
+        session_id: Option<&str>,
+        auth_header: Option<&str>,
+        custom_headers: &HashMap<HeaderName, HeaderValue>,
+    ) -> Outgoing {
+        // Before the send, which may never end.
+        if let Some(session_id) = session_id {
+            self.session
+                .refresh(session_id, auth_header, custom_headers);
+        }
+        Outgoing {
+            secrets: RequestSecrets::new(&self.client, uri, auth_header, custom_headers),
+            request: request_id(message),
+            resend: self.resend_bound.and_then(|bound| {
+                Resend::new(
+                    &self.client,
+                    bound,
+                    uri,
+                    message,
+                    session_id,
+                    auth_header,
+                    custom_headers,
+                )
+            }),
+            initializing: is_initialize(message)
+                .then(|| Deletion::new(uri, auth_header, custom_headers)),
+        }
+    }
+
     /// Awaits `send`, sends a message whose refusal may be hidden once more, and clears and
     /// notes what comes of it.
     async fn checked(
@@ -417,50 +473,43 @@ impl CheckedHttpClient {
         send: impl Future<
             Output = Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>>,
         >,
-        resend: Option<Resend>,
-        request: Option<RequestId>,
-        secrets: RequestSecrets,
+        outgoing: Outgoing,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
         let mut result = send.await;
-        if let Some(resend) = resend
+        if let Some(resend) = outgoing.resend
             && result.as_ref().is_err_and(resend::may_hide_a_refusal)
             && let Some(refusal) = resend.send(self).await
         {
             result = Err(refusal);
         }
-        let result = checked_post(result, request, secrets);
+        let result = checked_post(result, outgoing.request, outgoing.secrets);
         self.refusals.note(&result);
+        if let Some(deletion) = outgoing.initializing
+            && let Ok(
+                StreamableHttpPostResponse::Json(_, Some(session_id))
+                | StreamableHttpPostResponse::Sse(_, Some(session_id)),
+            ) = &result
+        {
+            self.session.note(session_id, deletion);
+        }
         result
     }
 
-    fn resend_of(
-        &self,
-        uri: &Arc<str>,
-        message: &ClientJsonRpcMessage,
-        session_id: Option<&str>,
-        auth_header: Option<&str>,
-        custom_headers: &HashMap<HeaderName, HeaderValue>,
-    ) -> Option<Resend> {
-        Resend::new(
-            &self.client,
-            self.resend_bound?,
-            uri,
-            message,
-            session_id,
-            auth_header,
-            custom_headers,
-        )
+    /// Deletes the session that a handshake which failed was assigned, if any.
+    pub async fn delete_abandoned_session(&self) {
+        if let Some((session_id, deletion)) = self.session.take() {
+            self.delete_quietly(deletion, session_id).await;
+        }
     }
 
     /// Deletes a session within [`DELETE_BOUND`]. The server expires a session on its own, so
     /// a failure is nothing to report, and neither the session id nor the URL is logged.
-    async fn delete_quietly(
-        &self,
-        uri: Arc<str>,
-        session_id: Arc<str>,
-        auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) {
+    async fn delete_quietly(&self, deletion: Deletion, session_id: Arc<str>) {
+        let Deletion {
+            uri,
+            auth_header,
+            custom_headers,
+        } = deletion;
         let secrets =
             RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let deletion = self
@@ -488,10 +537,7 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let secrets =
-            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
-        let request = request_id(&message);
-        let resend = self.resend_of(
+        let outgoing = self.outgoing(
             &uri,
             &message,
             session_id.as_deref(),
@@ -501,7 +547,7 @@ impl StreamableHttpClient for CheckedHttpClient {
         let send = self
             .client
             .post_message(uri, message, session_id, auth_header, custom_headers);
-        self.checked(send, resend, request, secrets).await
+        self.checked(send, outgoing).await
     }
 
     async fn post_message_with_max_sse_event_size(
@@ -513,10 +559,7 @@ impl StreamableHttpClient for CheckedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let secrets =
-            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
-        let request = request_id(&message);
-        let resend = self.resend_of(
+        let outgoing = self.outgoing(
             &uri,
             &message,
             session_id.as_deref(),
@@ -531,7 +574,7 @@ impl StreamableHttpClient for CheckedHttpClient {
             custom_headers,
             max_sse_event_size,
         );
-        self.checked(send, resend, request, secrets).await
+        self.checked(send, outgoing).await
     }
 
     async fn post_message_with_response_limits(
@@ -543,10 +586,7 @@ impl StreamableHttpClient for CheckedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let secrets =
-            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
-        let request = request_id(&message);
-        let resend = self.resend_of(
+        let outgoing = self.outgoing(
             &uri,
             &message,
             session_id.as_deref(),
@@ -561,7 +601,7 @@ impl StreamableHttpClient for CheckedHttpClient {
             custom_headers,
             limits,
         );
-        self.checked(send, resend, request, secrets).await
+        self.checked(send, outgoing).await
     }
 
     async fn delete_session(
@@ -571,8 +611,14 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
-        self.delete_quietly(uri, session_id, auth_header, custom_headers)
-            .await;
+        if self.session.claim(&session_id) {
+            let deletion = Deletion {
+                uri,
+                auth_header,
+                custom_headers,
+            };
+            self.delete_quietly(deletion, session_id).await;
+        }
         Ok(())
     }
 
@@ -880,6 +926,67 @@ mod tests {
             source = cause.source();
         }
         text.to_ascii_lowercase()
+    }
+
+    /// Assigns a session with its `initialize` answer and fails every later message.
+    async fn assign_a_session_and_fail(Json(request): Json<Value>) -> Response {
+        if request["method"] != "initialize" {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let mut response = answer(Json(request)).await;
+        response
+            .headers_mut()
+            .insert("mcp-session-id", HeaderValue::from_static("abandoned"));
+        response
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_session_is_deleted_once_with_the_negotiated_version() {
+        let deleted = Arc::<Mutex<Vec<axum::http::HeaderMap>>>::default();
+        let log = Arc::clone(&deleted);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/mcp",
+            post(assign_a_session_and_fail).delete(move |headers: axum::http::HeaderMap| {
+                log.lock().unwrap().push(headers);
+                async { StatusCode::OK }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let config = ServerConfig::builder().http_transport(url).build().unwrap();
+
+        Introspector::new()
+            .discover_server(ServerId::new("abandoned").unwrap(), &config)
+            .await
+            .unwrap_err();
+
+        let deleted = deleted.lock().unwrap();
+        assert_eq!(deleted.len(), 1, "{deleted:?}");
+        assert_eq!(deleted[0]["mcp-session-id"], "abandoned");
+        assert_eq!(deleted[0]["mcp-protocol-version"], "2025-06-18");
+    }
+
+    #[test]
+    fn the_client_debug_shows_nothing_of_a_noted_session() {
+        let client = CheckedHttpClient::new(
+            build_http_client(&server_id(), KeyExchangePolicy::PreferHybrid, None).unwrap(),
+        );
+        let uri: Arc<str> = "http://example.test/mcp".into();
+        let headers = HashMap::from([(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("key-value"),
+        )]);
+        client.session.note(
+            "session-value",
+            Deletion::new(&uri, Some("token-value"), &headers),
+        );
+
+        let text = format!("{client:?}");
+
+        for value in ["session-value", "token-value", "key-value", "example.test"] {
+            assert!(!text.contains(value), "{text}");
+        }
     }
 
     /// Answers the handshake and drops the connection on `tools/list` and `tools/call`.

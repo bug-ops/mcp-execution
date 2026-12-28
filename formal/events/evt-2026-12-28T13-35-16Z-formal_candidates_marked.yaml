@@ -1,0 +1,10 @@
+event: formal_candidates_marked
+id: evt-2026-12-28T13-35-16Z-formal_candidates_marked
+created: "2026-12-28T13:35:16Z"
+package: McpExec
+commit: "5e5303bd54c1a3c9ef8eeaf8c88114a027e5e369"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [CONF-005, PROV-003]
+spec: specs/formal/spec.md
+statements_sha256: "492b6b39ca4d8e275f7e3e69254c754a221a98f8e1de470baa0e1945d2d2befe"

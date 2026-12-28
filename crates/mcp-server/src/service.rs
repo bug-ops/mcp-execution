@@ -22,7 +22,7 @@ use mcp_execution_core::untrusted::{
 };
 use mcp_execution_core::{
     HomeDirError, ServerConfig, ServerId, ServerSlug, ServersDir, SkillsDir, counted,
-    redact_urls_in_text, resolve_confined_existing, sanitize_path_for_error, write_confined_file,
+    redact_urls_in_text, resolve_confined_existing, sanitize_path_for_error,
 };
 use mcp_execution_files::{ExportOptions, FilesBuilder, FilesError, ReplacePolicy};
 use mcp_execution_introspector::{Introspector, ToolInfo};
@@ -33,12 +33,13 @@ use mcp_execution_skill::{
     skill_directory_name, stale_skill,
 };
 use rmcp::handler::server::ServerHandler;
-use rmcp::handler::server::tool::ToolRouter;
+use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
-    InitializeResult, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetSkillRequestParams,
+    GetSkillResult, Implementation, InitializeResult, ListResourcesResult, ListSkillsResult,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ServerCapabilities,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, tool, tool_handler, tool_router};
@@ -244,17 +245,11 @@ impl GeneratorService {
     /// The outer map lock is released
     /// before the returned handle is awaited on, so exports to unrelated
     /// output directories never contend on it. Holding this lock across an
-    /// [`mcp_execution_files::FileSystem::export_to_filesystem`] call
-    /// serializes any two concurrent `save_categorized_tools` calls for the
-    /// same `output_dir` that overlap while holding the same handle,
-    /// narrowing the in-process trigger for the data-loss race described in
-    /// issue #169. This is not an unconditional guarantee across three or
-    /// more overlapping calls: a call that fetches a fresh handle only
-    /// after an earlier holder has already evicted its own can still run
-    /// concurrently with a still-in-flight call holding the stale handle
-    /// (eviction-boundary gap). The
-    /// age-gated sweep in `mcp-execution-files` is what ultimately prevents
-    /// data loss if that happens.
+    /// [`mcp_execution_files::FileSystem::export_to_target`] call
+    /// serializes all `save_categorized_tools` calls of one server for the
+    /// same `output_dir`: an entry stays in the map as long as any call holds its handle (see
+    /// [`Self::evict_export_lock`]), so no later call can export beside an earlier one
+    /// (issues #169, #913). Another process is not locked out.
     #[tracing::instrument(skip_all, fields(output_dir = %output_dir.display()))]
     async fn export_lock_for(&self, output_dir: &Path) -> Arc<Mutex<()>> {
         let mut exports = self.exports.lock().await;
@@ -264,19 +259,20 @@ impl GeneratorService {
             .clone()
     }
 
-    /// Evicts the per-output-directory export lock after use, but only if
-    /// the map still holds the exact handle the caller obtained.
+    /// Gives back a handle of [`Self::export_lock_for`], removing the entry of `output_dir` if it
+    /// was the last one.
     ///
-    /// Identity-checked eviction: `output_dir` follows the caller-supplied server id, so
-    /// without eviction the map grows without bound, and an unconditional
-    /// `remove` keyed only by path would be a TOCTOU bug against a
-    /// concurrently inserted fresh handle.
+    /// `output_dir` follows the caller-supplied server id, so without eviction the map grows
+    /// without bound. An entry that another call still holds must stay: a later call would
+    /// otherwise get a fresh lock and export beside that one.
     #[tracing::instrument(skip_all, fields(output_dir = %output_dir.display()))]
-    async fn evict_export_lock(&self, output_dir: &Path, handle: &Arc<Mutex<()>>) {
+    async fn evict_export_lock(&self, output_dir: &Path, handle: Arc<Mutex<()>>) {
         let mut exports = self.exports.lock().await;
+        drop(handle);
+        // Handles are cloned only under the map lock, so a count of one cannot rise here.
         if let std::collections::hash_map::Entry::Occupied(entry) =
             exports.entry(output_dir.to_path_buf())
-            && Arc::ptr_eq(entry.get(), handle)
+            && Arc::strong_count(entry.get()) == 1
         {
             entry.remove();
         }
@@ -439,7 +435,7 @@ impl GeneratorService {
     /// the VFS is built, before the per-`output_dir` export lock is requested; and after that lock is
     /// held, before the export's `spawn_blocking` task is created. A checkpoint that fires returns
     /// `McpError::internal_error("save_categorized_tools cancelled by client", None)` with no generated
-    /// files written, though the confinement directories created by `resolve_output_dir` may remain - as
+    /// files written, though the base directory created by `resolve_output_dir` may remain - as
     /// on any other error return from this stage - and leaves the session retriable under the same
     /// `session_id` - the first checkpoint runs before the session is taken at all, and the later two
     /// return through the same `Err` path that calls
@@ -457,8 +453,8 @@ impl GeneratorService {
     /// caller a fresh lock that no longer serializes against it - reopening the #169 data-loss race for
     /// the whole duration of the in-flight export, not just a narrow timing window. The third checkpoint
     /// runs while this call is itself the lock holder, and releases by ordinary drop before running the
-    /// same identity-checked [`Self::evict_export_lock`] the success path runs, so it can never evict a
-    /// lock another call is holding.
+    /// same [`Self::evict_export_lock`] the success path runs, which removes an entry only when no
+    /// other call holds its lock.
     #[tool(
         title = "Generate TypeScript SDK",
         description = "Generate TypeScript SDK files from your categorization of the introspected tools. Requires session_id from a previous introspect_server call.",
@@ -573,7 +569,7 @@ impl GeneratorService {
     ) -> Result<SaveCategorizedToolsResult, McpError> {
         // Resolved here rather than at `introspect_server` time, so a symlink planted during the
         // session's lifetime is still rejected (issue #216).
-        let output_dir = resolve_output_dir(&self.servers_base_dir()?, pending.server_id.as_str())
+        let target = resolve_output_dir(&self.servers_base_dir()?, pending.server_id.as_str())
             .await
             .map_err(|e| match e {
                 OutputDirError::InvalidServerId { .. }
@@ -595,6 +591,7 @@ impl GeneratorService {
                     )
                 }
             })?;
+        let output_dir = target.path();
 
         // Generate code with categorization
         let generator = PackageGenerator::new().map_err(|e| {
@@ -647,26 +644,24 @@ impl GeneratorService {
 
         // C3: covers a cancellation that arrived while waiting behind a concurrent export to the
         // same output_dir. We are the lock holder at this point, so releasing by ordinary `drop`
-        // before running the same identity-checked `evict_export_lock` the success path runs
-        // below is safe - this is not the "evict while someone else holds it" shape that
-        // reopened #169 (see this function's and `save_categorized_tools`'s doc comments).
+        // before running the same `evict_export_lock` the success path runs below is safe: it
+        // keeps an entry that another call still holds (issue #169).
         if ct.is_cancelled() {
             drop(export_guard);
-            self.evict_export_lock(&output_dir, &export_lock).await;
+            self.evict_export_lock(&output_dir, export_lock).await;
             return Err(cancelled("save_categorized_tools"));
         }
 
-        let export_target = output_dir.clone();
         let export_result = tokio::task::spawn_blocking(move || {
-            vfs.export_to_filesystem_with_options(
-                &export_target,
+            vfs.export_to_target(
+                &target,
                 &ExportOptions::new().with_replace_policy(ReplacePolicy::GeneratedPackageOnly),
             )
         })
         .await;
 
         drop(export_guard);
-        self.evict_export_lock(&output_dir, &export_lock).await;
+        self.evict_export_lock(&output_dir, export_lock).await;
 
         export_result
             .map_err(|e| McpError::internal_error(format!("Task join error: {e}"), None))?
@@ -941,28 +936,26 @@ impl GeneratorService {
     /// default. `output_path`, if supplied, is confined to
     /// `~/.claude/skills/{server_id}/` (see
     /// [`resolve_skill_output_path`](mcp_execution_skill::resolve_skill_output_path)) —
-    /// it cannot be absolute, contain `..`, or reach another server's
-    /// directory. Validates that the content contains required YAML
+    /// it cannot be absolute, contain `..`, reach another server's
+    /// directory, or exceed 16 components or 512 bytes. Validates that the content contains required YAML
     /// frontmatter.
     ///
     /// `resolve_skill_output_path` deliberately checks but never creates the terminal path
-    /// component, so the actual write goes through
-    /// [`write_confined_file`](mcp_execution_core::write_confined_file) rather than a plain
-    /// `tokio::fs::write`: on Unix it opens with `O_NOFOLLOW`, so a symlink planted at
-    /// `output_path` between the confinement check above and this call is rejected instead of
-    /// followed (issue #496). This closes the race for `output_path` itself, not for a symlink
-    /// swapped in for `{server_id}/` itself after the check — see `write_confined_file`'s own doc
-    /// comment for the full residual.
+    /// component. It returns a [`FileTarget`](mcp_execution_core::FileTarget) that holds the
+    /// directory of the file, and the write goes through it: a symlink planted at the file name
+    /// after the check is refused (issue #496), and a directory of the path exchanged for a link
+    /// after the check does not redirect the write (issue #912).
     ///
     /// Observes client-issued cancellation at checkpoints only. `ct.is_cancelled()` is polled twice: on
     /// entry, before any validation and before the parent-directory creation performed by
     /// [`resolve_skill_output_path`](mcp_execution_skill::resolve_skill_output_path); and again
-    /// immediately before `write_confined_file` is invoked. Either firing returns
+    /// immediately before the file is written. Either firing returns
     /// `McpError::internal_error("save_skill cancelled by client", None)` with no file written - though a
     /// cancellation caught at the second checkpoint may still leave the confined parent directory behind,
     /// exactly as the existing `overwrite`-refused path does.
     ///
-    /// The write itself is never raced against cancellation: `write_confined_file` runs on the
+    /// The write itself is never raced against cancellation:
+    /// [`FileTarget::write`](mcp_execution_core::FileTarget::write) runs on the
     /// blocking-task pool and, once started, cannot be interrupted - dropping its `JoinHandle` does not
     /// stop the queued write, it only stops this handler from waiting for it. Racing it would make the
     /// response lie (telling a cancelled client the write never happened while it still lands on disk
@@ -1030,7 +1023,7 @@ impl GeneratorService {
 
         // Determine and confine the output path to ~/.claude/skills/, rejecting
         // absolute overrides, `..` traversal, and symlink-based escapes (issue #184).
-        let output_path = resolve_skill_output_path(
+        let target = resolve_skill_output_path(
             &self.skills_base_dir()?,
             &params.server_id,
             params.output_path.as_deref(),
@@ -1041,6 +1034,7 @@ impl GeneratorService {
             | OutputPathError::ParentTraversal { .. }
             | OutputPathError::TildeComponent { .. }
             | OutputPathError::InvalidPath { .. }
+            | OutputPathError::TooLong
             | OutputPathError::ServerIdIsSymlink { .. }
             | OutputPathError::Escape { .. }
             | OutputPathError::NotADirectory { .. }
@@ -1056,6 +1050,7 @@ impl GeneratorService {
                 None,
             ),
         })?;
+        let output_path = target.path();
 
         // The name must equal the directory the file lands in. Checked on the resolved path so
         // path errors keep precedence; like the overwrite refusal below it can leave the
@@ -1069,7 +1064,13 @@ impl GeneratorService {
             .map_err(|e| McpError::invalid_params(format!("Invalid SKILL.md format: {e}"), None))?;
 
         // Check if file exists
-        let overwritten = output_path.exists();
+        let overwritten = target
+            .dir()
+            .entry(target.name())
+            .map_err(|e| {
+                McpError::internal_error(format!("Failed to check the output path: {e}"), None)
+            })?
+            .is_some();
         if overwritten && !params.overwrite {
             return Err(McpError::invalid_params(
                 format!(
@@ -1088,23 +1089,32 @@ impl GeneratorService {
             return Err(cancelled("save_skill"));
         }
 
-        // Write file (parent directory already created and confined by
-        // resolve_skill_output_path). `write_confined_file` closes the gap
-        // `resolve_skill_output_path` deliberately leaves open at its terminal component (it
-        // checks but never creates the target): a plain `tokio::fs::write` here would follow a
-        // symlink planted at `output_path` between that check and this call (issue #496).
-        write_confined_file(&output_path, params.content.as_bytes())
-            .await
-            .map_err(|e| {
-                McpError::internal_error(
-                    format!("Failed to write file: {}", describe_with_causes(&e)),
-                    None,
-                )
-            })?;
+        // Written through the held directory; refuses a link that appeared since (issue #496).
+        target.write(params.content.as_bytes()).await.map_err(|e| {
+            McpError::internal_error(
+                format!("Failed to write file: {}", describe_with_causes(&e)),
+                None,
+            )
+        })?;
 
         let result = SaveSkillResult::new(output_path.display().to_string(), overwritten, metadata);
 
         json_result(&result)
+    }
+}
+
+/// Logs one `warn` line for a failed call of `tool`, a sanitized name (#927).
+///
+/// No text of the failure is logged: it repeats argument values, which can hold secrets. `rmcp`
+/// answers arguments that do not deserialize with an error result instead of an error, which has
+/// no code.
+fn log_failed_call(tool: &str, response: &Result<CallToolResponse, McpError>) {
+    match response {
+        Err(error) => tracing::warn!(tool, code = error.code.0, "tool call failed"),
+        Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => {
+            tracing::warn!(tool, reason = "error result", "tool call failed");
+        }
+        Ok(_) => {}
     }
 }
 
@@ -1131,6 +1141,19 @@ impl ServerHandler for GeneratorService {
              with your categorization. {PREREQUISITES}"
         ));
         info
+    }
+
+    // Written by hand to log a failed call (#927); otherwise the body `#[tool_handler]` generates.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let tool = sanitize_untrusted_text(&request.name, MAX_UNTRUSTED_FIELD_LEN);
+        let call = ToolCallContext::new(self, request, context);
+        let response = Self::tool_router().call(call).await;
+        log_failed_call(&tool, &response);
+        response
     }
 
     async fn list_resources(
@@ -3125,31 +3148,22 @@ while (my $line = <STDIN>) {
         );
     }
 
-    /// `evict_export_lock` must be identity-checked, not just keyed by
-    /// `output_dir`, mirroring `test_stale_eviction_does_not_remove_unrelated_entry`.
+    /// #913: a call that arrives while another still holds the lock of a directory has to get that
+    /// lock, or the two export side by side. The last holder removes the entry.
     #[tokio::test]
-    async fn test_export_lock_stale_eviction_does_not_remove_unrelated_entry() {
+    async fn test_export_lock_is_kept_until_its_last_holder_evicts_it() {
         let service = GeneratorService::new();
-        let output_dir = PathBuf::from("/tmp/toctou-export-lock-test");
+        let output_dir = PathBuf::from("/tmp/held-export-lock-test");
 
-        let handle_a = service.export_lock_for(&output_dir).await;
-        let handle_b = service.export_lock_for(&output_dir).await;
-        assert!(Arc::ptr_eq(&handle_a, &handle_b));
+        let first = service.export_lock_for(&output_dir).await;
+        let waiting = service.export_lock_for(&output_dir).await;
+        service.evict_export_lock(&output_dir, first).await;
+        let late = service.export_lock_for(&output_dir).await;
 
-        service.evict_export_lock(&output_dir, &handle_a).await;
+        assert!(Arc::ptr_eq(&waiting, &late));
+        service.evict_export_lock(&output_dir, waiting).await;
+        service.evict_export_lock(&output_dir, late).await;
         assert!(service.exports.lock().await.is_empty());
-
-        let handle_c = service.export_lock_for(&output_dir).await;
-        assert!(!Arc::ptr_eq(&handle_b, &handle_c));
-
-        // B's stale eviction attempt must be a no-op: C's live entry survives.
-        service.evict_export_lock(&output_dir, &handle_b).await;
-        let exports = service.exports.lock().await;
-        let current = exports
-            .get(&output_dir)
-            .expect("C's entry must survive B's stale eviction attempt");
-        assert!(Arc::ptr_eq(current, &handle_c));
-        drop(exports);
     }
 
     // ========================================================================
@@ -3293,6 +3307,49 @@ while (my $line = <STDIN>) {
             keywords: "kw".to_string(),
             short_description: "desc".to_string(),
         }
+    }
+
+    /// #913: saves of one server that keep arriving while others wait all succeed. A lock that is
+    /// evicted while a call still waits on it lets a later call export beside that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_overlapping_saves_of_one_server_all_succeed() {
+        const CALLERS: usize = 4;
+        const SAVES_PER_CALLER: usize = 12;
+
+        let temp = tempfile::tempdir().unwrap();
+        let service = Arc::new(
+            GeneratorService::new().with_servers_base_dir_for_test(temp.path().to_path_buf()),
+        );
+
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..CALLERS {
+            let service = Arc::clone(&service);
+            callers.spawn(async move {
+                let mut failures = Vec::new();
+                for _ in 0..SAVES_PER_CALLER {
+                    let session_id = service
+                        .state
+                        .store(pending_with_tool_count(1))
+                        .await
+                        .unwrap();
+                    let params = SaveCategorizedToolsParams {
+                        session_id,
+                        categorized_tools: vec![categorized_tool("tool0")],
+                    };
+                    if let Err(error) = service
+                        .save_categorized_tools(Parameters(params), CancellationToken::new())
+                        .await
+                    {
+                        failures.push(error.message.into_owned());
+                    }
+                }
+                failures
+            });
+        }
+        let failures: Vec<_> = callers.join_all().await.into_iter().flatten().collect();
+
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(service.exports.lock().await.is_empty());
     }
 
     /// More entries than introspected tools can only happen via repeats of
@@ -4673,12 +4730,12 @@ while (my $line = <STDIN>) {
     /// A pre-cancelled token also satisfies C3 (same shared token), and C3's `drop` +
     /// `evict_export_lock` leaves the `exports` map empty too - so an assertion that only checks
     /// "the map ends up empty" cannot tell C2 from C3 firing. To discriminate them, a sentinel
-    /// `Arc<Mutex<()>>` is pre-inserted into `exports` under the exact `output_dir`
+    /// entry nobody else holds is pre-inserted into `exports` under the exact `output_dir`
     /// `generate_and_export` will resolve to, before the call. If C2 fires, `export_lock_for` is
     /// never reached and the sentinel survives untouched. If C2 is deleted and only C3 fires,
-    /// `export_lock_for` returns that same pre-inserted `Arc` (same key, so no fresh one is
-    /// created) and `evict_export_lock`'s identity check (`Arc::ptr_eq`) matches and removes it -
-    /// so the sentinel's absence afterward proves C2 did not fire.
+    /// `export_lock_for` hands out that same pre-inserted lock (same key, so no fresh one is
+    /// created) and `evict_export_lock`, as its last holder, removes it - so the sentinel's
+    /// absence afterward proves C2 did not fire.
     #[tokio::test]
     async fn test_generate_and_export_honors_pre_cancelled_token_at_c2() {
         use tempfile::TempDir;
@@ -4700,13 +4757,13 @@ while (my $line = <STDIN>) {
             pending.server_id.as_str(),
         )
         .await
-        .unwrap();
-        let sentinel = Arc::new(Mutex::new(()));
+        .unwrap()
+        .path();
         service
             .exports
             .lock()
             .await
-            .insert(output_dir.clone(), Arc::clone(&sentinel));
+            .insert(output_dir.clone(), Arc::new(Mutex::new(())));
 
         let ct = CancellationToken::new();
         ct.cancel();
@@ -4718,15 +4775,10 @@ while (my $line = <STDIN>) {
         let err = result.expect_err("a cancelled request must return an error");
         assert!(err.message.contains("cancelled"));
         assert!(
-            service
-                .exports
-                .lock()
-                .await
-                .get(&output_dir)
-                .is_some_and(|handle| Arc::ptr_eq(handle, &sentinel)),
+            service.exports.lock().await.contains_key(&output_dir),
             "C2 must fire before export_lock_for is ever called, so the pre-inserted sentinel \
-             lock handle must survive untouched - if only C3 fired instead, evict_export_lock \
-             would have removed this exact entry"
+             entry must survive - if only C3 fired instead, evict_export_lock would have \
+             removed it"
         );
         assert!(
             !temp_dir
@@ -6112,6 +6164,28 @@ while (my $line = <STDIN>) {
     }
 
     #[tokio::test]
+    async fn test_save_skill_rejects_oversized_output_path_as_invalid_params() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let service =
+            GeneratorService::new().with_skills_base_dir_for_test(temp_dir.path().to_path_buf());
+        let params = serde_json::from_value::<SaveSkillParams>(serde_json::json!({
+            "server_id": "test",
+            "content": "---\nname: test\ndescription: test\n---\n# Test",
+            "output_path": format!("{}SKILL.md", "a/".repeat(20_000)),
+        }))
+        .unwrap();
+
+        let error = service
+            .save_skill(Parameters(params), CancellationToken::new())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("too long"), "{}", error.message);
+        assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
     async fn test_save_skill_rejects_parent_traversal() {
         use tempfile::TempDir;
 
@@ -6325,17 +6399,18 @@ while (my $line = <STDIN>) {
         let outside_dir = TempDir::new().unwrap();
         let outside_file = outside_dir.path().join("real.md");
 
-        let output_path =
+        let target =
             resolve_skill_output_path(skills_dir.path(), &ServerSlug::new("test").unwrap(), None)
                 .await
                 .unwrap();
+        let output_path = target.path();
         assert!(!output_path.exists());
 
         // A racing process plants a symlink at the exact resolved path, after the confinement
         // check above has already run and before the write below.
         std::os::unix::fs::symlink(&outside_file, &output_path).unwrap();
 
-        let result = write_confined_file(&output_path, b"attacker-controlled").await;
+        let result = target.write(b"attacker-controlled").await;
 
         // Not asserting the specific errno: `O_NOFOLLOW` on a symlink is `ELOOP` on Linux/macOS
         // but other Unix flavors surface a different one. What matters is that the write failed

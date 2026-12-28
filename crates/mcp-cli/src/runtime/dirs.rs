@@ -249,12 +249,19 @@ impl RuntimeDirs {
         Ok(base.join(STATE_DIR_NAME).join(POLICY_FILE_NAME))
     }
 
+    /// Makes `dir`, the state root or a directory below it, private. Every writer under the root
+    /// calls this before it writes or prunes, so nothing happens behind a linked root or level.
+    pub(crate) async fn ensure_private_dir(&self, dir: &Path) -> Result<()> {
+        Ok(state_dir::ensure_private_dir_below(&self.root, dir).await?)
+    }
+
     /// Prunes per-run scratch directories under [`RUN_DIR_RETENTION`], [`MAX_RUN_DIRS`] and
     /// [`RUN_DIR_COUNT_PRUNE_MIN_AGE`].
     ///
     /// # Errors
     ///
-    /// Returns an error when the runs directory exists but cannot be read.
+    /// Returns an error when the runs directory exists but cannot be read, or when it or the
+    /// state root is a symlink; nothing is removed then.
     ///
     /// # Examples
     ///
@@ -267,7 +274,14 @@ impl RuntimeDirs {
     /// # }
     /// ```
     pub async fn prune_runs(&self) -> Result<()> {
-        prune_dir(&self.runs_dir(), RUN_DIRS_POLICY, SystemTime::now()).await?;
+        let runs = self.runs_dir();
+        if let Err(error) = tokio::fs::symlink_metadata(&runs).await
+            && error.kind() == std::io::ErrorKind::NotFound
+        {
+            return Ok(());
+        }
+        self.ensure_private_dir(&runs).await?;
+        prune_dir(&runs, RUN_DIRS_POLICY, SystemTime::now()).await?;
         Ok(())
     }
 }
@@ -290,29 +304,6 @@ fn platform_config_base() -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn platform_config_base() -> Option<PathBuf> {
     dirs::config_dir()
-}
-
-/// Creates `path` (and parents) as a private directory and refuses a symlink there.
-///
-/// On Unix the leaf is forced to `0700`, also when it pre-existed with looser bits.
-///
-/// # Errors
-///
-/// Returns an error when the directory cannot be created, is a symlink, or is not a directory.
-///
-/// # Examples
-///
-/// ```
-/// use mcp_execution_cli::runtime::dirs::ensure_private_dir;
-///
-/// # async fn example() -> anyhow::Result<()> {
-/// let temp = tempfile::tempdir()?;
-/// ensure_private_dir(&temp.path().join("state")).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn ensure_private_dir(path: &Path) -> Result<()> {
-    Ok(state_dir::ensure_private_dir(path).await?)
 }
 
 /// Removes entries of `dir` until it satisfies `policy`; returns how many were removed.
@@ -533,6 +524,41 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn prune_runs_creates_nothing_when_there_is_no_runs_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+
+        RuntimeDirs::from_root(root.clone())
+            .prune_runs()
+            .await
+            .unwrap();
+
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_runs_removes_nothing_behind_a_linked_root_or_runs_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim");
+        let old = victim.join("runs").join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        set_dir_modified(&old, SystemTime::now() - RUN_DIR_RETENTION * 2);
+        let linked_root = temp.path().join("linked-root");
+        std::os::unix::fs::symlink(&victim, &linked_root).unwrap();
+        let root = temp.path().join("state");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(victim.join("runs"), root.join("runs")).unwrap();
+
+        for root in [linked_root, root] {
+            let dirs = RuntimeDirs::from_root(root);
+
+            assert!(dirs.prune_runs().await.is_err(), "{:?}", dirs.root());
+            assert!(old.is_dir(), "{:?}", dirs.root());
+        }
     }
 
     #[test]

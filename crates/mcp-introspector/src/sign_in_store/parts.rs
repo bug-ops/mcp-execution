@@ -83,26 +83,34 @@ fn header(first: &[u8]) -> Option<(u8, &[u8; 32], &[u8])> {
         .then_some((count, digest, data))
 }
 
-/// The secret in `slot`, or `None` when a part is missing or the digest does not match.
+/// Whether `part` is no longer than a part that was written here.
+fn within_bound(part: &SecretBytes) -> bool {
+    part.expose().len() <= MAX_PART_LEN
+}
+
+/// The secret in `slot`, or `None` when a part is missing or too long, or the digest does not
+/// match.
 pub(super) fn read<S: SecretStore>(
     store: &S,
     key: &RecordKey,
     slot: Slot,
 ) -> Result<Option<SecretBytes>, SecretStoreError> {
-    let Some(first) = store.get(key, slot, PartIndex::FIRST)? else {
+    let Some(first) = store.get(key, slot, PartIndex::FIRST)?.filter(within_bound) else {
         return Ok(None);
     };
     let Some((count, digest, data)) = header(first.expose()) else {
         return Ok(None);
     };
-    let mut payload = data.to_vec();
+    // Room for every part at once: a buffer that grows leaves copies that are never wiped.
+    let mut payload = SecretBytes::with_capacity(usize::from(count) * MAX_PART_LEN);
+    payload.extend(data);
     for part in (1..count).filter_map(PartIndex::new) {
-        let Some(next) = store.get(key, slot, part)? else {
+        let Some(next) = store.get(key, slot, part)?.filter(within_bound) else {
             return Ok(None);
         };
-        payload.extend_from_slice(next.expose());
+        payload.extend(next.expose());
     }
-    Ok((Sha256::digest(&payload)[..] == digest[..]).then(|| SecretBytes::new(payload)))
+    Ok((Sha256::digest(payload.expose())[..] == digest[..]).then_some(payload))
 }
 
 /// Deletes the first `count` parts of `slot`, the first part last.
@@ -143,6 +151,7 @@ pub(super) fn clear_recorded<S: SecretStore>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::MemorySecretStore;
     use super::*;
 
     #[test]
@@ -156,5 +165,20 @@ mod tests {
                 .iter()
                 .all(|part| part.expose().len() == MAX_PART_LEN)
         );
+    }
+
+    #[test]
+    fn reading_a_secret_never_grows_its_buffer() {
+        let store = MemorySecretStore::default();
+        let key = RecordKey::new(&url::Url::parse("https://example.test/mcp").unwrap());
+        for len in [0, MAX_PART_LEN, MAX_SECRET_LEN] {
+            let image = SlotImage::of(&SecretBytes::new(vec![7; len])).unwrap();
+            image.write(&store, &key, Slot::A).unwrap();
+
+            let payload = read(&store, &key, Slot::A).unwrap().unwrap();
+
+            assert_eq!(payload.expose().len(), len);
+            assert_eq!(payload.capacity(), image.0.len() * MAX_PART_LEN);
+        }
     }
 }

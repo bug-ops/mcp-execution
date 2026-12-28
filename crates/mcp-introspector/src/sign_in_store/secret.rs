@@ -7,10 +7,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mcp_execution_core::REDACTED_PLACEHOLDER;
+use zeroize::Zeroize as _;
 
 use super::{PartIndex, RecordKey, Slot, parts};
 
 /// Bytes that must not be printed: a secret or one part of it.
+///
+/// The buffer is wiped on drop. A copy made of the bytes, before they were wrapped or from
+/// [`expose`](Self::expose), is not.
 ///
 /// # Examples
 ///
@@ -40,6 +44,22 @@ impl SecretBytes {
         Self(bytes)
     }
 
+    /// An empty buffer with room for `capacity` bytes.
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    /// Appends `bytes`. The caller stays within the capacity, because growing would leave a
+    /// copy that is never wiped.
+    pub(super) fn extend(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) const fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
     /// The secret itself.
     ///
     /// # Examples
@@ -52,6 +72,13 @@ impl SecretBytes {
     #[must_use]
     pub fn expose(&self) -> &[u8] {
         &self.0
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        // Covers the whole capacity, not only the bytes in use.
+        self.0.zeroize();
     }
 }
 
@@ -171,7 +198,7 @@ impl SecretStoreError {
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
-type Parts = HashMap<(RecordKey, Slot, PartIndex), Vec<u8>>;
+type Parts = HashMap<(RecordKey, Slot, PartIndex), SecretBytes>;
 
 /// A [`SecretStore`] in memory, for tests. Clones share their contents.
 ///
@@ -221,7 +248,7 @@ impl SecretStore for MemorySecretStore {
         Ok(self
             .parts()
             .get(&(key.clone(), slot, part))
-            .map(|bytes| SecretBytes::new(bytes.clone())))
+            .map(|part| SecretBytes::new(part.expose().to_vec())))
     }
 
     fn set(
@@ -231,8 +258,10 @@ impl SecretStore for MemorySecretStore {
         part: PartIndex,
         value: &SecretBytes,
     ) -> Result<(), SecretStoreError> {
-        self.parts()
-            .insert((key.clone(), slot, part), value.expose().to_vec());
+        self.parts().insert(
+            (key.clone(), slot, part),
+            SecretBytes::new(value.expose().to_vec()),
+        );
         Ok(())
     }
 

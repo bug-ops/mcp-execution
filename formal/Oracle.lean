@@ -11,6 +11,19 @@ Every byte string is lowercase hex. A value is tagged: `["null"]`, `["bool",b]`,
 `["str",hex]`, `["arr",[v..]]`, `["obj",[[hex,v]..]]`. A tree is a list of nodes, inode `i` at
 index `i`, `/` first: `null`, `["dir",[[hex,ino]..]]`, `["file"]`, `["link",hex]`,
 `["special"]`.
+
+A target or entry name is accepted only when `entry_name` accepts it; any other one is a malformed
+request.
+
+`open_write` takes `{nodes, dir: [hex], name}`, `dir` being link-free names from `/`, and answers
+`["ok", [path..]]`: every link-free path that names the opened inode afterwards, in no particular
+order. The model has no file content: the caller shows with a marker that exactly those paths hold
+what is written. A special file (FIFO) cannot hold a marker; the caller compares device and inode
+of the listed paths instead and writes nothing.
+
+`resolve_existing` takes `{nodes, base: [hex], rel, hops}` and answers `["ok", names]` or
+`["err", "escape" | "io"]`. It reports no `hops_used`: a caller discards a case in the ambiguous hop
+range by asking with the hop bounds at both ends of it.
 -/
 
 def hexDigit (n : UInt8) : Char :=
@@ -134,13 +147,32 @@ def treeOfJson (json : Json) : Except String Fs := do
   let nodes ← listOfJson nodeOfJson json
   pure ⟨fun i => (nodes[i]?).join, nodes.length⟩
 
-def targetOfJson : Json → Except String (Option Target)
-  | .null => pure none
-  | json => do
-    match (← json.getArr?).toList with
-    | [.str "file", name] => some <$> Target.file <$> bytesOfJson name
-    | [.str "dir", name] => some <$> Target.directory <$> bytesOfJson name
-    | _ => throw s!"not a target: {json.compress}"
+def entryNameOfJson (json : Json) : Except String EntryName := do
+  let name ← bytesOfJson json
+  if simple : SimpleName name then pure ⟨name, simple⟩
+  else throw s!"not an entry name: {json.compress}"
+
+def pieceOfJson (json : Json) : Except String Piece := do
+  match (← json.getArr?).toList with
+  | [.str "kept", text] => Piece.kept <$> bytesOfJson text
+  | [.str "marker"] => pure .marker
+  | _ => throw s!"not a piece: {json.compress}"
+
+def definitionOfJson (json : Json) : Except String Definition := do
+  let pieces := listOfJson pieceOfJson
+  match ← (← field json "transport").getStr? with
+  | "stdio" =>
+    pure (.stdio (← bytesOfJson (← field json "command"))
+      (← listOfJson pieces (← field json "args"))
+      (← listOfJson (pairOfJson bytesOfJson pieces) (← field json "env"))
+      (← optionOfJson bytesOfJson (← field json "cwd")))
+  | "http" =>
+    pure (.http (← pieces (← field json "url"))
+      (← listOfJson bytesOfJson (← field json "headers")))
+  | "sse" =>
+    pure (.sse (← pieces (← field json "url"))
+      (← listOfJson bytesOfJson (← field json "headers")))
+  | other => throw s!"unknown transport: {other}"
 
 def refusalName : Refusal → String
   | .invalidSegment => "invalid_segment"
@@ -187,7 +219,7 @@ def runResolve (input : Json) : Except String Json := do
   let base ← listOfJson bytesOfJson (← field input "base")
   let segment ← bytesOfJson (← field input "segment")
   let rel ← bytesOfJson (← field input "rel")
-  let target ← targetOfJson (← field input "target")
+  let target ← optionOfJson entryNameOfJson (← field input "target")
   let hops ← (← field input "hops").getNat?
   let some baseIno := fs.chain rootIno base | throw "base is not a directory of the tree"
   let answer (h : Nat) : Json × World :=
@@ -215,6 +247,42 @@ def openWriteErrno : Errno → String
   | .isdir => "isdir"
   | .loop => "loop"
   | .exist => "exist"
+
+/-- Every link-free path, at most `fuel` names long, from directory `dir` to the inode `target`
+through the listed entries. -/
+def pathsTo (fs : Fs) (names : List (Ino × McpExec.Model.Name)) (target : Ino) :
+    Nat → Ino → List (List McpExec.Model.Name)
+  | 0, _ => []
+  | fuel + 1, dir =>
+    names.flatMap fun (d, name) =>
+      if d == dir then
+        match fs.lookup d name with
+        | some c =>
+          (if c == target then [[name]] else []) ++
+            (if fs.isDir c then (pathsTo fs names target fuel c).map (name :: ·) else [])
+        | none => []
+      else []
+
+def runOpenWrite (input : Json) : Except String Json := do
+  let treeJson ← field input "nodes"
+  let fs ← treeOfJson treeJson
+  let dir ← listOfJson bytesOfJson (← field input "dir")
+  let name ← entryNameOfJson (← field input "name")
+  let some held := fs.chain rootIno dir | throw "dir is not a directory of the tree"
+  let names := ((← entryNames treeJson) ++ [(held, name.val)]).eraseDups
+  pure (match openWrite fs held name with
+    | .ok (ino, after) =>
+      tagged "ok" [arr ((pathsTo after names ino (after.next + 1) rootIno).map pathJson)]
+    | .error e => tagged "err" [Json.str (openWriteErrno e)])
+
+def runResolveExisting (input : Json) : Except String Json := do
+  let fs ← treeOfJson (← field input "nodes")
+  let base ← listOfJson bytesOfJson (← field input "base")
+  let rel ← bytesOfJson (← field input "rel")
+  let hops ← (← field input "hops").getNat?
+  pure (match (runExisting quiet hops fs base rel).1 with
+    | .ok names => tagged "ok" [pathJson names]
+    | .error e => tagged "err" [Json.str (refusalName e)])
 
 def dispatch (op : String) (input : Json) : Except String Json := do
   match op with
@@ -248,13 +316,11 @@ def dispatch (op : String) (input : Json) : Except String Json := do
     pure (if validRecipeName name then tagged "ok" [hexJson (scriptFileName name)]
       else tagged "err" [Json.str "invalid_name"])
   | "resolve" => runResolve input
-  | "open_write" =>
-    let fs ← treeOfJson (← field input "nodes")
-    let path ← listOfJson bytesOfJson (← field input "path")
-    let hops ← (← field input "hops").getNat?
-    pure (match openWrite fs hops path with
-      | .ok (landing, _) => tagged "ok" [pathJson landing.dirs, hexJson landing.name]
-      | .error e => tagged "err" [Json.str (openWriteErrno e)])
+  | "open_write" => runOpenWrite input
+  | "resolve_existing" => runResolveExisting input
+  | "entry_name" => pure (Json.bool (decide (SimpleName (← bytesOfJson input))))
+  | "definition_projection" =>
+    pure (Json.mkObj [("preimage", hexJson (definitionPreimage (← definitionOfJson input)))])
   | other => throw s!"unknown op: {other}"
 where
   refusal : PathRefusal → String

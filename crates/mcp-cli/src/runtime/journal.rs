@@ -19,7 +19,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::dirs::{PrunePolicy, RunId, RuntimeDirs, ensure_private_dir, prune_dir};
+use super::dirs::{PrunePolicy, RunId, RuntimeDirs, prune_dir};
 
 /// Most entries written to one journal.
 pub const MAX_JOURNAL_ENTRIES: usize = 2000;
@@ -292,7 +292,7 @@ impl Journal {
     /// ```
     pub async fn create(dirs: &RuntimeDirs, run: &RunId) -> Result<Self> {
         let dir = dirs.journals_dir();
-        ensure_private_dir(&dir).await?;
+        dirs.ensure_private_dir(&dir).await?;
         prune_dir(
             &dir,
             PrunePolicy {
