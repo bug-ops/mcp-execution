@@ -799,7 +799,8 @@ impl FileSystem {
             None
         };
 
-        if let Err(source) = parent.publish_dir(staged, staged_name, target.name()) {
+        if let Err(error) = parent.publish_dir(staged, staged_name, target.name()) {
+            let source = error.source;
             return Err(match displaced {
                 Some(displaced) => Self::restore_displaced(&displaced, target, source),
                 None => io_error(&path, source),

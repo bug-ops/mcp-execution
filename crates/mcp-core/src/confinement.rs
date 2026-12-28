@@ -507,8 +507,8 @@ impl HeldDir {
     ///
     /// # Errors
     ///
-    /// Returns an error, renaming nothing, if `from` no longer names `child`; otherwise the errors
-    /// of [`rename`](Self::rename).
+    /// Returns [`PublishError`], renaming nothing, if `from` no longer names `child`, and
+    /// otherwise for the errors of [`rename`](Self::rename).
     ///
     /// # Examples
     ///
@@ -524,9 +524,20 @@ impl HeldDir {
     ///
     /// assert!(target.path().is_dir());
     /// ```
-    pub fn publish_dir(&self, child: Self, from: &EntryName, to: &EntryName) -> io::Result<()> {
-        child.dir.release_as_entry(&self.dir, from)?;
-        self.rename(from, to)
+    pub fn publish_dir(
+        &self,
+        child: Self,
+        from: &EntryName,
+        to: &EntryName,
+    ) -> Result<(), PublishError> {
+        child
+            .dir
+            .release_as_entry(&self.dir, from)
+            .and_then(|()| self.rename(from, to))
+            .map_err(|source| PublishError {
+                source,
+                child: None,
+            })
     }
 
     /// Links the file `from` as `to`, both in this directory, without following `from`.
@@ -574,6 +585,36 @@ impl HeldDir {
     pub fn remove_file(&self, name: &EntryName) -> io::Result<()> {
         self.dir.remove_file(name)
     }
+}
+
+/// Why [`HeldDir::publish_dir`] published nothing, with the directory it was to publish, so that
+/// a retry publishes that same directory instead of looking it up by name again.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::{DirTarget, EntryName};
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// std::fs::create_dir(dir.path().join("server")).unwrap();
+/// std::fs::write(dir.path().join("server/file"), "").unwrap();
+/// let target = DirTarget::at(&dir.path().join("server")).unwrap();
+/// let staging = EntryName::new("staging").unwrap();
+/// let child = target.dir().obtain_dir(&staging).unwrap();
+///
+/// let error = target.dir().publish_dir(child, &staging, target.name()).unwrap_err();
+///
+/// assert!(error.to_string().contains("publish"));
+/// ```
+#[derive(Debug, Error)]
+#[error("failed to publish the directory")]
+#[non_exhaustive]
+pub struct PublishError {
+    /// What stopped the publish step.
+    #[source]
+    pub source: io::Error,
+    /// The directory that was to be published, unless `from` no longer names it.
+    pub child: Option<HeldDir>,
 }
 
 /// The parent of `path`, held, and the name of `path` in it.

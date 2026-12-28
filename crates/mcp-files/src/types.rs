@@ -55,6 +55,8 @@ pub enum FilesResourceKind {
     ExportFileCount,
     /// Combined byte size of every file's content in a single export batch.
     ExportTotalSize,
+    /// Number of directories below the export target that a file lies in.
+    ExportDepth,
 }
 
 impl fmt::Display for FilesResourceKind {
@@ -62,6 +64,7 @@ impl fmt::Display for FilesResourceKind {
         match self {
             Self::ExportFileCount => f.write_str("export file count"),
             Self::ExportTotalSize => f.write_str("export total size"),
+            Self::ExportDepth => f.write_str("export directory depth"),
         }
     }
 }
