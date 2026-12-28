@@ -6,7 +6,8 @@ package: McpExec
 #
 # CONF-001, CONF-003 and CONF-004 take a target name as `EntryName`, a subtype: no hypothesis is left
 # for a caller. `#918` (a segment spelled in another case) is outside the model and covered by a Rust
-# test only. PROV-003 takes masked texts: the masking rules of masking.rs are outside the model.
+# test only. PROV-003 takes masked texts. PROV-004, the masking rules of masking.rs, is L0: the oracle
+# comparison only, with no statement.
 requirements:
   CONF-001:
     source: specs/formal/spec.md
@@ -120,7 +121,7 @@ requirements:
     source: specs/formal/spec.md
     kind: algorithm
     target: L2
-    modules: [crates/mcp-core/src/provenance.rs, crates/mcp-core/src/masking.rs, crates/mcp-core/src/server_config.rs]
+    modules: [crates/mcp-core/src/provenance.rs, crates/mcp-core/src/server_config.rs]
     oracle_ops: [definition_projection]
     statements:
       - prop: McpExec.Spec.definitionPreimageExact
@@ -132,6 +133,12 @@ requirements:
       - prop: McpExec.Spec.definitionUrlExact
         theorem: McpExec.Proofs.definitionUrlExact
     witnesses: [McpExec.Spec.definition_witness]
+  PROV-004:
+    source: specs/formal/spec.md
+    kind: algorithm
+    target: L0
+    modules: [crates/mcp-core/src/masking.rs]
+    oracle_ops: [mask_argument, mask_env_value, mask_url]
   ENV-001:
     source: specs/formal/spec.md
     kind: policy

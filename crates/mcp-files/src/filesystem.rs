@@ -18,6 +18,10 @@
 //! mid-export leaves the previous export (or nothing, on a first export)
 //! untouched at the target path — never a partially written tree.
 //!
+//! Exports of one target take no lock: a publish that another export gets in the way of is tried
+//! again, a bounded number of times, and the target ends up as the complete package of the export
+//! published last.
+//!
 //! The export holds the parent of its target ([`DirTarget`]) and stages, writes and publishes
 //! relative to it: a directory on the way that is exchanged for a link during the export does not
 //! redirect a written file. [`FileSystem::export_to_target`] states what still goes by path.
@@ -82,6 +86,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -156,6 +161,22 @@ pub const MAX_EXPORT_FILES: usize = mcp_execution_codegen::package::generator::M
 /// let _fs = FileSystem::new();
 /// ```
 pub const MAX_EXPORT_BYTES: usize = mcp_execution_codegen::package::generator::MAX_GENERATED_BYTES;
+
+/// The most directories below the export target that a file may lie in. Each level holds a handle
+/// and a stack frame while the export is written (#935).
+const MAX_EXPORT_DEPTH: usize = 64;
+
+/// How often a publish is tried while other exports of the same target get in its way (#933).
+const PUBLISH_ATTEMPTS: u32 = 20;
+
+/// The refused looks in a row after which [`ReplacePolicy::check`] refuses.
+const REFUSED_LOOKS: u32 = 3;
+
+/// The most looks [`ReplacePolicy::check`] takes at a target that keeps changing.
+const MAX_LOOKS: u32 = 20;
+
+/// The pause between two looks of [`ReplacePolicy::check`].
+const LOOK_INTERVAL: Duration = Duration::from_millis(5);
 
 /// An in-memory virtual filesystem for MCP tool definitions.
 ///
@@ -490,7 +511,8 @@ impl FileSystem {
     /// # Errors
     ///
     /// Returns the errors of [`Self::export_to_filesystem_with_options`]. On error the previous
-    /// target is intact, or the error is [`FilesError::RollbackFailed`].
+    /// target is in place or another export has replaced it, or the error is
+    /// [`FilesError::RollbackFailed`].
     ///
     /// # Examples
     ///
@@ -523,19 +545,23 @@ impl FileSystem {
     /// left exactly as it was — either untouched or, if it did not exist yet,
     /// still absent. See the [module-level docs](self) for details.
     ///
-    /// Concurrent exports of the *same* `base_path` are not locked against each other, whether
-    /// they run in one process or in two. One export can fail (an I/O error such as a missing or
-    /// non-empty directory, [`FilesError::NotAGeneratedPackage`], or
-    /// [`FilesError::RollbackFailed`], which names the sibling that keeps the previous export),
-    /// and a successful one can be overwritten by the other. The age gate of the sweep keeps each
-    /// export's staging and displaced directories from the other's sweep. A caller that needs
-    /// both to succeed has to serialize them, as `mcp-execution-server` does for its own calls
-    /// (not for another process). Concurrent exports of different targets sharing a parent
-    /// directory are safe.
+    /// Concurrent exports of the *same* `base_path`, from one process or several, are not locked
+    /// against each other. A publish that another one gets in the way of is repeated, up to 20
+    /// attempts with about half a second of pauses, and the target is the package of the one
+    /// published last. A handful of concurrent exports all succeed within that bound; with many
+    /// at once (seen rarely with 16 and more, exporting back to back) one can still fail with
+    /// [`FilesError::IoError`], leaving another's complete package. Files that are no generated
+    /// package supersede nothing, so such a failure can then be [`FilesError::RollbackFailed`]
+    /// and leave siblings of the target behind. A reader can see the target
+    /// absent for a moment. Concurrent exports of different targets sharing a parent directory
+    /// are safe.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - A file lies more than 64 directories below `base_path`, or the files exceed
+    ///   [`MAX_EXPORT_FILES`] or [`MAX_EXPORT_BYTES`]
+    ///   ([`FilesError::ResourceLimitExceeded`]); nothing is created then
     /// - The parent directory of `base_path` does not exist
     /// - `base_path` ends in a separator or `/.` and a file or a link is there
     /// - The staging directory cannot be created or held
@@ -594,6 +620,9 @@ impl FileSystem {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - A file lies more than 64 directories below `base_path`, or the files exceed
+    ///   [`MAX_EXPORT_FILES`] or [`MAX_EXPORT_BYTES`]
+    ///   ([`FilesError::ResourceLimitExceeded`]); nothing is created then
     /// - The parent directory of `base_path` does not exist
     /// - `base_path` ends in a separator or `/.` and a file or a link is there
     /// - The staging directory cannot be created or held
@@ -660,15 +689,16 @@ impl FileSystem {
         Ok(canonical_parent)
     }
 
-    /// Rejects an export whose file count or total byte size exceeds its configured bound
+    /// Rejects an export whose file count, total byte size or directory depth exceeds its bound
     /// (denial-of-service protection, CWE-400), before any directory is created or file
     /// written.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::ResourceLimitExceeded`] if [`Self::file_count`] exceeds
-    /// [`MAX_EXPORT_FILES`], or the combined byte size of every file's content exceeds
-    /// [`MAX_EXPORT_BYTES`].
+    /// [`MAX_EXPORT_FILES`], the combined byte size of every file's content exceeds
+    /// [`MAX_EXPORT_BYTES`], or a file lies more than [`MAX_EXPORT_DEPTH`] directories below the
+    /// export target.
     ///
     /// `pub(crate)` so [`crate::builder::FilesBuilder::build_and_export`] can bound its
     /// whole batch up front, before splitting it into the per-group sub-filesystems that
@@ -688,6 +718,21 @@ impl FileSystem {
                 resource: FilesResourceKind::ExportTotalSize,
                 actual: total_bytes,
                 limit: MAX_EXPORT_BYTES,
+            });
+        }
+
+        // A VFS path starts with '/', so it has one separator more than directories.
+        let depth = self
+            .files
+            .keys()
+            .map(|path| path.as_str().matches('/').count().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        if depth > MAX_EXPORT_DEPTH {
+            return Err(FilesError::ResourceLimitExceeded {
+                resource: FilesResourceKind::ExportDepth,
+                actual: depth,
+                limit: MAX_EXPORT_DEPTH,
             });
         }
 
@@ -755,7 +800,7 @@ impl FileSystem {
         flush_staged_export(last_written.as_ref(), staging.path(), options)
     }
 
-    /// Atomically replaces `target` with the `staged` directory, which `parent` holds under
+    /// Replaces `target` with the `staged` directory, which the parent of the target holds under
     /// `staged_name`.
     ///
     /// A directory rename cannot replace a non-empty destination on any
@@ -764,77 +809,35 @@ impl FileSystem {
     /// `target`, and only then is the displaced directory removed. An existing
     /// `target` is checked against `policy` immediately before it is moved.
     ///
-    /// If the second rename fails, the original directory is moved back. When
-    /// that fails too, the function returns [`FilesError::RollbackFailed`],
-    /// which names the sibling that still holds the original; every other
-    /// error leaves `target` as it was.
+    /// Nothing locks out other exports of the same `target`. A step that one of them got in the
+    /// way of is tried again, up to [`PUBLISH_ATTEMPTS`] times, with the same held directory.
+    ///
+    /// If nothing gets published, the previous directory is moved back, also over an empty one,
+    /// unless a generated package is at `target` by then, which supersedes it: nothing else does,
+    /// whatever `policy` accepts. When it can neither be moved back nor is superseded, the
+    /// function returns [`FilesError::RollbackFailed`], which names the sibling that still holds
+    /// it; every other error leaves `target` as it was or as another export made it. Anything
+    /// else moved aside during a failed publish that nothing replaced stays in its sibling.
     ///
     /// A process that is killed (e.g. `SIGKILL`) between the two renames also
     /// leaves `target` absent, with the previous export at a `.stale-*`
     /// sibling until [`FileSystem::sweep_stale_artifacts`] reclaims it on a
     /// later export. That failure mode is louder (a missing directory) than
-    /// the silent broken-import bug this fix replaces.
+    /// the silent broken-import bug this replaces.
     fn swap_into_place(
         staged: HeldDir,
         staged_name: &EntryName,
         target: &DirTarget,
         policy: ReplacePolicy,
     ) -> Result<()> {
-        let parent = target.dir();
-        let path = target.path();
-
-        let occupied = match parent
-            .entry(target.name())
-            .map_err(|source| io_error(&path, source))?
-        {
-            None => false,
-            // A link that leads nowhere is not replaced: renaming a directory onto it fails.
-            Some(EntryKind::Link) => path.exists(),
-            Some(_) => true,
-        };
-        let displaced = if occupied {
-            policy.check(&path)?;
-            Some(Self::displace_existing_target(target)?)
-        } else {
-            None
-        };
-
-        if let Err(error) = parent.publish_dir(staged, staged_name, target.name()) {
-            let source = error.source;
-            return Err(match displaced {
-                Some(displaced) => Self::restore_displaced(&displaced, target, source),
-                None => io_error(&path, source),
-            });
+        Publication {
+            target,
+            staged_name,
+            policy,
+            moved_aside: Vec::new(),
+            observe: |_| {},
         }
-
-        if let Some(displaced) = displaced {
-            Self::remove_artifact_best_effort(&parent.path().join(displaced.as_os_str()));
-        }
-        Ok(())
-    }
-
-    /// Moves `displaced` back to `target` after the publish rename failed with
-    /// `source`, and returns the error to report.
-    fn restore_displaced(
-        displaced: &EntryName,
-        target: &DirTarget,
-        source: io::Error,
-    ) -> FilesError {
-        let path = target.path();
-        match target.dir().rename(displaced, target.name()) {
-            Ok(()) => io_error(&path, source),
-            Err(rollback) => FilesError::RollbackFailed {
-                path: path.display().to_string(),
-                displaced: target
-                    .dir()
-                    .path()
-                    .join(displaced.as_os_str())
-                    .display()
-                    .to_string(),
-                source,
-                rollback,
-            },
-        }
+        .run(staged)
     }
 
     /// Moves an existing `target` aside to a unique sibling name so the staged
@@ -852,18 +855,14 @@ impl FileSystem {
     /// *after* it, since a rename preserves the source's mtime — so
     /// `displaced` carries a fresh mtime from the instant it exists, with
     /// no window in which it is stale even momentarily.
-    fn displace_existing_target(target: &DirTarget) -> Result<EntryName> {
+    fn displace_existing_target(target: &DirTarget) -> io::Result<EntryName> {
         let path = target.path();
-        let sibling = Self::unique_sibling_name(&path);
-        let displaced = EntryName::new(sibling.as_os_str())
-            .map_err(|_| invalid_component(&sibling.to_string_lossy()))?;
+        let displaced = EntryName::new(Self::unique_sibling_name(&path).as_os_str())
+            .map_err(io::Error::other)?;
 
         Self::touch_dir(&path);
 
-        target
-            .dir()
-            .rename(target.name(), &displaced)
-            .map_err(|source| io_error(&path, source))?;
+        target.dir().rename(target.name(), &displaced)?;
 
         Ok(displaced)
     }
@@ -1098,11 +1097,17 @@ impl ReplacePolicy {
     /// A missing `target` is always accepted. The export itself repeats the
     /// check, so calling this first is only needed to fail early or to preview.
     ///
+    /// Exports may rename `target` while it is inspected, so a refusal stands only after three
+    /// looks in a row that found the same entry before and after (on Windows: three refused
+    /// looks), and a `target` that disappears during a look is looked at again. A genuine refusal
+    /// therefore blocks for about 10 ms.
+    ///
     /// # Errors
     ///
     /// Returns [`FilesError::NotAGeneratedPackage`] if the policy does not
     /// allow replacing `target`, and [`FilesError::IoError`] if `target`
-    /// cannot be inspected.
+    /// cannot be inspected. A `target` that is still being exchanged after 20 looks is an
+    /// [`FilesError::IoError`] of the kind [`std::io::ErrorKind::ResourceBusy`].
     ///
     /// # Examples
     ///
@@ -1114,39 +1119,438 @@ impl ReplacePolicy {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn check(self, target: impl AsRef<Path>) -> Result<()> {
-        let target = target.as_ref();
-        if self == Self::Always {
+        match self {
+            Self::Always => Ok(()),
+            Self::GeneratedPackageOnly => judge(target.as_ref()).map(drop),
+        }
+    }
+}
+
+/// What a publish may replace at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Occupant {
+    Absent,
+    EmptyDir,
+    /// A generated package in a directory that is not empty. Only this can be another export's
+    /// work, and so supersede a previous one.
+    Package,
+}
+
+/// What one look at a path found.
+enum Look {
+    Accepted(Occupant),
+    /// The same entry was there before and after the look, and it is no [`Occupant`].
+    Refused(FilesError),
+    /// The entry was exchanged during the look, which therefore proves nothing.
+    Changed,
+}
+
+/// Judges `target` as [`ReplacePolicy::GeneratedPackageOnly`] does: an `Ok` is what it accepts.
+/// A publish asks it under every policy what it may drop.
+fn judge(target: &Path) -> Result<Occupant> {
+    judge_looks(target, || look(target))
+}
+
+/// The verdict of repeated looks: the first accepted one, or a refusal that stood.
+fn judge_looks(target: &Path, mut look: impl FnMut() -> Look) -> Result<Occupant> {
+    let mut refused = 0;
+    for _ in 0..MAX_LOOKS {
+        match look() {
+            Look::Accepted(occupant) => return Ok(occupant),
+            Look::Refused(error) => {
+                refused += 1;
+                if refused == REFUSED_LOOKS {
+                    return Err(error);
+                }
+            }
+            Look::Changed => refused = 0,
+        }
+        thread::sleep(LOOK_INTERVAL);
+    }
+    Err(io_error(
+        target,
+        io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "the target kept changing while it was inspected",
+        ),
+    ))
+}
+
+/// One look at `target`. It is read by path while other exports may rename it, so a refusal
+/// counts only if the same entry is there afterwards.
+fn look(target: &Path) -> Look {
+    let before = match fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Look::Accepted(Occupant::Absent);
+        }
+        Err(error) if is_contended(&error) => return Look::Changed,
+        Err(error) => return Look::Refused(io_error(target, error)),
+    };
+
+    let refusal = match classify(target, &before) {
+        Ok(Some(occupant)) => return Look::Accepted(occupant),
+        Ok(None) => FilesError::NotAGeneratedPackage {
+            path: target.display().to_string(),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound || is_contended(&error) => {
+            return Look::Changed;
+        }
+        Err(error) => io_error(target, error),
+    };
+
+    if fs::metadata(target).is_ok_and(|after| is_same_entry(&before, &after)) {
+        Look::Refused(refusal)
+    } else {
+        Look::Changed
+    }
+}
+
+/// What `target`, described by `metadata`, is, if it is an empty directory or a generated package.
+fn classify(target: &Path, metadata: &fs::Metadata) -> io::Result<Option<Occupant>> {
+    if !metadata.is_dir() {
+        return Ok(None);
+    }
+    if fs::read_dir(target)?.next().is_none() {
+        return Ok(Some(Occupant::EmptyDir));
+    }
+    let package = match read_server_metadata(target) {
+        Ok(_) => true,
+        // The content was not validated, so it alone proves nothing.
+        Err(MetadataReadError::SchemaMismatch { .. } | MetadataReadError::TooLarge { .. }) => {
+            target.join(RUNTIME_BRIDGE_PATH).is_file()
+        }
+        Err(_) => false,
+    };
+    Ok(package.then_some(Occupant::Package))
+}
+
+#[cfg(unix)]
+fn is_same_entry(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    before.dev() == after.dev() && before.ino() == after.ino()
+}
+
+/// Stable `std` has no identity of an entry here, so only the count of refused looks protects.
+#[cfg(not(unix))]
+const fn is_same_entry(_before: &fs::Metadata, _after: &fs::Metadata) -> bool {
+    true
+}
+
+/// Whether `error` may pass by itself: a target that kept changing, or on Windows access denied
+/// (5) or a sharing violation (32) from another handle or rename.
+// ASSUMPTION: 5 and 32 are transient on Windows; only Windows CI can confirm it.
+fn is_contended(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ResourceBusy
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32)))
+}
+
+/// Whether a rename onto the target failed because of what another export did at that moment. An
+/// occupied target is read from the error: a third export may have moved the occupant away again
+/// before anyone can look.
+fn lost_race(error: &io::Error) -> bool {
+    is_contended(error)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+        )
+}
+
+/// Whether something is at the target that a publish has to move aside. A link that leads nowhere
+/// is not: renaming a directory onto it fails, and it stays.
+fn target_is_occupied(target: &DirTarget) -> io::Result<bool> {
+    Ok(match target.dir().entry(target.name())? {
+        None => false,
+        Some(EntryKind::Link) => target.path().exists(),
+        Some(_) => true,
+    })
+}
+
+/// The pause after the attempt of number `attempt`, counted from 1: 1 ms doubling to 32 ms.
+fn publish_pause(attempt: u32) -> Duration {
+    Duration::from_millis(1 << attempt.saturating_sub(1).min(5))
+}
+
+/// A point between two renames of a publish, where the unit tests act as another export would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    /// The target is free or was moved aside, and the staged directory is not at it yet.
+    BeforePublish,
+    /// The publish rename failed, and the target has not been looked at since.
+    PublishFailed,
+    /// The directory moved aside is about to be renamed back.
+    BeforeRestore,
+    /// Renaming it back failed, and the target has not been looked at since.
+    RestoreFailed,
+    /// Something was seen at the target while giving up, and it has not been judged yet.
+    OccupantSeen,
+}
+
+/// What stopped an attempt to publish.
+enum Stop {
+    Io(io::Error),
+    Policy(FilesError),
+}
+
+impl Stop {
+    fn into_error(self, target: &Path) -> FilesError {
+        match self {
+            Self::Io(source) => io_error(target, source),
+            Self::Policy(error) => error,
+        }
+    }
+
+    /// The form for the `source` of a rollback failure. It carries no path: callers redact only
+    /// the paths of the outer error.
+    fn into_source(self) -> io::Error {
+        match self {
+            Self::Io(source) | Self::Policy(FilesError::IoError { source, .. }) => source,
+            Self::Policy(_) => io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the export target is not replaceable",
+            ),
+        }
+    }
+}
+
+/// Whether the step that stopped may succeed when repeated.
+enum Halt {
+    Contended(Stop),
+    Failed(Stop),
+}
+
+impl Halt {
+    fn from_io(error: io::Error) -> Self {
+        if is_contended(&error) {
+            Self::Contended(Stop::Io(error))
+        } else {
+            Self::Failed(Stop::Io(error))
+        }
+    }
+}
+
+/// How one attempt to publish ended.
+enum Attempt {
+    Published,
+    /// Another export got in the way; the staged directory is still held.
+    Contended(HeldDir, Stop),
+    Failed(Stop),
+}
+
+/// One publish across its attempts, as [`FileSystem::swap_into_place`] describes it.
+struct Publication<'a, F> {
+    target: &'a DirTarget,
+    staged_name: &'a EntryName,
+    policy: ReplacePolicy,
+    /// The directories moved aside, oldest first. All are deleted once our own publish succeeded;
+    /// after a failed one, [`Publication::take_previous`] says which must not be.
+    moved_aside: Vec<EntryName>,
+    observe: F,
+}
+
+impl<F: FnMut(Gap)> Publication<'_, F> {
+    fn run(mut self, staged: HeldDir) -> Result<()> {
+        let outcome = self.attempts(staged);
+        // Deleted only now: removing a tree takes long, and the target can be absent until here.
+        for superseded in &self.moved_aside {
+            self.discard(superseded);
+        }
+        outcome
+    }
+
+    fn attempts(&mut self, mut staged: HeldDir) -> Result<()> {
+        let mut attempt = 1;
+        loop {
+            match self.attempt(staged) {
+                Attempt::Published => return Ok(()),
+                Attempt::Contended(held, stop) => {
+                    if attempt == PUBLISH_ATTEMPTS {
+                        return Err(self.give_up(stop));
+                    }
+                    thread::sleep(publish_pause(attempt));
+                    staged = held;
+                    attempt += 1;
+                }
+                Attempt::Failed(stop) => return Err(self.give_up(stop)),
+            }
+        }
+    }
+
+    fn attempt(&mut self, staged: HeldDir) -> Attempt {
+        match self.clear_target() {
+            Ok(()) => {}
+            Err(Halt::Contended(stop)) => return Attempt::Contended(staged, stop),
+            Err(Halt::Failed(stop)) => return Attempt::Failed(stop),
+        }
+
+        (self.observe)(Gap::BeforePublish);
+        let Err(error) =
+            self.target
+                .dir()
+                .publish_dir(staged, self.staged_name, self.target.name())
+        else {
+            return Attempt::Published;
+        };
+        (self.observe)(Gap::PublishFailed);
+        let source = error.source;
+        match error.child {
+            // The occupancy look covers an occupant that the rename reports as another error.
+            Some(staged)
+                if lost_race(&source) || target_is_occupied(self.target).unwrap_or(false) =>
+            {
+                Attempt::Contended(staged, Stop::Io(source))
+            }
+            _ => Attempt::Failed(Stop::Io(source)),
+        }
+    }
+
+    /// Moves what is at the target aside, if the policy allows it.
+    fn clear_target(&mut self) -> std::result::Result<(), Halt> {
+        if !target_is_occupied(self.target).map_err(Halt::from_io)? {
             return Ok(());
         }
+        match self.policy {
+            ReplacePolicy::Always => {}
+            ReplacePolicy::GeneratedPackageOnly => match judge(&self.target.path()) {
+                Ok(Occupant::Absent) => return Ok(()),
+                Ok(Occupant::EmptyDir | Occupant::Package) => {}
+                Err(FilesError::IoError { source, .. }) => return Err(Halt::from_io(source)),
+                Err(error) => return Err(Halt::Failed(Stop::Policy(error))),
+            },
+        }
+        let displaced = FileSystem::displace_existing_target(self.target).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Halt::Contended(Stop::Io(error))
+            } else {
+                Halt::from_io(error)
+            }
+        })?;
+        self.moved_aside.push(displaced);
+        Ok(())
+    }
 
-        let metadata = match fs::metadata(target) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(source) => return Err(io_error(target, source)),
+    /// Takes the directory to put back out of `moved_aside`: the newest package; without one,
+    /// the oldest that is not empty. What was moved aside after it and is no package arrived
+    /// during this publish and was replaced by nothing, so it leaves the list and stays on disk.
+    /// What remains in the list is superseded or empty.
+    fn take_previous(&mut self) -> Option<EntryName> {
+        let parent = self.target.dir().path();
+        let held: Vec<Option<Occupant>> = self
+            .moved_aside
+            .iter()
+            // Nobody else renames these, so one look is enough.
+            .map(|name| match look(&parent.join(name.as_os_str())) {
+                Look::Accepted(occupant) => Some(occupant),
+                Look::Refused(_) | Look::Changed => None,
+            })
+            .collect();
+        let chosen = held
+            .iter()
+            .rposition(|occupant| *occupant == Some(Occupant::Package))
+            .or_else(|| {
+                held.iter().position(|occupant| {
+                    !matches!(occupant, Some(Occupant::EmptyDir | Occupant::Absent))
+                })
+            })
+            .unwrap_or(0);
+
+        let mut previous = None;
+        let moved_aside = std::mem::take(&mut self.moved_aside);
+        for (index, (name, occupant)) in moved_aside.into_iter().zip(held).enumerate() {
+            if index == chosen {
+                previous = Some(name);
+            } else if index < chosen || occupant.is_some() {
+                self.moved_aside.push(name);
+            }
+        }
+        previous
+    }
+
+    /// Ends a publish that stopped at `stop`: the previous directory goes back, over an empty one
+    /// if need be, unless a package is at the target by now.
+    fn give_up(&mut self, stop: Stop) -> FilesError {
+        let path = self.target.path();
+        let Some(previous) = self.take_previous() else {
+            return stop.into_error(&path);
         };
 
-        let replaceable = metadata.is_dir()
-            && (fs::read_dir(target)
-                .map_err(|source| io_error(target, source))?
-                .next()
-                .is_none()
-                || match read_server_metadata(target) {
-                    Ok(_) => true,
-                    // The content was not validated, so it alone proves nothing.
-                    Err(
-                        MetadataReadError::SchemaMismatch { .. }
-                        | MetadataReadError::TooLarge { .. },
-                    ) => target.join(RUNTIME_BRIDGE_PATH).is_file(),
-                    Err(_) => false,
-                });
-
-        if replaceable {
-            Ok(())
-        } else {
-            Err(FilesError::NotAGeneratedPackage {
-                path: target.display().to_string(),
-            })
+        let mut failed: Option<io::Error> = None;
+        for attempt in 1..=PUBLISH_ATTEMPTS {
+            let occupant = match target_is_occupied(self.target) {
+                Ok(false) => Ok(Occupant::Absent),
+                Ok(true) => {
+                    (self.observe)(Gap::OccupantSeen);
+                    judge(&path).map_err(|error| match error {
+                        FilesError::IoError { source, .. } => source,
+                        _ => io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "something else is at the export target now",
+                        ),
+                    })
+                }
+                Err(error) => Err(error),
+            };
+            match occupant {
+                Ok(Occupant::Package) => {
+                    self.discard(&previous);
+                    return stop.into_error(&path);
+                }
+                Ok(vacant @ (Occupant::Absent | Occupant::EmptyDir)) => {
+                    // The rename failed for good, and nobody else has taken the target.
+                    if failed.as_ref().is_some_and(|error| !lost_race(error)) {
+                        break;
+                    }
+                    (self.observe)(Gap::BeforeRestore);
+                    match self.restore(&previous, &path, vacant) {
+                        Ok(()) => return stop.into_error(&path),
+                        Err(error) => {
+                            (self.observe)(Gap::RestoreFailed);
+                            failed = Some(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let transient = is_contended(&error);
+                    failed = Some(error);
+                    if !transient {
+                        break;
+                    }
+                }
+            }
+            thread::sleep(publish_pause(attempt));
         }
+
+        FilesError::RollbackFailed {
+            path: path.display().to_string(),
+            displaced: self
+                .target
+                .dir()
+                .path()
+                .join(previous.as_os_str())
+                .display()
+                .to_string(),
+            source: stop.into_source(),
+            rollback: failed.unwrap_or_else(|| io::Error::other("the restore was not attempted")),
+        }
+    }
+
+    fn restore(&self, previous: &EntryName, path: &Path, vacant: Occupant) -> io::Result<()> {
+        // Windows renames no directory onto another, however empty; Unix replaces it atomically.
+        if cfg!(windows)
+            && vacant == Occupant::EmptyDir
+            && let Err(error) = fs::remove_dir(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        self.target.dir().rename(previous, self.target.name())
+    }
+
+    fn discard(&self, displaced: &EntryName) {
+        FileSystem::remove_artifact_best_effort(
+            &self.target.dir().path().join(displaced.as_os_str()),
+        );
     }
 }
 
@@ -2491,19 +2895,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "new");
     }
 
-    fn restore(temp: &TempDir) -> FilesError {
+    /// Gives up a publish that had moved `.github.stale-1` aside, under `policy`.
+    fn give_up(temp: &TempDir, policy: ReplacePolicy) -> FilesError {
         let target = DirTarget::at(&temp.path().join("github")).unwrap();
-        let displaced = EntryName::new(".github.stale-1").unwrap();
-        FileSystem::restore_displaced(&displaced, &target, io::Error::other("publish"))
+        let staged_name = EntryName::new(".github.staging-1").unwrap();
+        Publication {
+            target: &target,
+            staged_name: &staged_name,
+            policy,
+            moved_aside: vec![EntryName::new(".github.stale-1").unwrap()],
+            observe: |_| {},
+        }
+        .give_up(Stop::Io(io::Error::other("publish")))
     }
 
     #[test]
-    fn restore_displaced_moves_the_previous_directory_back() {
+    fn test_give_up_moves_the_previous_directory_back() {
         let temp = TempDir::new().unwrap();
         let displaced = temp.path().join(".github.stale-1");
         fs::create_dir(&displaced).unwrap();
 
-        let error = restore(&temp);
+        let error = give_up(&temp, ReplacePolicy::Always);
 
         assert_matches!(error, FilesError::IoError { .. });
         assert!(temp.path().join("github").is_dir());
@@ -2511,21 +2923,470 @@ mod tests {
     }
 
     #[test]
-    fn restore_displaced_reports_where_the_previous_directory_is_when_rollback_fails() {
+    fn test_give_up_names_the_previous_directory_when_the_target_holds_something_else() {
         let temp = TempDir::new().unwrap();
         let displaced = temp.path().join(".github.stale-1");
         let target = temp.path().join("github");
         fs::create_dir(&displaced).unwrap();
-        // A directory rename cannot replace a non-empty directory.
         fs::create_dir(&target).unwrap();
-        fs::write(target.join("occupied"), "").unwrap();
+        fs::write(target.join("thesis.txt"), "important").unwrap();
 
-        let error = restore(&temp);
+        let error = give_up(&temp, ReplacePolicy::GeneratedPackageOnly);
 
         assert_matches!(&error, FilesError::RollbackFailed { .. });
         assert!(error.to_string().contains(".github.stale-1"), "{error}");
         assert!(std::error::Error::source(&error).is_some());
         assert!(displaced.is_dir());
+        assert!(target.join("thesis.txt").is_file());
+    }
+
+    #[test]
+    fn test_give_up_reports_a_previous_directory_that_cannot_be_moved_back() {
+        let temp = TempDir::new().unwrap();
+
+        let error = give_up(&temp, ReplacePolicy::Always);
+
+        assert_matches!(
+            error,
+            FilesError::RollbackFailed { rollback, .. }
+                if rollback.kind() == io::ErrorKind::NotFound
+        );
+    }
+
+    /// The occupant can leave between being seen and being judged; nothing superseded us then.
+    #[test]
+    fn test_give_up_restores_when_the_occupant_leaves_before_it_is_judged() {
+        for policy in [ReplacePolicy::Always, ReplacePolicy::GeneratedPackageOnly] {
+            let temp = TempDir::new().unwrap();
+            let displaced = temp.path().join(".github.stale-1");
+            write_package(&displaced, "old");
+            let output = temp.path().join("github");
+            fs::create_dir(&output).unwrap();
+            fs::write(output.join("thesis.txt"), "important").unwrap();
+            let target = DirTarget::at(&output).unwrap();
+            let staged_name = EntryName::new(".github.staging-1").unwrap();
+
+            let error = Publication {
+                target: &target,
+                staged_name: &staged_name,
+                policy,
+                moved_aside: vec![EntryName::new(".github.stale-1").unwrap()],
+                observe: |gap| {
+                    if gap == Gap::OccupantSeen {
+                        fs::remove_dir_all(&output).unwrap();
+                    }
+                },
+            }
+            .give_up(Stop::Io(io::Error::other("publish")));
+
+            assert_matches!(error, FilesError::IoError { .. }, "{policy:?}");
+            assert!(output.join("old").is_file(), "{policy:?}");
+            assert_eq!(entries(&temp), ["github"], "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn test_judge_reports_a_target_that_keeps_changing_as_contended() {
+        let mut looks = 0;
+
+        let error = judge_looks(Path::new("target"), || {
+            looks += 1;
+            Look::Changed
+        });
+
+        assert_eq!(looks, MAX_LOOKS);
+        assert_matches!(
+            error,
+            Err(FilesError::IoError { source, .. }) if is_contended(&source)
+        );
+    }
+
+    #[test]
+    fn test_judge_refuses_after_three_refusals_in_a_row() {
+        let refusal = || {
+            Look::Refused(FilesError::NotAGeneratedPackage {
+                path: String::new(),
+            })
+        };
+        let mut looks = 0;
+
+        let error = judge_looks(Path::new("target"), || {
+            looks += 1;
+            if looks == 3 { Look::Changed } else { refusal() }
+        });
+
+        assert_eq!(looks, 6);
+        assert_matches!(error, Err(FilesError::NotAGeneratedPackage { .. }));
+    }
+
+    #[test]
+    fn test_give_up_restores_over_an_empty_directory() {
+        for policy in [ReplacePolicy::Always, ReplacePolicy::GeneratedPackageOnly] {
+            let temp = TempDir::new().unwrap();
+            write_package(&temp.path().join(".github.stale-1"), "old");
+            fs::create_dir(temp.path().join("github")).unwrap();
+
+            let error = give_up(&temp, policy);
+
+            assert_matches!(error, FilesError::IoError { .. }, "{policy:?}");
+            assert!(temp.path().join("github/old").is_file(), "{policy:?}");
+            assert_eq!(entries(&temp), ["github"], "{policy:?}");
+        }
+    }
+
+    /// Under `Always` the policy accepts anything, which does not make it another export.
+    #[test]
+    fn test_give_up_keeps_the_previous_package_beside_what_is_no_package() {
+        let hand_written: fn(&Path) = |target| {
+            fs::create_dir(target).unwrap();
+            fs::write(target.join("thesis.txt"), "important").unwrap();
+        };
+        let file: fn(&Path) = |target| fs::write(target, "important").unwrap();
+
+        for occupy in [hand_written, file] {
+            let temp = TempDir::new().unwrap();
+            let displaced = temp.path().join(".github.stale-1");
+            write_package(&displaced, "old");
+            occupy(&temp.path().join("github"));
+
+            let error = give_up(&temp, ReplacePolicy::Always);
+
+            assert_matches!(error, FilesError::RollbackFailed { .. });
+            assert!(displaced.join("old").is_file());
+        }
+    }
+
+    /// The cause is kept when the target cannot be inspected.
+    #[cfg(unix)]
+    #[test]
+    fn test_give_up_reports_why_the_target_cannot_be_inspected() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = TempDir::new().unwrap();
+        write_package(&temp.path().join(".github.stale-1"), "old");
+        let target = temp.path().join("github");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let error = give_up(&temp, ReplacePolicy::GeneratedPackageOnly);
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_matches!(
+            error,
+            FilesError::RollbackFailed { rollback, .. }
+                if rollback.kind() == io::ErrorKind::PermissionDenied
+        );
+    }
+
+    /// An empty directory that a later attempt moves aside does not become the previous package.
+    #[test]
+    fn test_publish_keeps_the_previous_package_after_moving_an_empty_directory_aside() {
+        let temp = TempDir::new().unwrap();
+        let mut attempts = 0;
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| match gap {
+            Gap::BeforePublish => {
+                attempts += 1;
+                if attempts == 1 {
+                    write_package(output, "other");
+                } else {
+                    fs::create_dir(output).unwrap();
+                    fs::write(output.join("thesis.txt"), "important").unwrap();
+                }
+            }
+            Gap::PublishFailed if attempts == 1 => {
+                fs::remove_dir_all(output).unwrap();
+                fs::create_dir(output).unwrap();
+            }
+            _ => {}
+        });
+
+        let Err(FilesError::RollbackFailed { displaced, .. }) = outcome else {
+            panic!("expected RollbackFailed, got {outcome:?}");
+        };
+        assert!(Path::new(&displaced).join("old").is_file());
+        assert!(output.join("thesis.txt").is_file());
+        assert_eq!(entries(&temp).len(), 2);
+    }
+
+    /// Under `Always` a later occupant that is no package is moved aside to be replaced; a publish
+    /// that fails after that restores the package and leaves the occupant on disk.
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_publish_deletes_no_occupant_it_did_not_replace() {
+        let temp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let output = temp.path().join("out");
+        write_package(&output, "old");
+        let target = DirTarget::at(&output).unwrap();
+        let Staging {
+            name,
+            dir,
+            temp: staged,
+            ..
+        } = Staging::create(&target, None).unwrap();
+        let mut attempts = 0;
+
+        let outcome = Publication {
+            target: &target,
+            staged_name: &name,
+            policy: ReplacePolicy::Always,
+            moved_aside: Vec::new(),
+            observe: |gap| {
+                if gap != Gap::BeforePublish {
+                    return;
+                }
+                attempts += 1;
+                if attempts == 1 {
+                    fs::create_dir(&output).unwrap();
+                    fs::write(output.join("thesis.txt"), "important").unwrap();
+                } else {
+                    fs::rename(staged.path(), outside.path().join("moved")).unwrap();
+                }
+            },
+        }
+        .run(dir);
+
+        assert_matches!(outcome, Err(FilesError::IoError { .. }));
+        assert!(output.join("old").is_file());
+        let kept = entries(&temp)
+            .into_iter()
+            .filter(|entry| temp.path().join(entry).join("thesis.txt").is_file())
+            .count();
+        assert_eq!(kept, 1);
+    }
+
+    /// Publishes `new.ts` over the generated package `out`, running `observe` between the renames.
+    fn publish_observed(
+        temp: &TempDir,
+        mut observe: impl FnMut(Gap, &Path, &Path),
+    ) -> (Result<()>, PathBuf) {
+        let output = temp.path().join("out");
+        write_package(&output, "old");
+        let target = DirTarget::at(&output).unwrap();
+        let Staging {
+            name,
+            dir,
+            temp: staged,
+            ..
+        } = Staging::create(&target, None).unwrap();
+        single_file("/new.ts", "new")
+            .write_staged_files(&dir, &ExportOptions::new(), write_in_order)
+            .unwrap();
+        let staged_path = staged.path().to_path_buf();
+        let outcome = Publication {
+            target: &target,
+            staged_name: &name,
+            policy: ReplacePolicy::GeneratedPackageOnly,
+            moved_aside: Vec::new(),
+            observe: |gap| observe(gap, &output, &staged_path),
+        }
+        .run(dir);
+        if outcome.is_ok() {
+            let _ = staged.keep();
+        }
+        (outcome, output)
+    }
+
+    /// A directory the replace policy accepts, holding the file `marker`.
+    fn write_package(path: &Path, marker: &str) {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("_meta.json"), r#"{"schema_version":999}"#).unwrap();
+        fs::create_dir(path.join("_runtime")).unwrap();
+        fs::write(path.join(RUNTIME_BRIDGE_PATH), "").unwrap();
+        fs::write(path.join(marker), "").unwrap();
+    }
+
+    fn entries(temp: &TempDir) -> Vec<std::ffi::OsString> {
+        fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    #[test]
+    fn test_publish_replaces_a_package_put_at_the_free_target() {
+        let temp = TempDir::new().unwrap();
+        let mut moved_aside = Vec::new();
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| {
+            if gap == Gap::BeforePublish {
+                let stale = entries(&temp)
+                    .iter()
+                    .filter(|name| name.to_string_lossy().contains(".stale-"))
+                    .count();
+                if moved_aside.is_empty() {
+                    write_package(output, "other");
+                }
+                moved_aside.push(stale);
+            }
+        });
+
+        // A superseded tree is not deleted while the target is absent.
+        assert_eq!(moved_aside, [1, 2]);
+        outcome.unwrap();
+        assert!(output.join("new.ts").is_file());
+        assert!(!output.join("other").exists());
+        assert_eq!(entries(&temp), ["out"]);
+    }
+
+    #[test]
+    fn test_publish_keeps_the_previous_package_beside_a_hand_written_directory() {
+        let temp = TempDir::new().unwrap();
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| {
+            if gap == Gap::BeforePublish {
+                fs::create_dir(output).unwrap();
+                fs::write(output.join("thesis.txt"), "important").unwrap();
+            }
+        });
+
+        let Err(FilesError::RollbackFailed {
+            displaced,
+            source,
+            rollback,
+            ..
+        }) = outcome
+        else {
+            panic!("expected RollbackFailed, got {outcome:?}");
+        };
+        // Callers redact the paths of the outer error only.
+        assert_eq!(source.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            !source.to_string().contains(temp.path().to_str().unwrap()),
+            "{source}"
+        );
+        assert_eq!(rollback.kind(), io::ErrorKind::AlreadyExists);
+        assert!(Path::new(&displaced).join("old").is_file());
+        assert!(output.join("thesis.txt").is_file());
+    }
+
+    #[test]
+    fn test_publish_restores_the_previous_package_when_the_attempts_run_out() {
+        let temp = TempDir::new().unwrap();
+        let mut attempts = 0;
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| match gap {
+            Gap::BeforePublish => {
+                attempts += 1;
+                write_package(output, "other");
+            }
+            Gap::PublishFailed => fs::remove_dir_all(output).unwrap(),
+            Gap::BeforeRestore | Gap::RestoreFailed | Gap::OccupantSeen => {}
+        });
+
+        assert_matches!(outcome, Err(FilesError::IoError { .. }));
+        assert_eq!(attempts, PUBLISH_ATTEMPTS);
+        assert!(output.join("old").is_file());
+        assert_eq!(entries(&temp), ["out"]);
+    }
+
+    #[test]
+    fn test_publish_looks_again_after_a_restore_another_export_won() {
+        let temp = TempDir::new().unwrap();
+        let missing = EntryName::new("missing").unwrap();
+        let output = temp.path().join("out");
+        write_package(&output, "old");
+        let target = DirTarget::at(&output).unwrap();
+        let Staging { dir, .. } = Staging::create(&target, None).unwrap();
+
+        // The publish fails for good, and another export publishes before the restore.
+        let result = Publication {
+            target: &target,
+            staged_name: &missing,
+            policy: ReplacePolicy::GeneratedPackageOnly,
+            moved_aside: Vec::new(),
+            observe: |gap| {
+                if gap == Gap::BeforeRestore {
+                    write_package(&output, "other");
+                }
+            },
+        }
+        .run(dir);
+
+        assert_matches!(result, Err(FilesError::IoError { .. }));
+        assert!(output.join("other").is_file());
+        assert_eq!(entries(&temp), ["out"]);
+    }
+
+    /// The occupant that made the publish rename fail can be moved aside by a third export before
+    /// the target is looked at.
+    #[test]
+    fn test_publish_retries_when_the_occupant_is_gone_after_the_failed_rename() {
+        let temp = TempDir::new().unwrap();
+        let mut raced = false;
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| match gap {
+            Gap::BeforePublish if !raced => write_package(output, "other"),
+            Gap::PublishFailed if !raced => {
+                raced = true;
+                fs::remove_dir_all(output).unwrap();
+            }
+            _ => {}
+        });
+
+        outcome.unwrap();
+        assert!(output.join("new.ts").is_file());
+        assert_eq!(entries(&temp), ["out"]);
+    }
+
+    /// The same race for the rename that puts the previous package back.
+    #[test]
+    fn test_give_up_retries_when_the_occupant_is_gone_after_the_failed_restore() {
+        let temp = TempDir::new().unwrap();
+        let displaced = temp.path().join(".github.stale-1");
+        fs::create_dir(&displaced).unwrap();
+        fs::write(displaced.join("old"), "").unwrap();
+        let output = temp.path().join("github");
+        let target = DirTarget::at(&output).unwrap();
+        let staged_name = EntryName::new(".github.staging-1").unwrap();
+        let mut raced = false;
+
+        let error = Publication {
+            target: &target,
+            staged_name: &staged_name,
+            policy: ReplacePolicy::Always,
+            moved_aside: vec![EntryName::new(".github.stale-1").unwrap()],
+            observe: |gap| match gap {
+                Gap::BeforeRestore if !raced => write_package(&output, "other"),
+                Gap::RestoreFailed => {
+                    raced = true;
+                    fs::remove_dir_all(&output).unwrap();
+                }
+                _ => {}
+            },
+        }
+        .give_up(Stop::Io(io::Error::other("publish")));
+
+        assert_matches!(error, FilesError::IoError { .. });
+        assert!(output.join("old").is_file());
+        assert_eq!(entries(&temp), ["github"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_publish_refuses_a_staging_directory_exchanged_before_a_second_attempt() {
+        let temp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let mut attempts = 0;
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, staged| {
+            if gap == Gap::BeforePublish {
+                attempts += 1;
+                if attempts == 1 {
+                    write_package(output, "other");
+                } else {
+                    fs::rename(staged, outside.path().join("moved")).unwrap();
+                    fs::create_dir(staged).unwrap();
+                    fs::write(staged.join("foreign.ts"), "").unwrap();
+                }
+            }
+        });
+
+        assert_matches!(outcome, Err(FilesError::IoError { .. }));
+        assert_eq!(attempts, 2);
+        assert!(!output.join("foreign.ts").exists());
+        assert!(output.join("other").is_file());
     }
 
     fn package_export(target: &Path) -> Result<()> {

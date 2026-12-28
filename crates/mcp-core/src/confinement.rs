@@ -420,15 +420,16 @@ impl HeldDir {
         Self::child(Some(entry), path)
     }
 
-    /// Creates or truncates the file `name`, never following a link at it.
+    /// Creates or truncates the regular file `name`, never following a link at it.
     ///
     /// A new file gets the mode the umask leaves. An existing file keeps its mode, and an existing
-    /// hard link is written through. On Windows the link check and the open are two calls, so a
-    /// link planted between them is followed.
+    /// hard link is written through. The type is checked on the opened handle, and nothing else
+    /// is written or truncated; the call does not block on a FIFO.
     ///
     /// # Errors
     ///
-    /// Returns an error if `name` is a link or a directory, or if the open failed.
+    /// Returns an error if `name` is not a regular file, or if the open failed. The errors are
+    /// those of [`open_confined_write`].
     ///
     /// # Examples
     ///
@@ -500,15 +501,17 @@ impl HeldDir {
 
     /// Publishes `child`, opened from this directory under `from`, as `to`.
     ///
-    /// The handle of `child` is given up, so that the directory can be renamed; the caller must
-    /// hold no other handle on it or below it. An exchange of `from` between the check and the
-    /// rename goes unnoticed: `to` is then the exchanged entry, though nothing was written outside
-    /// this directory.
+    /// `child` is consumed, and the caller must hold no other handle on it or below it, so that
+    /// the directory can be renamed. An exchange of `from` between the check and the rename goes
+    /// unnoticed: `to` is then the exchanged entry, though nothing was written outside this
+    /// directory. On Windows the handle is closed before the rename and only the kind of `from`
+    /// is checked, so any other directory put there is published.
     ///
     /// # Errors
     ///
     /// Returns [`PublishError`], renaming nothing, if `from` no longer names `child`, and
-    /// otherwise for the errors of [`rename`](Self::rename).
+    /// otherwise for the errors of [`rename`](Self::rename). The error gives `child` back for a
+    /// retry unless `from` was found to no longer name it.
     ///
     /// # Examples
     ///
@@ -530,13 +533,11 @@ impl HeldDir {
         from: &EntryName,
         to: &EntryName,
     ) -> Result<(), PublishError> {
-        child
-            .dir
-            .release_as_entry(&self.dir, from)
-            .and_then(|()| self.rename(from, to))
-            .map_err(|source| PublishError {
+        let Self { dir, path } = child;
+        dir.publish(&self.dir, from, to)
+            .map_err(|(source, dir)| PublishError {
                 source,
-                child: None,
+                child: dir.map(|dir| Self { dir, path }),
             })
     }
 
@@ -590,6 +591,10 @@ impl HeldDir {
 /// Why [`HeldDir::publish_dir`] published nothing, with the directory it was to publish, so that
 /// a retry publishes that same directory instead of looking it up by name again.
 ///
+/// On Unix `child` is the handle the call was given. On Windows it was closed for the rename and
+/// opened again by name, so it says nothing about an exchange in between; while it lives, the
+/// directory cannot be renamed or removed.
+///
 /// # Examples
 ///
 /// ```
@@ -603,8 +608,11 @@ impl HeldDir {
 /// let child = target.dir().obtain_dir(&staging).unwrap();
 ///
 /// let error = target.dir().publish_dir(child, &staging, target.name()).unwrap_err();
+/// std::fs::remove_dir_all(target.path()).unwrap();
 ///
-/// assert!(error.to_string().contains("publish"));
+/// let child = error.child.expect("`from` still names it");
+/// target.dir().publish_dir(child, &staging, target.name()).unwrap();
+/// assert!(target.path().is_dir());
 /// ```
 #[derive(Debug, Error)]
 #[error("failed to publish the directory")]
@@ -613,7 +621,8 @@ pub struct PublishError {
     /// What stopped the publish step.
     #[source]
     pub source: io::Error,
-    /// The directory that was to be published, unless `from` no longer names it.
+    /// The directory that was to be published, unless `from` was found to no longer name it, or
+    /// on Windows could not be opened again.
     pub child: Option<HeldDir>,
 }
 
@@ -763,8 +772,8 @@ impl FileTarget {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfinementError::Io`] if the open or the write failed, also for a link at the
-    /// name, whose target is left unchanged.
+    /// Returns [`ConfinementError::Io`] if the open or the write failed, also for anything but a
+    /// regular file at the name, which is left unchanged, as is the target of a link.
     ///
     /// # Examples
     ///
@@ -1194,7 +1203,7 @@ fn follow_link(segment: &HeldDir, link: &Path) -> Result<HeldDir, ConfinementErr
 /// [`FileTarget::write`], which also stays in the walked directory; this function follows a link
 /// planted in place of a parent (issue #496, #912).
 ///
-/// The entire check-then-write sequence runs inside a single [`tokio::task::spawn_blocking`]
+/// Open and write run inside a single [`tokio::task::spawn_blocking`]
 /// call, using `std::fs` rather than `tokio::fs`: this preserves the same atomicity a plain
 /// `tokio::fs::write` already had - once the blocking task is queued, dropping the returned
 /// future (e.g. because a client disconnected and `rmcp` drops the handler future) does not stop
@@ -1204,42 +1213,21 @@ fn follow_link(segment: &HeldDir, link: &Path) -> Result<HeldDir, ConfinementErr
 /// truncating the file and the content actually being written, leaving a 0-byte file behind
 /// instead of either the old or the new content — worse than not attempting the write at all.
 ///
-/// On Unix, the open that creates or truncates `path` also carries `O_NOFOLLOW`, so the kernel
-/// rejects a symlinked terminal component (dangling or not) as part of that same syscall - there
-/// is no separate check-then-write step left for a racing process to land in between *for that
-/// exact path*. A pre-existing regular file is still opened and truncated normally: `O_NOFOLLOW`
-/// only rejects a symlink at the final path component, so this does not change overwrite
-/// semantics for a caller that already decided (via its own `exists()`/`overwrite` check) that
-/// clobbering an existing file is fine.
+/// The open is that of [`open_confined_write`]: only a regular file is written, the link and type
+/// checks are made by or on the open itself, and a FIFO never blocks it. A pre-existing regular
+/// file is truncated and overwritten, so a caller has to decide on its own whether that is fine.
 ///
-/// **Residual gaps, even on Unix**: `O_NOFOLLOW` only guards the *terminal* component. Something
-/// with write access further up the confined path (e.g. `{server_id}/` itself) could rename that
-/// directory aside and drop a symlink in its place after the caller's confinement check but
-/// before this call — the open then traverses the symlinked *parent* and still escapes, one
-/// directory level up from what a flag on the final `open` call can see. A hardlink planted at
-/// `path` (same filesystem) is also not a symlink, so `O_NOFOLLOW` does not reject it, and the
-/// write clobbers whatever the hardlink points at. Neither is defended against here;
-/// [`FileTarget::write`] closes the first.
-///
-/// Windows has no usable equivalent for this specific open, even though `custom_flags` is exposed
-/// there too (`std::fs::OpenOptions::custom_flags` via `std::os::windows::fs::OpenOptionsExt`):
-/// `FILE_FLAG_OPEN_REPARSE_POINT`, the flag that opens a reparse point (Windows's symlink
-/// mechanism) itself, is documented by `CreateFileW` as unusable together with `CREATE_ALWAYS` —
-/// which is exactly what a `create(true).truncate(true)` open maps to — and even where it can be
-/// used, it does not reject on open the way `O_NOFOLLOW` does; it hands back a handle to the link
-/// itself, which a plain write would still land on. So Windows relies solely on an
-/// immediately-preceding [`std::fs::symlink_metadata`] check, still inside the same blocking
-/// closure and so still with no yield point in between - this narrows the window against a
-/// symlink already present when the check runs, but remains genuinely open (not just narrowed) to
-/// a symlink a racing *process* plants between that check and the `open` call, since there is no
-/// single-syscall check-and-open on this platform. This crate's test suite has no Windows symlink
-/// coverage — creating a symlink there requires a privilege most CI runners don't grant.
+/// **Residual gaps**: only the *terminal* component is guarded. Something with write access further
+/// up the confined path (e.g. `{server_id}/` itself) could rename that directory aside and drop a
+/// symlink in its place after the caller's confinement check but before this call — the open then
+/// traverses the symlinked *parent* and still escapes. A hardlink planted at `path` (same
+/// filesystem) is a regular file, so the write clobbers whatever it points at. Neither is defended
+/// against here; [`FileTarget::write`] closes the first.
 ///
 /// # Errors
 ///
-/// Returns [`ConfinementError::Io`] if the symlink check (Windows only), the open, or the write
-/// failed - including the platform's "too many levels of symbolic links" error on Unix when
-/// `path`'s terminal component is a symlink - or if the blocking task itself panicked.
+/// Returns [`ConfinementError::Io`] if the open failed (see [`open_confined_write`]), if the
+/// write failed, or if the blocking task itself panicked.
 ///
 /// # Examples
 ///
@@ -1269,7 +1257,7 @@ pub async fn write_confined_file(path: &Path, content: &[u8]) -> Result<(), Conf
 }
 
 /// The synchronous body of [`write_confined_file`], run inside a single `spawn_blocking` call so
-/// the check-then-write sequence is atomic with respect to the calling future being dropped.
+/// open and write are not separated by a point where the calling future can be dropped.
 fn write_confined_file_blocking(path: &Path, content: &[u8]) -> std::io::Result<()> {
     write_and_flush(open_confined_write(path)?, content)
 }
@@ -1279,40 +1267,33 @@ fn write_and_flush(mut file: File, content: &[u8]) -> io::Result<()> {
     file.flush()
 }
 
-/// Opens `path` for writing, refusing to follow a pre-existing symlink planted at that exact
-/// location.
+/// Creates or truncates the regular file at `path`, never following a link at that last name.
 ///
-/// The same guard [`write_confined_file`] applies, factored out as its own blocking, synchronous
-/// primitive. [`write_confined_file`] stages content in memory and writes it to its *final* path
-/// in one call; a caller that instead needs to stage into a separate `.tmp` path and `rename` it into
-/// place (e.g. `mcp-execution-files`' `write_file_atomic`) cannot reuse that function directly,
-/// since the symlink race it closes is specific to the exact path passed in — here, the `.tmp`
-/// staging path rather than the final one (issue #504). Exposing this primitive lets both crates
-/// share one guard instead of each hand-rolling its own.
+/// The open [`write_confined_file`] uses, for a caller that stages into a file of its own and
+/// renames it into place (e.g. `mcp-execution-files`' `write_file_atomic`, issue #504).
 ///
-/// On Unix, the open that creates or truncates `path` carries `O_NOFOLLOW`, so the kernel rejects
-/// a symlinked terminal component (dangling or not) as part of that same syscall: nothing is
-/// written through a link at the last name. Windows has no
-/// equivalent flag usable together with `create(true).truncate(true)` (see
-/// [`write_confined_file`]'s doc comment for why), so it relies solely on a
-/// [`std::fs::symlink_metadata`] pre-check with no yield point before the open — this narrows but
-/// does not close the window against a symlink planted by a racing process between the two.
+/// What the open reached is judged on the handle, so nothing can be swapped in between, and
+/// anything but a regular file keeps its content:
 ///
-/// A pre-existing regular file is still opened and truncated normally: this only rejects a
-/// symlink at the final path component, not an ordinary overwrite.
+/// - Unix: the open carries `O_NOFOLLOW | O_NONBLOCK` and the type check is an `fstat`, so a FIFO
+///   never blocks, with or without a reader.
+/// - Windows: the open carries `FILE_FLAG_OPEN_REPARSE_POINT`, which reaches a reparse point
+///   itself, and truncates only after the check. A directory, directory symlink or junction is
+///   refused by the open with an access error.
 ///
-/// **Residual gaps, even on Unix**: `O_NOFOLLOW` only guards the *terminal* component. Something
-/// with write access further up the path could swap a parent directory for a symlink after the
-/// caller's confinement check but before this call, and the open would then traverse it;
-/// [`HeldDir::open_write`] does not have this gap. A hardlink planted at `path` (same filesystem)
-/// is not a symlink either, so it is not rejected: the write clobbers whatever the hardlink points
-/// at. See [`write_confined_file`] for the full discussion.
+/// **Residual gaps**: only the *terminal* component is guarded. Something with write access further
+/// up the path could swap a parent directory for a symlink after the caller's confinement check but
+/// before this call, and the open would then traverse it; [`HeldDir::open_write`] does not have
+/// this gap. A hardlink planted at `path` (same filesystem) is a regular file, so the write
+/// clobbers whatever it points at.
 ///
 /// # Errors
 ///
-/// Returns an error if the symlink check (Windows only) or the open failed — including the
-/// platform's "too many levels of symbolic links" error on Unix when `path`'s terminal component
-/// is a symlink.
+/// A refusal for what is at `path` carries a [`RegularFileError`] as the inner error
+/// ([`io::Error::get_ref`]): [`RegularFileError::NotRegularFile`] for a FIFO, socket, device or,
+/// on Windows, a reparse point other than a symlink, and on Windows [`RegularFileError::Link`] for
+/// a file symlink. On Unix a symlink is the platform's "too many levels of symbolic links" error
+/// and a directory `EISDIR`. Any other failure is the error of the open.
 ///
 /// # Examples
 ///
@@ -1326,28 +1307,67 @@ fn write_and_flush(mut file: File, content: &[u8]) -> io::Result<()> {
 /// let mut file = open_confined_write(&path).unwrap();
 /// file.write_all(b"content").unwrap();
 /// ```
-pub fn open_confined_write(path: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(not(unix))]
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(std::io::Error::new(
-            ErrorKind::AlreadyExists,
-            "refusing to write through a pre-existing symlink",
-        ));
-    }
+pub fn open_confined_write(path: &Path) -> io::Result<File> {
+    open_for_write(path)
+}
 
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    // No Windows equivalent: `FILE_FLAG_OPEN_REPARSE_POINT` is documented as unusable together
-    // with `CREATE_ALWAYS` (what `create(true).truncate(true)` maps to), and even where usable it
-    // doesn't reject on open the way `O_NOFOLLOW` does - see this function's doc comment. Windows
-    // relies solely on the `symlink_metadata` pre-check above.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
+#[cfg(unix)]
+fn open_for_write(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
 
-    options.open(path)
+    regular_for_write(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path),
+    )
+}
+
+/// Judges what a write open reached; the open must not block and must not follow the last name.
+#[cfg(unix)]
+fn regular_for_write(opened: io::Result<File>) -> io::Result<File> {
+    match opened {
+        Ok(file) if file.metadata()?.is_file() => Ok(file),
+        Ok(_) => Err(refused_write(RegularFileError::NotRegularFile)),
+        // A socket, or a FIFO without a reader: `ENXIO`, for a socket on macOS `EOPNOTSUPP`.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENXIO | libc::EOPNOTSUPP)) => {
+            Err(refused_write(RegularFileError::NotRegularFile))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn open_for_write(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // No `truncate`: what was opened is judged first.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.file_type().is_symlink() {
+        return Err(refused_write(RegularFileError::Link));
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file() {
+        return Err(refused_write(RegularFileError::NotRegularFile));
+    }
+    file.set_len(0)?;
+    Ok(file)
+}
+
+/// The error of a write open that reached something it does not write.
+fn refused_write(reason: RegularFileError) -> io::Error {
+    let kind = match reason {
+        RegularFileError::Link => ErrorKind::AlreadyExists,
+        _ => ErrorKind::InvalidInput,
+    };
+    io::Error::new(kind, reason)
 }
 
 /// Refusal reasons of [`open_regular_file`]. Messages never name the path.
@@ -1446,13 +1466,16 @@ fn open_no_follow(path: &Path) -> Result<File, RegularFileError> {
 // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself instead of its target; the handle is then
 // judged by its own attributes, so there is no check-then-open window.
 #[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(windows)]
 fn open_no_follow(path: &Path) -> Result<File, RegularFileError> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     // Lets a directory open, so it is reported as `NotRegularFile` instead of an access error.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -2190,9 +2213,34 @@ mod tests {
     async fn write_confined_file_overwrites_existing_regular_file() {
         let base = TempDir::new().unwrap();
         let path = base.path().join("SKILL.md");
-        tokio::fs::write(&path, b"old").await.unwrap();
+        // Longer than the new content, so a missing truncation shows, also on Windows.
+        tokio::fs::write(&path, b"old and longer content")
+            .await
+            .unwrap();
         write_confined_file(&path, b"new").await.unwrap();
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new");
+    }
+
+    /// #934: neither open hands out a socket or a device, and both say why.
+    #[cfg(unix)]
+    #[test]
+    fn write_opens_refuse_a_socket_and_a_device() {
+        let dir = TempDir::new().unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(dir.path().join("sock")).unwrap();
+        let held = HeldDir::follow(dir.path()).unwrap();
+        let dev = HeldDir::follow(Path::new("/dev")).unwrap();
+
+        for outcome in [
+            open_confined_write(&dir.path().join("sock")),
+            held.open_write(&EntryName::new("sock").unwrap()),
+            open_confined_write(Path::new("/dev/null")),
+            dev.open_write(&EntryName::new("null").unwrap()),
+        ] {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error:?}");
+            let reason = error.get_ref().and_then(|inner| inner.downcast_ref());
+            assert_matches!(reason, Some(RegularFileError::NotRegularFile), "{error:?}");
+        }
     }
 
     /// Issue #496: a symlink planted at the confined path after a confinement check (which leaves

@@ -16,7 +16,7 @@ def Unchanged (fs : Fs) : Ino → List (Name × Ino) → Prop
 
 /-- CONF-004, the effect: a successful open changes no entry of any other directory and no other
 entry of the held one, leaves every other existing inode as it was, and opens the inode the name
-leads to afterwards: the one it led to before, or a new one; a regular or a special file. -/
+leads to afterwards: the one it led to before, or a new one; a regular file. -/
 def writeStaysAtName : Prop :=
   ∀ (fs after : Fs) (d ino : Ino) (name : EntryName),
     Unused fs → openWrite fs d name = .ok (ino, after) →
@@ -24,7 +24,7 @@ def writeStaysAtName : Prop :=
     (∀ i, i ≠ d → i < fs.next → after.nodes i = fs.nodes i) ∧
     after.lookup d name.val = some ino ∧
     (fs.lookup d name.val = some ino ∨ (fs.lookup d name.val = none ∧ ino = fs.next)) ∧
-    (after.nodes ino = some .file ∨ after.nodes ino = some .special)
+    after.nodes ino = some .file
 
 /-- CONF-004: a link at the name is refused, whatever else the state holds. -/
 def writeRefusesTerminalLink : Prop :=

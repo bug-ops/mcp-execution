@@ -324,7 +324,7 @@ pub struct SecretBytes;          // MAX_LEN = 65_503, new(Vec<u8>), expose(); re
 pub trait SecretStore: Send + Sync { fn get(..); fn set(..); fn delete(..); } // blocking, by (key, slot, part)
 pub struct SecretStoreError;     // new(cause)
 pub struct MemorySecretStore;    // feature `test-fixtures`
-pub struct SignInStore<S>;       // new(dir, secrets), save, load, remove; with_lock_wait with `test-fixtures`
+pub struct SignInStore<S>;       // new(state_root, secrets), save, load, remove; with_lock_wait with `test-fixtures`
 #[non_exhaustive] pub enum SignInStoreError { Busy, TooLarge { len, max }, Secret(SecretStoreError), ReadBackMismatch, UnsupportedIndex { version }, Index(io::Error) }
 ```
 
@@ -336,10 +336,16 @@ payload and the internal state of SHA-256.
 A `SecretStore` implementation must give back exactly the bytes of the last successful `set`, give `None` for an absent
 part, succeed when it deletes an absent one, and put no secret into its errors. A part is at most 2048 bytes.
 
-Files, in the directory the caller names: `<dir>/<hex>.json` (the index: `version` 1, `state`, `origin`) and
-`<dir>/<hex>.lock` (never deleted), both `0600` on Unix, `<dir>` `0700`. `<hex>` is the 64 hex digits of the key. The
-origin is scheme, host and port; the index never holds userinfo, path or query. `RecordKey`'s `Debug` shows the origin
-and the digest only.
+Files, below the state root the caller names (absolute; `new` touches no file): `<dir>` is `<state root>/sign-in` and
+holds `<dir>/<hex>.json` (the index: `version` 1, `state`, `origin`) and `<dir>/<hex>.lock` (never deleted), both
+`0600` on Unix. `<hex>` is the 64 hex digits of the key. The origin is scheme, host and port; the index never holds
+userinfo, path or query. `RecordKey`'s `Debug` shows the origin and the digest only. The names are unsalted digests
+([[../decisions/ADR-897-sign-in-storage]] section 6).
+
+**Linked directories (#938).** Taking the lock creates the state root and `sign-in` through
+`state_dir::ensure_private_dir_below_blocking`, both `0700` on Unix, so `save` and `remove` refuse a linked state root or
+`sign-in` with `Index` and create nothing below it. The directories above the state root are not examined. Residual:
+`load` reads the index without that check, unless the parts do not match the entry and it takes the lock.
 
 | Operation | Preconditions | Postconditions | Undefined behaviour |
 |---|---|---|---|

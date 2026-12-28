@@ -829,8 +829,8 @@ The state base is `dirs::state_dir()` on Linux, `dirs::data_local_dir()` on macO
 | Item | Preconditions | Postconditions | Undefined behaviour |
 |---|---|---|---|
 | `state_root` | none | An absolute path, or an error: none for the platform, or relative (`HOME` or an XDG variable) | none |
-| `ensure_private_dir`, `_blocking` | none; the async form needs a tokio runtime | The directory exists, `0700` on Unix; a symlink or a non-directory is refused | none |
-| `ensure_private_dir_below`, `_blocking` (#925) | `root` is absolute | `root` first, then each directory down to `dir` (`dir == root` is allowed) is a real directory, `0700` on Unix. A linked root or level is refused before anything below it is created or changed. A `dir` outside `root` or holding `..` is `OutsideRoot` | files already in the directories are not examined |
+| `ensure_private_dir`, `_blocking` | none; the async form needs a tokio runtime | The directory exists, `0700` on Unix; a symlink or a non-directory is refused, also when spelled with a trailing separator or `/.` | none |
+| `ensure_private_dir_below`, `_blocking` (#925) | none; a relative `root` is `NotAbsolute` and creates nothing | `root` first, then each directory down to `dir` (`dir == root` is allowed) is a real directory, `0700` on Unix. A linked root or level is refused before anything below it is created or changed. A `dir` outside `root` or holding `..` is `OutsideRoot` | files already in the directories are not examined |
 | `create_private_file` | the parent exists | A truncated file, `0600` on Unix; a symlink at `path` is refused | a symlinked parent is followed |
 | `open_private_lock_file` | the parent exists | The file exists; it is not truncated. A symlink or another kind of file is refused and a FIFO never blocks. The caller locks it, chooses the wait and never deletes it | deleting it while in use |
 | `replace_private_file` | the parent exists | `path` holds `bytes`, `0600` on Unix, synced before the rename; on an error `path` is unchanged and no temporary file of this call stays | none; the directory is not synced |
@@ -838,8 +838,8 @@ The state base is `dirs::state_dir()` on Linux, `dirs::data_local_dir()` on macO
 | `sync_dir` | `path` is a directory | On Unix its entries are durable; elsewhere it does nothing | none |
 
 A caller that keeps state below the state root uses `ensure_private_dir_below`, so a linked root is refused and not
-only a linked leaf. The sign-in store takes a directory from its caller and no command calls it yet; #898 and #900 must
-create that directory with this function.
+only a linked leaf. The sign-in store does this itself (#938): it takes the state root, and taking a lock creates and
+checks the root and `sign-in` below it (see [[../introspector/spec]]). No command calls the store yet.
 
 ### `path` module (`src/path.rs`)
 
@@ -923,6 +923,8 @@ pub struct InvalidEntryName;
 pub struct HeldDir;      // Debug + Send + Sync, no Clone
 pub struct FileTarget;   // a file to write: held directory and name
 pub struct DirTarget;    // a directory an export publishes: held parent and name
+#[non_exhaustive]
+pub struct PublishError { pub source: std::io::Error, pub child: Option<HeldDir> }
 pub enum EntryKind { Dir, Link, Other }
 pub enum ConfinementError {
     InvalidSegment { segment: String },
@@ -949,7 +951,7 @@ impl HeldDir {                // every method but path() blocks
     pub fn open_write(&self, name: &EntryName) -> io::Result<File>;
     pub fn create_new(&self, name: &EntryName) -> io::Result<File>;
     pub fn rename(&self, from: &EntryName, to: &EntryName) -> io::Result<()>;
-    pub fn publish_dir(&self, child: HeldDir, from: &EntryName, to: &EntryName) -> io::Result<()>;
+    pub fn publish_dir(&self, child: HeldDir, from: &EntryName, to: &EntryName) -> Result<(), PublishError>;
     pub fn hard_link(&self, from: &EntryName, to: &EntryName) -> io::Result<()>;
     pub fn remove_file(&self, name: &EntryName) -> io::Result<()>;
 }
@@ -978,9 +980,9 @@ export cannot be given a file target.
 | `resolve_confined_segment` | none | Creates the base when missing, never the segment, and holds the base only. A linked segment is `SegmentIsSymlink`, another non-directory `NotADirectory`, a bad segment `InvalidSegment` | the entry can change afterwards |
 | `HeldDir::entry` | none | Does not follow the name and never holds the child, not even briefly | |
 | `open_dir`, `obtain_dir` | none | The only calls that hold a child. A link or a gap is `Escape`, a non-directory `NotADirectory`; `obtain_dir` creates a missing one first | |
-| `open_write`, `create_new`, `remove_file`, `hard_link` | none | Act in the held directory, also after it was renamed or a link took its old path (Unix). The last name is never followed. `open_write` creates or truncates; `create_new` fails on any existing entry and gives `0600` on Unix | `open_write` writes through an existing hard link; on Windows the check of the last name and the open are two steps |
+| `open_write`, `create_new`, `remove_file`, `hard_link` | none | Act in the held directory, also after it was renamed or a link took its old path (Unix). The last name is never followed. `open_write` creates or truncates a regular file and refuses anything else without blocking (see "Write opens" below); `create_new` fails on any existing entry and gives `0600` on Unix | `open_write` writes through an existing hard link |
 | `rename` | none | Both names are in this directory. A non-directory source replaces a file or a link itself, never its target. A directory source needs a free name or, on Unix, an empty directory; onto a link it fails | |
-| `publish_dir` | `child` was opened from `self` under `from`; no other handle on or below it | Consumes `child`. Renames nothing and fails unless `from` still names it (same device and inode on Unix; on Windows the handle is closed first and the entry must be a real directory), then as `rename` | an exchange between that check and the rename publishes the exchanged entry, though no file was written outside |
+| `publish_dir` | `child` was opened from `self` under `from`; no other handle on or below it | Consumes `child`. Renames nothing and fails unless `from` still names it (same device and inode on Unix; on Windows the handle is closed first and the entry must be a real directory), then as `rename`. On error nothing was renamed, and `PublishError::child` gives the directory back for a retry unless `from` was found to no longer name it (#933): the same handle on Unix, on Windows one opened again by name, waiting about 50 ms for an access or sharing violation to pass (`None` if it still fails) | an exchange between that check and the rename publishes the exchanged entry, though no file was written outside; on Windows also an exchange while the handle is closed |
 | `path()` | none | For messages, results, reads and best-effort cleanup | writing through it gives up the guarantee |
 | `FileTarget::at`, `DirTarget::at` | the caller trusts the parent path | Follow links in the parent, hold it and take the last component as the name; an empty parent is `.`, a path without a file name is `InvalidInput`. A spelling ending in a separator or `/.` is `InvalidInput` for `FileTarget::at`; `DirTarget::at` accepts it for a directory or a missing entry and returns `NotADirectory` for a file or a link. `path()` returns the given spelling | no confinement |
 | `FileTarget::write` | none | Open and write run in one blocking task, so a dropped future leaves no empty file. A link at the name is `Io` and its target is unchanged | |
@@ -1063,13 +1065,28 @@ copies of this walk; the walk is shared, and what an absent input path means sta
 (see [[../server/spec#6. Output Directory Resolution (`output_dir.rs`)]] and
 [[../skill/spec#8. `resolve_skill_output_path` — Path Confinement]]).
 
-**`write_confined_file` and `open_confined_write` (issues #496, #504)** open a path for callers that did no walk. They
-are check-and-open guards on the last component only: on Unix `O_NOFOLLOW` in the same call that creates or truncates;
-elsewhere a `symlink_metadata` check immediately before the open, which a racing process can pass. A symlinked parent
-directory is followed and a hard link is written through. `write_confined_file` runs both steps in one
-`spawn_blocking`, so a dropped future leaves no 0-byte file; `open_confined_write` is synchronous. A caller that holds
-a `HeldDir` or a `FileTarget` uses those instead. The only workspace caller left of `open_confined_write` is
-`mcp-execution-files`' `build_and_export` path.
+**Write opens (issues #496, #504, #931, #934).** `HeldDir::open_write`, `open_confined_write` and, through them,
+`FileTarget::write` and `write_confined_file` judge the opened handle, never the path. `Ok` is an empty regular file at
+the name. Anything else is refused without blocking and keeps its content.
+
+- Unix: the open carries `O_NOFOLLOW | O_NONBLOCK` and the type check is an `fstat`, so a FIFO never blocks, with or
+  without a reader. A FIFO, socket (`ENXIO` or `EOPNOTSUPP` on open) or device is `NotRegularFile`; a link stays
+  `ELOOP` (or a platform errno) and a directory `EISDIR`.
+- Windows: the open carries `FILE_FLAG_OPEN_REPARSE_POINT` without truncation, and `set_len(0)` follows the check of
+  the handle. A file symlink is `Link`; any other reparse point (which includes cloud placeholder and deduplicated
+  files) is `NotRegularFile`. There are no backup semantics, so a directory, directory symlink or junction is refused by
+  the open itself with an access error, not as `Link`. The Windows runtime behaviour is covered by `cfg(windows)` tests
+  and Windows CI only.
+- A refusal made by these checks is an `io::Error` whose inner error is the `RegularFileError` (`get_ref`):
+  `ErrorKind::AlreadyExists` for `Link`, `ErrorKind::InvalidInput` for `NotRegularFile`.
+- `create_new` is unchanged.
+
+**`write_confined_file` and `open_confined_write`** open a path for callers that did no walk. They guard the last
+component only: a symlinked parent directory is followed and a hard link is written through. `write_confined_file` runs
+open and write in one `spawn_blocking`, so a dropped future leaves no 0-byte file; `open_confined_write` is
+synchronous. A caller that holds a `HeldDir` or a `FileTarget` uses those instead. The only workspace callers of
+`open_confined_write` outside this module are `state_dir::create_private_file` and `mcp-execution-files`'
+`build_and_export` path.
 
 `ConfinementError` is a closed set every caller maps with a **total, 1:1** `From` impl into its
 own error enum (`mcp-server::OutputDirError`, `mcp-skill::OutputPathError`). `WrongTargetKind` is
@@ -1426,7 +1443,8 @@ and byte-preserving of each variant's existing `Display` message.
 | Two concurrent callers resolve the same not-yet-existing segment or intermediate directory (issue #491) | Both succeed; the entry is opened again under the same rules |
 | Creating the segment or an intermediate directory fails with an error other than `AlreadyExists` | `ConfinementError::CreateDir` |
 | A held directory is renamed aside and a link takes its old path, then `open_write`, `create_new`, `rename` or `hard_link` (Unix, #912) | The operation acts in the held directory; nothing behind the link changes |
-| A link at the name opened by `open_write`, `write_confined_file` or `open_confined_write` | Refused on Unix by the open itself (`ELOOP`, or a platform errno); elsewhere by a check before the open, which a racing process can pass |
+| A link at the name opened by `open_write`, `write_confined_file` or `open_confined_write` | Refused by the open itself on Unix (`ELOOP`, or a platform errno); on Windows by a check of the opened handle (`Link`), with nothing created behind a dangling link |
+| A FIFO, socket or device at that name (#934) | `NotRegularFile`, without blocking and without writing anything |
 | An existing regular file at that name | Opened and truncated |
 | The future of `FileTarget::write` or `write_confined_file` is dropped after the write started | No partial or 0-byte file: open and write run inside one `spawn_blocking` |
 | A hard link at the target name to a file outside the confined directory | **Not** defended against on any platform |
@@ -1501,7 +1519,7 @@ digest, so it is Ask First and lands only with a schema bump.
 | `ServerConfig`, `ServerConfigBuilder`, `Transport`, `KeyExchangePolicy` | configuration | Validation runs at construction |
 | `validate_server_config`, `validate_url_scheme`, the `MAX_ARG_*`, `MAX_ENV_*`, `MAX_HEADER_*`, `MAX_URL_LEN` bounds | validation | The bound values are documented limits (`NFR-COM-040`) |
 | `HomeDir`, `HomeDirError`, `ClaudeDir`, `ServersDir`, `SkillsDir`, `expand_home` | directories | One resolution of home, Claude Code, servers and skills directories |
-| `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `EntryName`, `InvalidEntryName`, `HeldDir`, `FileTarget`, `DirTarget`, `EntryKind`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_dir`, `resolve_confined_file`, `resolve_confined_segment`, `resolve_confined_existing`, `write_confined_file` | path confinement | Shared by the other crates. `resolve_confined_path` and `ConfinementTarget` are removed (breaking, #912) |
+| `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `EntryName`, `InvalidEntryName`, `HeldDir`, `PublishError`, `FileTarget`, `DirTarget`, `EntryKind`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_dir`, `resolve_confined_file`, `resolve_confined_segment`, `resolve_confined_existing`, `write_confined_file` | path confinement | Shared by the other crates. `resolve_confined_path` and `ConfinementTarget` are removed (breaking, #912) |
 | `REDACTED_PLACEHOLDER`, `RedactedItems`, `RedactedMapValues`, `RedactedUrl`, `redact_urls_in_text` | redaction | Hand-written `Debug` discipline of the workspace |
 | module `annotations` | tool annotations | `Hint`, `AnnotationTitle`, `ToolAnnotations` (`not_stated()`, no `Default`) |
 | module `cli` | CLI contract types | `OutputFormat`, `LogFormat`, `ExitCode` (values frozen by `NFR-COM-061`), `ServerConnectionString`, `LOG_FORMAT_ENV_VAR` |
@@ -1533,7 +1551,7 @@ or dependency.
 ### `#[non_exhaustive]` and closed sets (`NFR-COM-042`, `NFR-COM-043`)
 
 `#[non_exhaustive]`: `Error`, `SignInReason`, `ResourceKind`, `ServerIdError`, `ServerIdSlugError`, `ToolNameError`, `HomeDirError`,
-`ConfinementError`, `RegularFileError`, `MetadataReadError`, `Transport`, `OutputFormat`, `LogFormat`, `RmcpLogCap`, `ResultTypeOrigin`,
+`ConfinementError`, `PublishError`, `RegularFileError`, `MetadataReadError`, `Transport`, `OutputFormat`, `LogFormat`, `RmcpLogCap`, `ResultTypeOrigin`,
 `ServerMetadata`, `ToolMetadata`, `ParameterMetadata`, `GenerationProvenance`, `ToolDigestEntry`, `ToolAnnotations`.
 Structs built outside the crate have a constructor (`new` with the required fields; `ToolAnnotations::not_stated`).
 

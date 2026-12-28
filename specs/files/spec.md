@@ -135,7 +135,10 @@ the parent, never the target, because the target is renamed. On Windows nobody m
 anything below it during the call.
 
 1. `check_export_bounds()` — file count ≤ `MAX_EXPORT_FILES`, total content
-   bytes ≤ `MAX_EXPORT_BYTES` (CWE-400).
+   bytes ≤ `MAX_EXPORT_BYTES`, and no file more than 64 directories below the
+   target (`MAX_EXPORT_DEPTH`, private; #935) (CWE-400). A violation creates
+   nothing. `build_and_export` measures the depth of its whole batch from
+   `base_path`.
 2. Stage:
    - If `options.confine_to` is set, the check of
      [[#Confinement check (`with_confine_to`)]].
@@ -154,22 +157,7 @@ anything below it during the call.
    `File::sync_all` elsewhere), then on Unix one `File::sync_all` (`F_FULLFSYNC`
    on macOS) on the last written file flushes the drive cache for the whole
    export (#833). Without `options.atomic` nothing is synced.
-4. Publish into the held parent:
-   - If `target` doesn't exist yet: `HeldDir::publish_dir`, which consumes the
-     staging handle and fails unless the staging name is still the directory
-     that was written.
-   - If it does: `options.replace_policy` is checked (see
-     [[#Replace policy]]), then `target` is moved aside to a unique `.{stem}.stale-{pid}-{nanos}-{seq}`
-     sibling with `HeldDir::rename` (a directory rename can't replace a non-empty
-     destination on any supported platform), the staging directory is
-     published under `target`, then the displaced original is removed.
-     If publishing fails, the displaced original is renamed **back** into
-     `target`. If that rollback fails too, the export returns
-     `FilesError::RollbackFailed`, which names the `.stale-*` sibling holding
-     the previous content and carries both I/O errors (#817); a later export
-     of the same target may sweep that sibling. Apart from this error,
-     `target` is missing after a failed or killed export only if the process
-     dies between the two renames (see [[#Non-goals / accepted gaps]]).
+4. Publish into the held parent (see [[#Publish and its retry]]).
 5. On any failure before step 4 completes, the staging `TempDir`'s own
    `Drop` removes the partial tree — `target` is never touched.
 
@@ -177,6 +165,68 @@ This gives **per-call atomicity for a single `export_to_filesystem` call**,
 and (via `FilesBuilder::build_and_export`, see below)
 **per-top-level-group atomicity** for a multi-group batch — not
 whole-batch atomicity across groups.
+
+### Publish and its retry
+
+No lock is taken between exports of one target, in one process or in several
+(#933). The publish step is repeated instead, keeping two things across
+attempts: the held staging directory, and everything moved aside so far. One
+attempt:
+
+1. If something is at the target (a link that leads nowhere does not count),
+   `options.replace_policy` is checked ([[#Replace policy]]) and the target is
+   moved aside to a unique `.{stem}.stale-{pid}-{nanos}-{seq}` sibling with
+   `HeldDir::rename` (a directory rename can't replace a non-empty destination
+   on any supported platform). Nothing moved aside is deleted before the publish
+   has ended, so no tree is removed while the target is absent.
+2. The staging directory is published with `HeldDir::publish_dir`, which gives
+   the held directory back on failure ([[../core/spec]]), so every attempt
+   compares the same directory and an exchanged staging name is never adopted.
+   On success everything moved aside is deleted.
+
+Another attempt follows when the target vanished between the look and the move,
+or when the publish failed with the staging directory given back and either the
+rename found the target occupied (`DirectoryNotEmpty`, `AlreadyExists`; the
+occupant may be gone again by the time of the next look) or something is at the
+target now; on Windows also for raw errors 5 (access denied) and 32 (sharing
+violation) in a look, move or publish, and when the policy check finds that the
+target kept changing. There are at most 20 attempts, with a
+pause of 1 ms doubling to 32 ms (about 0.5 s together). Any other failure, a
+refusal by the policy included, ends the publish.
+
+Only a generated package in a non-empty directory (the sidecar rule of
+[[#Replace policy]]) is taken for another export's work and supersedes what was
+moved aside, under `Always` too: an empty directory, a file or any other
+directory is not. A publish that ends without success, something having been
+moved aside, therefore does this:
+
+- `previous` is the newest package moved aside, or else the oldest entry that is
+  not an empty directory. A later entry that is no package (under `Always`, one
+  put there during this publish) was replaced by nothing and stays in its
+  sibling; a later empty directory and everything older is deleted;
+- target absent or an empty directory: `previous` is renamed back (on Windows
+  the empty directory is removed first) and the error that stopped the publish
+  is returned. If the rename fails, the target is looked at again and these
+  cases apply again; a rename that found the target occupied, or a transient
+  failure, is retried within the same bound even if the target is absent by
+  then;
+- target holds a generated package: another export has superseded this one, so
+  `previous` is deleted and the error is returned. An occupant that is gone by
+  the time it is judged supersedes nothing: the target counts as absent;
+- target holds anything else, or `previous` cannot be moved back: `previous` is
+  kept and the error is `FilesError::RollbackFailed`, which names it (#817).
+  `rollback` is the failed rename or look, or, when the target is taken and no
+  rename was tried, says so. A later export of the same target may sweep that
+  sibling.
+
+So after an error the previous target is in place, or another export's package
+has superseded it, or the error is `RollbackFailed`. Within the bound,
+concurrent exports of one target all succeed and leave no sibling behind; the
+target is the whole package of the publish made last, and a reader can see it
+absent for a moment. Beyond the bound, exports of files that are no generated
+package can end in `RollbackFailed` and leave siblings, since they supersede
+nothing. The Windows handling rests on an assumption that only Windows CI
+exercises.
 
 ### Replace policy
 
@@ -191,8 +241,17 @@ malformed sidecar, fails with `FilesError::NotAGeneratedPackage` and nothing at
 `target` changes. A symlinked `target` is judged by what it points at.
 `ReplacePolicy::check` applies the same rule without writing, for early failure
 and previews. The default, `Always`, keeps the replace-anything behavior for
-library callers and `build_and_export`. The check precedes the first rename and
-is not atomic with it.
+library callers and `build_and_export`. The check precedes the move and is not
+atomic with it.
+
+Other exports may rename `target` while `check` reads it by path. A refusal
+therefore stands only after 3 refused looks in a row, 5 ms apart, each with the
+same device and inode at `target` before and after (Windows has no such
+identity in stable `std`, so only the count applies). A `target` that was
+exchanged or vanished during a look is looked at again, up to 20 looks in all,
+after which `check` returns `FilesError::IoError` of the kind `ResourceBusy` and
+a publish takes it as contention. A missing sidecar in an unchanged
+directory is a refused look. A genuine refusal takes about 10 ms.
 
 ### Stale-artifact sweep
 
@@ -241,15 +300,11 @@ land on whatever that symlink points to instead of inside the staging
 directory (issue #504). The temp file is instead opened via
 `mcp_execution_core::open_confined_write` (see
 [[../core/spec#`confinement` module (`src/confinement.rs`)]]).
-On Unix, the open carries `O_NOFOLLOW`, so the kernel rejects a symlinked
-terminal path component as part of the same syscall that creates/truncates
-the file. Non-Unix platforms have no equivalent flag combinable with
-`create(true).truncate(true)`, so the guard falls back to a
-`std::fs::symlink_metadata` pre-check with no yield point before the open —
-narrowing but not closing the race against a symlink planted by a racing
-process between the check and the open. A pre-existing *regular* file at
-the temp path is still opened and truncated normally; only a symlink at
-that exact path is rejected.
+The opened handle is judged, not the path, so nothing can be swapped in between:
+only a regular file is truncated, and a symlink, FIFO, socket or device at the
+temp path is refused without blocking (#931, #934; the exact errors are in
+[[../core/spec#`confinement` module (`src/confinement.rs`)]]). A pre-existing
+regular file at the temp path is opened and truncated normally.
 
 Staged files are not opened this way: they are opened through the held staging
 directory (step 3 above). `touch_dir` sets the modification time with
@@ -258,11 +313,6 @@ directory (step 3 above). `touch_dir` sets the modification time with
 
 ### Non-goals / accepted gaps
 
-- On non-Unix platforms, the symlink guard on these opens is a check-then-open, not an atomic kernel-level
-  rejection — there is no `O_NOFOLLOW` equivalent combinable with
-  `create`+`truncate`. A symlink planted by a racing process in the gap
-  between the `symlink_metadata` check and the open is not caught. Unix
-  closes this entirely via `O_NOFOLLOW`.
 - The stale-artifact sweep, the removal of staging and displaced directories and
   `ReplacePolicy::check` work by path, not through the held parent. If the parent
   directory or an ancestor of it is exchanged for a link during the call, they act
@@ -270,13 +320,11 @@ directory (step 3 above). `touch_dir` sets the modification time with
   be swept, the staging directory can be made and removed there, the replaced
   directory is removed by path, and the policy can judge another directory than
   the one displaced. No exported file is written outside the held parent.
-- Concurrent exports of the **same** target from different processes are not
-  locked against each other. One can fail (`ENOENT`, `ENOTEMPTY`,
-  `NotAGeneratedPackage` or `RollbackFailed`), and a successful one can be
-  overwritten by the other. The age gate of the sweep keeps each export's own
-  staging and rollback directories from the other. `mcp-server` serializes only
-  its own calls ([[../server/spec#5. Per-Resource Locking]]).
-- A process killed **between** `swap_into_place`'s two renames leaves
+- Concurrent exports of the **same** target are not locked against each other
+  ([[#Publish and its retry]]): one can be overwritten by another, and contention
+  that outlasts the retry bound fails an export. `mcp-server` serializes its own
+  calls ([[../server/spec#5. Per-Resource Locking]]).
+- A process killed **between** the two renames of a publish leaves
   `target` transiently absent, with the previous export sitting at a
   `.stale-*` sibling until a later export's sweep reclaims it — accepted as
   a louder failure mode (a visibly missing directory) than the silent
@@ -323,7 +371,7 @@ pub enum FilesError {
     PathNotAbsolute { path },
     InvalidPathComponent { path },
     IoError { path, source: std::io::Error }, // every I/O failure of an export (#816)
-    RollbackFailed { path, displaced, source: std::io::Error, rollback: std::io::Error }, // #817
+    RollbackFailed { path, displaced, source: std::io::Error, rollback: std::io::Error }, // #817; target missing or taken
     NotAGeneratedPackage { path }, // #789, ReplacePolicy::GeneratedPackageOnly
     HomeDirectory { source: HomeDirError },   // #657: base_path ~ expansion failed
     ResourceLimitExceeded { resource: FilesResourceKind, actual, limit }, // is_resource_limit_exceeded()
@@ -333,6 +381,7 @@ pub enum FilesError {
 pub enum FilesResourceKind {
     ExportFileCount,
     ExportTotalSize,
+    ExportDepth, // #935: more than 64 directories below the target
 }
 ```
 `FilesResourceKind` (`types::FilesResourceKind`, re-exported at crate root) closes what was a

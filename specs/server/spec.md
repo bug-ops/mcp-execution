@@ -492,7 +492,8 @@ not an exact `---` line or any other `---` in the block
 (`AmbiguousFrontmatterDelimiter`), and a top-level frontmatter key that changes
 what a host may do, a merge key or a key that cannot be compared as text
 (`RestrictedFrontmatterKey`). An `output_path` of more than 16 components or 512 bytes is `invalid_params`
-(`OutputPathError::TooLong`, [[../skill/spec]] §8), refused before anything is created. Argument placeholders and `@` mentions are
+(`OutputPathError::TooLong`, [[../skill/spec]] §8), refused before anything is created. So is one spelled as a
+directory, ending in a separator or `/.` (`OutputPathError::InvalidPath`, #939). Argument placeholders and `@` mentions are
 accepted: a saved skill may contain host references written by its author, and
 they keep their host meaning. Rejects overwriting an existing
 file unless `overwrite: true`. Observes cancellation at two checkpoints
@@ -511,7 +512,10 @@ linear-time on pathological input.
 
 The write itself goes through `FileTarget::write` (#496, #912): `resolve_skill_output_path` returns the held directory
 and the name, the existence check for `overwrite` is `HeldDir::entry` (which does not follow a link), and the file is
-opened in that directory with `O_NOFOLLOW` on Unix. A link at the name is refused, and exchanging
+opened in that directory without following a link at its name. Only a regular file is written (#934, #931): a link
+or anything else at the name is refused without blocking, its content unchanged. A FIFO, socket or device already
+there is `invalid_params` (file already exists) without `overwrite`, and `internal_error` with it; one put there
+after the check is `internal_error`. Exchanging
 `~/.claude/skills/{server_id}/` for a link after the check does not redirect the write. A hard link at the name is
 written through; see [[../core/spec#`confinement` module (`src/confinement.rs`)]] for the full guarantee and its
 residuals. The reported path is taken before the write consumes the target.
@@ -590,9 +594,10 @@ drops it under the map lock and removes the entry only when no other call holds
 one. Removing an entry that a waiting call still holds would give a later call a
 fresh lock and let it export beside that one.
 
-Limit: the lock is per process. Two processes exporting one target (two servers,
-or a server and CLI `generate`) are not serialized and one of them can fail; see
-[[../files/spec#Non-goals / accepted gaps]].
+The lock is per process. Two processes exporting one target (two servers, or a server and CLI `generate`) are not
+serialized: the export retries its publish step a bounded number of times instead (#933,
+[[../files/spec]]). Within that bound every call succeeds and the target is the complete package of the last publish.
+See [[../files/spec#Non-goals / accepted gaps]] for what remains.
 
 Introspection takes no lock (#611): `Introspector` is a unit struct and `discover_server` takes `&self`, so
 `discover_with_cancellation` builds a local `Introspector::new()` per call. Concurrent `introspect_server` calls for the

@@ -250,7 +250,8 @@ impl FilesBuilder {
     /// - Home directory cannot be determined (when using `~`)
     /// - The batch's file count or total byte size exceeds
     ///   [`crate::filesystem::MAX_EXPORT_FILES`] /
-    ///   [`crate::filesystem::MAX_EXPORT_BYTES`]
+    ///   [`crate::filesystem::MAX_EXPORT_BYTES`], or a file lies more than 64 directories below
+    ///   `base_path` ([`FilesError::ResourceLimitExceeded`])
     /// - `base_path` cannot be created
     /// - I/O operations fail (permissions, disk space, etc.)
     ///

@@ -51,6 +51,8 @@ inductive Errno where
   | isdir
   | loop
   | exist
+  /-- Not an `errno`: the opened file is no regular file. -/
+  | notRegular
   deriving DecidableEq, Repr
 
 /-- The directory a resolution stands in: `stack` lists name and inode, deepest first. -/

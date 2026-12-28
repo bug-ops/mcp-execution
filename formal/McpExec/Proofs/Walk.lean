@@ -130,7 +130,7 @@ theorem obtain_run (adv : Adversary) (d : Ino) (name : Name) (w : World) :
           cases second with
           | error e => rfl
           | ok found => cases found <;> rfl
-        | noent | notdir | isdir | loop => rfl
+        | noent | notdir | isdir | loop | notRegular => rfl
 
 /-! The log of a walk only grows. -/
 
@@ -411,7 +411,7 @@ theorem keeps_obtain {w : World} {names : List Name} {d : Ino} {name : Name}
       | error errno =>
         cases errno with
         | exist => exact retried
-        | noent | notdir | isdir | loop => exact failed
+        | noent | notdir | isdir | loop | notRegular => exact failed
 
 /-! The held chain. -/
 

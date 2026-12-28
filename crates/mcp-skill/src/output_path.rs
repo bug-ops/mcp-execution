@@ -59,7 +59,8 @@ pub enum OutputPathError {
         path: String,
     },
 
-    /// The caller-supplied `output_path` has no file name component.
+    /// The caller-supplied `output_path` has no file name component, or is spelled as a
+    /// directory (it ends in a separator or `/.`).
     #[error("output_path is not a valid file path: {path}")]
     InvalidPath {
         /// Sanitized display form of the rejected path.
@@ -196,6 +197,16 @@ fn check_size(path: &Path) -> Result<(), OutputPathError> {
     Ok(())
 }
 
+/// The file name `path` is spelled to end in. [`Path::file_name`] alone drops a trailing
+/// separator or `/.`, which asks for a directory, so `notes/` would be written as a file (#939).
+fn spelled_file_name(path: &Path) -> Option<&OsStr> {
+    path.file_name().filter(|name| {
+        path.as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+    })
+}
+
 /// Resolves a `save_skill` output path, confining it to `base_dir/server_id`.
 ///
 /// `server_id` is a [`ServerSlug`], so the slug rule is enforced by the type rather than here.
@@ -206,7 +217,8 @@ fn check_size(path: &Path) -> Result<(), OutputPathError> {
 /// any. `output_path`, when supplied, is treated as *relative* to `base_dir/server_id`: an
 /// absolute path, a path containing a `..` component, or a path with no file name is rejected by
 /// `relative_target` before any filesystem work happens. So is one of more than 16 components,
-/// file name included, or more than 512 bytes. `None` resolves to the default
+/// file name included, or more than 512 bytes, and one spelled as a directory, ending in a
+/// separator or `/.`. `None` resolves to the default
 /// `SKILL.md`. Confining to `base_dir/server_id` (rather than just `base_dir`) matches the
 /// documented `save_skill` contract, in the sense that both the default path and every accepted
 /// `output_path` land under `server_id`'s own directory.
@@ -228,7 +240,7 @@ fn check_size(path: &Path) -> Result<(), OutputPathError> {
 ///
 /// # Errors
 ///
-/// Returns [`OutputPathError`] if `output_path` is absolute, contains a `..` component, contains a literal `~` component, has no file name or is too long,
+/// Returns [`OutputPathError`] if `output_path` is absolute, contains a `..` component, contains a literal `~` component, has no file name, is spelled as a directory or is too long,
 /// if the resolved path escapes `base_dir` (including via a symlink at `server_id` itself or any
 /// deeper component), if a required directory could not be created, or if a path component that
 /// must be a directory (or must hold the output file) already exists as the wrong kind of entry.
@@ -256,8 +268,7 @@ pub async fn resolve_skill_output_path(
 ) -> Result<FileTarget, OutputPathError> {
     let relative = relative_target(output_path)?;
     check_size(&relative)?;
-    let name = relative
-        .file_name()
+    let name = spelled_file_name(&relative)
         .and_then(|name| EntryName::new(name).ok())
         .ok_or_else(|| OutputPathError::InvalidPath {
             path: sanitize_path_for_error(&relative),

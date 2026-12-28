@@ -68,24 +68,21 @@ private theorem openWrite_cases {fs after : Fs} {d ino : Ino} {name : EntryName}
   · cases opened
   · cases opened
 
-/-- A new file is a regular file, an old one is neither a link nor a directory. -/
+/-- A successful open ends in a regular file. -/
 private theorem openedKind (fs after : Fs) (d ino : Ino) (name : EntryName)
     (run : openWrite fs d name = .ok (ino, after)) :
-    after.nodes ino = some .file ∨ after.nodes ino = some .special := by
+    after.nodes ino = some .file := by
   unfold openWrite at run
   split at run
   · split at run
-    · cases run; left; simp [Fs.create, Fs.set]
+    · cases run; simp [Fs.create, Fs.set]
     · split at run <;> first | (cases run; done) | skip
-      rename_i n h2 h3 h1
+      rename_i isFile
       cases run
-      cases n with
-      | file => exact Or.inl h1
-      | special => exact Or.inr h1
-      | symlink t => exact absurd rfl (h2 t)
-      | dir e => exact absurd rfl (h3 e)
+      exact isFile
   · cases run
   · cases run
+
 /-- CONF-004: the open touches nothing but the name. -/
 theorem writeStaysAtName : McpExec.Spec.writeStaysAtName := by
   intro fs after d ino name unused opened
