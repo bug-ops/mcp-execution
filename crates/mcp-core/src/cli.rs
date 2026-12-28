@@ -611,8 +611,13 @@ macro_rules! rmcp_log_cap_targets {
 /// combined subscriber.
 ///
 /// Both variants also cap the HTTP client transport,
-/// `rmcp::transport::streamable_http_client`, at `error`. Only a directive naming that target
-/// lifts this; one for a parent module does not.
+/// `rmcp::transport::streamable_http_client`, at `error`, and switch off
+/// `rmcp::transport::common::reqwest::streamable_http_client`, which logs the content type of a
+/// response as the peer wrote it (#909). Only a directive naming such a target lifts this; one for
+/// a parent module does not.
+///
+/// Both variants cap `rmcp::service` at `error` too: it logs the server's whole handshake answer at
+/// `info` and the method of an unknown server request at `warn`, both unbounded (#909).
 ///
 /// The type carries no `tracing` types, so `mcp-execution-core` stays free of that dependency.
 /// It is workspace-internal and not part of the documented 1.0 API.
@@ -637,6 +642,11 @@ pub enum RmcpLogCap {
 impl RmcpLogCap {
     /// Applied by both variants on top of [`directive`](Self::directive).
     const HTTP_CLIENT_DIRECTIVE: &'static str = "rmcp::transport::streamable_http_client=error";
+    /// Also applied by both variants.
+    const REQWEST_CLIENT_DIRECTIVE: &'static str =
+        "rmcp::transport::common::reqwest::streamable_http_client=off";
+    /// Also applied by both variants.
+    const SERVICE_DIRECTIVE: &'static str = "rmcp::service=error";
 
     /// The `tracing` filter directive that applies this cap, always a valid directive.
     ///
@@ -659,8 +669,9 @@ impl RmcpLogCap {
     /// filter, given in `base_filter` as comma-separated `tracing` directives.
     ///
     /// The result enables every target at `trace`, so only `rmcp` is restricted, caps the HTTP
-    /// client transport at `error`, and repeats the `rmcp::` target directives of `base_filter`
-    /// so that they stay exempt from the cap.
+    /// client transport and `rmcp::service` at `error`, switches off the `reqwest` module of the
+    /// transport, and repeats the `rmcp::` target directives of `base_filter` so that they stay
+    /// exempt from the cap.
     /// Directives with a span or field part are not repeated.
     ///
     /// # Examples
@@ -670,7 +681,9 @@ impl RmcpLogCap {
     ///
     /// assert_eq!(
     ///     RmcpLogCap::Info.cap_filter_directives("debug,rmcp::transport=debug"),
-    ///     "trace,rmcp=info,rmcp::transport::streamable_http_client=error,rmcp::transport=debug"
+    ///     "trace,rmcp=info,rmcp::transport::streamable_http_client=error,\
+    ///      rmcp::transport::common::reqwest::streamable_http_client=off,rmcp::service=error,\
+    ///      rmcp::transport=debug"
     /// );
     /// ```
     #[must_use]
@@ -679,11 +692,17 @@ impl RmcpLogCap {
             directive.starts_with("rmcp::") && !directive.contains(['[', ']', '{', '}'])
         });
         // A repeated directive for the same target replaces the earlier one.
-        ["trace", self.directive(), Self::HTTP_CLIENT_DIRECTIVE]
-            .into_iter()
-            .chain(exempt)
-            .collect::<Vec<_>>()
-            .join(",")
+        [
+            "trace",
+            self.directive(),
+            Self::HTTP_CLIENT_DIRECTIVE,
+            Self::REQWEST_CLIENT_DIRECTIVE,
+            Self::SERVICE_DIRECTIVE,
+        ]
+        .into_iter()
+        .chain(exempt)
+        .collect::<Vec<_>>()
+        .join(",")
     }
 }
 
@@ -827,35 +846,54 @@ mod tests {
 
     #[test]
     fn cap_filter_directives_repeat_only_plain_rmcp_submodule_directives() {
+        const CAP: &str = "trace,rmcp=warn,rmcp::transport::streamable_http_client=error,\
+                           rmcp::transport::common::reqwest::streamable_http_client=off,\
+                           rmcp::service=error";
         let cases = [
-            (
-                "",
-                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error",
-            ),
-            (
-                "error",
-                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error",
-            ),
-            (
-                "rmcp=debug,rmcpx::a=trace,other::rmcp::b=trace",
-                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error",
-            ),
-            (
-                "rmcp::a[span]=debug,rmcp::b[{field}]=debug",
-                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error",
-            ),
+            ("", ""),
+            ("error", ""),
+            ("rmcp=debug,rmcpx::a=trace,other::rmcp::b=trace", ""),
+            ("rmcp::a[span]=debug,rmcp::b[{field}]=debug", ""),
             (
                 "rmcp::transport=debug,info,rmcp::service=off",
-                "trace,rmcp=warn,rmcp::transport::streamable_http_client=error,rmcp::transport=debug,rmcp::service=off",
+                ",rmcp::transport=debug,rmcp::service=off",
             ),
         ];
 
-        for (base, expected) in cases {
+        for (base, exempt) in cases {
             assert_eq!(
                 RmcpLogCap::Warn.cap_filter_directives(base),
-                expected,
+                format!("{CAP}{exempt}"),
                 "{base}"
             );
+        }
+    }
+
+    #[test]
+    fn the_service_layer_logs_only_errors_unless_a_directive_names_it() {
+        use tracing_subscriber::filter::Targets;
+
+        for cap in [RmcpLogCap::Info, RmcpLogCap::Warn] {
+            for (base, lifted) in [
+                ("debug", false),
+                ("rmcp=trace", false),
+                ("rmcp::service=info", true),
+            ] {
+                let filter: Targets = cap.cap_filter_directives(base).parse().unwrap();
+                for target in ["rmcp::service", "rmcp::service::client"] {
+                    assert!(
+                        filter.would_enable(target, &tracing::Level::ERROR),
+                        "{base}"
+                    );
+                    for level in [tracing::Level::WARN, tracing::Level::INFO] {
+                        assert_eq!(
+                            filter.would_enable(target, &level),
+                            lifted,
+                            "{cap:?} {base} {target} {level}"
+                        );
+                    }
+                }
+            }
         }
     }
 

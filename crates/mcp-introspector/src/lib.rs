@@ -92,6 +92,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::async_rw::{JsonRpcMessageCodec, JsonRpcMessageCodecError};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde::{Deserialize, Serialize};
+use session::close_client;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
@@ -753,7 +754,8 @@ impl Introspector {
                 discover_via_stdio_process(&server_id, command, config, skills).await?
             }
             Transport::Http { .. } | Transport::Sse { .. } => {
-                discover_via_http(&server_id, config, skills).await?
+                // Boxed: inline it makes every caller's future large.
+                Box::pin(discover_via_http(&server_id, config, skills)).await?
             }
             _ => return Err(Error::InvalidArgument("unsupported transport".to_string())),
         };
@@ -1305,10 +1307,10 @@ async fn discover_via_http(
     config: &ServerConfig,
     skills: SkillsQuery,
 ) -> Result<DiscoveryResult> {
-    let client = connect_http_client(server_id, config).await?;
-    list_discovery(server_id, config, &client, skills)
-        .await
-        .map_err(|error| SignInGate::new(server_id, config).explain_request(error))
+    let mut client = connect_http_client(server_id, config).await?;
+    let listed = list_discovery(server_id, config, &client, skills).await;
+    close_client(server_id, &mut client).await;
+    listed.map_err(|error| SignInGate::new(server_id, config).explain_request(error))
 }
 
 /// Connects an rmcp client over Streamable HTTP, bounded by the connect timeout.
@@ -1367,7 +1369,8 @@ pub(crate) async fn connect_http_client(
             server: server_id.clone(),
             source,
         })?;
-    let client = CheckedHttpClient::new(client);
+    let gate = SignInGate::new(server_id, config);
+    let client = CheckedHttpClient::new(client).resending(&gate, config);
     let refusals = client.refusals();
     let transport = StreamableHttpClientTransport::with_client(
         client,
@@ -1378,14 +1381,12 @@ pub(crate) async fn connect_http_client(
             .max_error_response_size(HTTP_MAX_ERROR_RESPONSE_SIZE),
     );
 
-    // The client built here is dropped by the discovery caller once listing finishes, which
-    // triggers `WorkerTransport`'s drop guard, cancelling the worker task; a cancelled worker
-    // cannot itself issue a session-DELETE request, so no explicit disconnect happens on this path —
-    // the server-side session simply expires on its own timeout instead.
+    // The caller closes the client, which lets the worker delete the session; a dropped client
+    // is only cancelled, and the session then expires on the server (#907).
     let handshake = async { ().serve(transport).await.map_err(WithHttpCauses::from) };
     connect_bounded(server_id, config, handshake)
         .await
-        .map_err(|error| SignInGate::new(server_id, config).explain_handshake(error, &refusals))
+        .map_err(|error| gate.explain_handshake(error, &refusals))
 }
 
 /// Whether the caller sets an `Authorization` header.

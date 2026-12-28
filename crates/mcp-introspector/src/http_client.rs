@@ -9,17 +9,19 @@
 
 mod challenge;
 mod key_exchange;
+mod resend;
 mod server_text;
 mod sign_in;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use http::{HeaderName, HeaderValue};
 use mcp_execution_core::untrusted::{MAX_UNTRUSTED_FIELD_LEN, sanitize_untrusted_text};
-use mcp_execution_core::{KeyExchangePolicy, ServerId, redact_urls_in_text};
+use mcp_execution_core::{KeyExchangePolicy, ServerConfig, ServerId, redact_urls_in_text};
 use rmcp::model::{ClientJsonRpcMessage, ErrorCode, RequestId, ServerJsonRpcMessage};
 use rmcp::service::{ClientInitializeError, ServiceError};
 use rmcp::transport::DynamicTransportError;
@@ -38,11 +40,15 @@ use serde::Deserializer as _;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 
 use key_exchange::ClassicalNotice;
+use resend::Resend;
 use server_text::RequestSecrets;
 pub use sign_in::{Refusals, SignInGate};
 
 /// Most redirects followed for one request.
 const MAX_REDIRECTS: usize = 10;
+
+/// The longest a session deletion may take, below the grace of a closing session.
+const DELETE_BOUND: Duration = Duration::from_secs(1);
 
 /// Why a client could not be built.
 type BuildError = Box<dyn std::error::Error + Send + Sync>;
@@ -371,12 +377,14 @@ fn request_id(message: &ClientJsonRpcMessage) -> Option<RequestId> {
 }
 
 /// `reqwest::Client` with every SSE stream checked for replies that do not decode, every
-/// failure and error reply cleared of what may repeat a secret of its request, and a refusal of
-/// a message noted.
+/// failure and error reply cleared of what may repeat a secret of its request, a refusal of
+/// a message noted, and the deletion of a session never reported as a failure.
 #[derive(Debug, Clone)]
 pub struct CheckedHttpClient {
     client: reqwest::Client,
     refusals: Refusals,
+    /// How long a refused message may be sent again; `None` when it never is.
+    resend_bound: Option<Duration>,
 }
 
 impl CheckedHttpClient {
@@ -385,7 +393,16 @@ impl CheckedHttpClient {
         Self {
             client,
             refusals: Refusals::default(),
+            resend_bound: None,
         }
+    }
+
+    /// Lets a refused message of the handshake or the listing be sent once more, to find a
+    /// challenge on a later header line, when `gate` of the connection of `config` is open.
+    #[must_use]
+    pub fn resending(mut self, gate: &SignInGate, config: &ServerConfig) -> Self {
+        self.resend_bound = resend::bound(gate, config);
+        self
     }
 
     /// Where the refusals of this client and of its clones are noted.
@@ -393,15 +410,70 @@ impl CheckedHttpClient {
         self.refusals.clone()
     }
 
-    fn checked_post(
+    /// Awaits `send`, sends a message whose refusal may be hidden once more, and clears and
+    /// notes what comes of it.
+    async fn checked(
         &self,
-        result: Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>>,
+        send: impl Future<
+            Output = Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>>,
+        >,
+        resend: Option<Resend>,
         request: Option<RequestId>,
         secrets: RequestSecrets,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+        let mut result = send.await;
+        if let Some(resend) = resend
+            && result.as_ref().is_err_and(resend::may_hide_a_refusal)
+            && let Some(refusal) = resend.send(self).await
+        {
+            result = Err(refusal);
+        }
         let result = checked_post(result, request, secrets);
         self.refusals.note(&result);
         result
+    }
+
+    fn resend_of(
+        &self,
+        uri: &Arc<str>,
+        message: &ClientJsonRpcMessage,
+        session_id: Option<&str>,
+        auth_header: Option<&str>,
+        custom_headers: &HashMap<HeaderName, HeaderValue>,
+    ) -> Option<Resend> {
+        Resend::new(
+            &self.client,
+            self.resend_bound?,
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+        )
+    }
+
+    /// Deletes a session within [`DELETE_BOUND`]. The server expires a session on its own, so
+    /// a failure is nothing to report, and neither the session id nor the URL is logged.
+    async fn delete_quietly(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) {
+        let secrets =
+            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
+        let deletion = self
+            .client
+            .delete_session(uri, session_id, auth_header, custom_headers);
+        match tokio::time::timeout(DELETE_BOUND, deletion).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let error = secrets.clean(error);
+                tracing::debug!(%error, "the server did not delete the session");
+            }
+            Err(_elapsed) => tracing::debug!("the server did not delete the session in time"),
+        }
     }
 }
 
@@ -419,11 +491,17 @@ impl StreamableHttpClient for CheckedHttpClient {
         let secrets =
             RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
-        let result = self
+        let resend = self.resend_of(
+            &uri,
+            &message,
+            session_id.as_deref(),
+            auth_header.as_deref(),
+            &custom_headers,
+        );
+        let send = self
             .client
-            .post_message(uri, message, session_id, auth_header, custom_headers)
-            .await;
-        self.checked_post(result, request, secrets)
+            .post_message(uri, message, session_id, auth_header, custom_headers);
+        self.checked(send, resend, request, secrets).await
     }
 
     async fn post_message_with_max_sse_event_size(
@@ -438,18 +516,22 @@ impl StreamableHttpClient for CheckedHttpClient {
         let secrets =
             RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
-        let result = self
-            .client
-            .post_message_with_max_sse_event_size(
-                uri,
-                message,
-                session_id,
-                auth_header,
-                custom_headers,
-                max_sse_event_size,
-            )
-            .await;
-        self.checked_post(result, request, secrets)
+        let resend = self.resend_of(
+            &uri,
+            &message,
+            session_id.as_deref(),
+            auth_header.as_deref(),
+            &custom_headers,
+        );
+        let send = self.client.post_message_with_max_sse_event_size(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            max_sse_event_size,
+        );
+        self.checked(send, resend, request, secrets).await
     }
 
     async fn post_message_with_response_limits(
@@ -464,18 +546,22 @@ impl StreamableHttpClient for CheckedHttpClient {
         let secrets =
             RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
         let request = request_id(&message);
-        let result = self
-            .client
-            .post_message_with_response_limits(
-                uri,
-                message,
-                session_id,
-                auth_header,
-                custom_headers,
-                limits,
-            )
-            .await;
-        self.checked_post(result, request, secrets)
+        let resend = self.resend_of(
+            &uri,
+            &message,
+            session_id.as_deref(),
+            auth_header.as_deref(),
+            &custom_headers,
+        );
+        let send = self.client.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            limits,
+        );
+        self.checked(send, resend, request, secrets).await
     }
 
     async fn delete_session(
@@ -485,12 +571,9 @@ impl StreamableHttpClient for CheckedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
-        let secrets =
-            RequestSecrets::new(&self.client, &uri, auth_header.as_deref(), &custom_headers);
-        self.client
-            .delete_session(uri, session_id, auth_header, custom_headers)
-            .await
-            .map_err(|error| secrets.clean(error))
+        self.delete_quietly(uri, session_id, auth_header, custom_headers)
+            .await;
+        Ok(())
     }
 
     async fn get_stream(

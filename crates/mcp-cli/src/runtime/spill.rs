@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use mcp_execution_core::state_dir::create_private_file;
 
-use super::dirs::{PrunePolicy, RuntimeDirs, create_private_file, ensure_private_dir, prune_dir};
+use super::dirs::{PrunePolicy, RuntimeDirs, ensure_private_dir, prune_dir};
 
 /// Largest number of bytes stored in one spill file.
 pub const MAX_SPILL_FILE_BYTES: usize = 8 * 1024 * 1024;

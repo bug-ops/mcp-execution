@@ -5,8 +5,11 @@ use super::entry::{McpServerEntry, McpTransport};
 use super::expand::next_reference;
 use super::origin::written_origin;
 use super::source::{ProjectFile, parse_json, read_project_file};
-use crate::runtime::dirs::{RuntimeDirs, ensure_private_dir_blocking};
+use crate::runtime::dirs::RuntimeDirs;
 use anyhow::{Context, Result};
+use mcp_execution_core::state_dir::{
+    ensure_private_dir_blocking, open_private_lock_file, replace_private_file,
+};
 use mcp_execution_core::{
     argument_credentials, env_credentials, lower_hex, url_credentials, url_userinfo,
 };
@@ -16,7 +19,6 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -143,10 +145,7 @@ impl ApprovalStore {
         ensure_private_dir_blocking(&self.root)?;
         let path = self.path();
         let lock_path = path.with_added_extension("lock");
-        let lock = private_file_options()
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
+        let lock = open_private_lock_file(&lock_path)
             .with_context(|| format!("cannot open {}", lock_path.display()))?;
         lock.lock()
             .with_context(|| format!("cannot lock {}", lock_path.display()))?;
@@ -160,20 +159,8 @@ impl ApprovalStore {
             .insert(name.to_string(), digest);
         let bytes = serde_json::to_vec_pretty(&records)?;
 
-        let temp = path.with_added_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-        let written = private_file_options()
-            .create_new(true)
-            .open(&temp)
-            .and_then(|mut file| {
-                file.write_all(&bytes)?;
-                file.sync_all()
-            })
-            .and_then(|()| fs::rename(&temp, &path));
-        if written.is_err() {
-            // The write error is the one to report.
-            let _ = fs::remove_file(&temp);
-        }
-        written.with_context(|| format!("cannot write {}", path.display()))
+        replace_private_file(&path, &bytes)
+            .with_context(|| format!("cannot write {}", path.display()))
     }
 
     fn load(&self) -> Result<Records> {
@@ -195,17 +182,6 @@ impl ApprovalStore {
             }
         }
     }
-}
-
-fn private_file_options() -> fs::OpenOptions {
-    let mut options = fs::OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options
 }
 
 /// The physical form of `path`, also when its last components do not exist yet.

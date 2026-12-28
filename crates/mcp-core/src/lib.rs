@@ -50,6 +50,8 @@ pub mod cli;
 pub mod helper_protocol;
 pub mod metadata;
 pub mod provenance;
+#[doc(hidden)]
+pub mod state_dir;
 pub mod untrusted;
 
 #[doc(hidden)]

@@ -13,12 +13,13 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use mcp_execution_core::state_dir::create_private_file;
 use mcp_execution_core::untrusted::sanitize_untrusted_text;
 use serde::Serialize;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
-use super::dirs::{RunId, RuntimeDirs, create_private_file, ensure_private_dir};
+use super::dirs::{RunId, RuntimeDirs, ensure_private_dir};
 use super::exec::ProcessTree;
 use super::path_lookup::find_on_path;
 

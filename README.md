@@ -281,12 +281,12 @@ import { listIssues } from 'mcp:github';
 # Save after a successful run: ~/.claude/skills/github/scripts/open-issues.ts
 mcp-execution-cli run ~/scripts/open-issues.mts --save open-issues
 
-# List saved scripts by signature (no bodies), then check them against the live tool list
+# List saved scripts by signature (no bodies), then check them against the metadata recorded at generation
 mcp-execution-cli scripts list --server github
 mcp-execution-cli scripts check --server github
 ```
 
-`scripts check` exits 5 when a saved script references a tool the server no longer has or is invalid (its name, its header or the file itself; `--format json` gives each one a `reason` of `invalid_name`, `invalid_header` or `unreadable`), and changes nothing. `generate` and `skill` never touch the `scripts/` directory, and no command runs a saved script on its own. A skill holds at most 50 scripts of up to 64 KiB each.
+`scripts check` exits 5 when a saved script references a tool missing from the metadata recorded at generation or is invalid (its name, its header or the file itself; `--format json` gives each one a `reason` of `invalid_name`, `invalid_header` or `unreadable`), and changes nothing. It connects to no server; use `drift` to compare with the live server. `generate` and `skill` never touch the `scripts/` directory, and no command runs a saved script on its own. A skill holds at most 50 scripts of up to 64 KiB each.
 
 ### Check for Drift
 

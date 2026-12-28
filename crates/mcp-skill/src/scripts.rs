@@ -391,7 +391,7 @@ impl ScriptListing {
     }
 }
 
-/// A saved script that references a tool the server no longer has.
+/// A saved script that references a tool the recorded metadata does not list.
 ///
 /// # Examples
 ///
@@ -407,7 +407,7 @@ impl ScriptListing {
 pub struct MissingTool {
     /// Script that references the tool.
     pub script: RecipeName,
-    /// The tool that no longer exists.
+    /// The referenced tool that the metadata does not list.
     pub tool: ToolRef,
 }
 
@@ -940,9 +940,10 @@ pub async fn list(skill_dir: &Path) -> Result<Vec<ScriptListing>, ScriptError> {
     Ok(listings)
 }
 
-/// Checks saved scripts against the server's current tools.
+/// Checks saved scripts against the metadata recorded at generation.
 ///
-/// Never modifies anything; reports scripts that reference tools missing from `metadata` (a
+/// Connects to no server: a change on the live server is found by `mcp-execution-cli drift`, not
+/// here. Never modifies anything; reports scripts that reference tools missing from `metadata` (a
 /// tool of another server counts as missing) and every invalid script once, with its
 /// [`InvalidScriptReason`]. A `*.ts` entry that is not a regular file (a directory, a link, a
 /// FIFO) is reported as unreadable without being opened. A `scripts/` directory that cannot be

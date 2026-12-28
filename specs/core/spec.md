@@ -278,6 +278,7 @@ pub enum ResourceKind {
     OutputSchemaSize { tool_name: String },
     GeneratedOutputSize,
     GeneratedFileCount,
+    ResponseLine { server_id: ServerId },
 }
 ```
 `SignInRequired` and `InsufficientScope` (issue #787) are raised by `mcp-execution-introspector`
@@ -301,10 +302,9 @@ Most variants have an `is_*` predicate (`is_security_error`, `is_validation_erro
 `InvalidArgument`/`SerializationError` — callers match directly.
 `ConnectionFailed`/`Timeout` have no `is_connection_error`/`is_timeout` predicate either
 (removed, issue #427, mirroring #199/#202's identical dead-predicate-removal precedent): their
-only real call site, `mcp-cli`'s `classify_core_error`, is an exhaustive `match` over every
-`Error` variant with no wildcard arm, so it always matched each variant by name directly rather
-than through a predicate — adding a variant there is a compile error at that `match`, a
-guarantee an `if`/`else if` predicate chain would silently lose. `ScriptGenerationError.source`
+only real call site, `mcp-cli`'s `classify_core_error`, matches the variants by name. `Error` is
+`#[non_exhaustive]`, so that `match` ends in `_ => ExitCode::ERROR`: a new variant exits 1 until
+an arm for it is added, and the compiler does not ask for one. `ScriptGenerationError.source`
 is the vehicle for preserving an inner `Error`'s own classification through wrapping (see
 `mcp-cli`'s `classify_core_error`, which recurses into it — [[../cli/spec]]).
 `DuplicateGeneratedFilePath` likewise has no `is_duplicate_generated_file_path` predicate
@@ -785,8 +785,9 @@ through it.
   touched. `Unknown` when no source names a home; `NotAbsolute` (whose text names the offending path) when it is relative,
   because a relative home would make every derived path depend on the working directory.
 - **Ban.** The workspace `clippy.toml` lists `dirs::home_dir` and `std::env::home_dir` under `disallowed-methods`; the only
-  `#[expect]` is in `HomeDir::from_env`. `dirs` is no longer a dependency of `mcp-core`, `mcp-files` or `mcp-server`;
-  `mcp-cli` keeps it for its runtime directories (`runtime/dirs.rs`), which are not covered by the ban.
+  `#[expect]` is in `HomeDir::from_env`. `dirs` is not a dependency of `mcp-files` or `mcp-server`. `mcp-core` uses it
+  only for the state base ([[#`state_dir` module (workspace-internal, #897)]]) and `mcp-cli` only for the config base of
+  its policy file; neither is covered by the ban.
 - **`expand_home`.** Only a first component that is exactly `~` is replaced (`~`, `~/x`, and `~\x` on Windows). A first component that starts with `~` and is not exactly `~` (`~user/x`, `~~`)
   is rejected with `UnsupportedUserHome { path }` (#647): the user database is never consulted, and its text ("a '~name' path (another user's home directory) is not supported; use '~/...' or an absolute path, or './~name' for a directory with that literal name") never echoes the path. `./~name` is returned unchanged. The CLI runner maps it to `INVALID_INPUT` for the options the CLI expands itself;
   `mcp-files` wraps it in the typed `FilesError::HomeDirectory { source }` (#657), which the CLI classifier maps to `INVALID_INPUT` for `UnsupportedUserHome` as well. `x/~` and `.~` are returned unchanged. A path without a leading `~` never reads the home, so an absolute path works
@@ -799,6 +800,39 @@ through it.
 - **`ServersDir` / `SkillsDir`.** `resolve(None)` is `servers/` or `skills/` of `ClaudeDir`; `resolve(Some(p))` is
   `expand_home(p)`. `server()` / `skill()` join a `ServerId`, which rejects separators and `..`, so the result cannot leave
   the base.
+
+### `state_dir` module (workspace-internal, #897)
+
+`#[doc(hidden)]`. The state root and the private-file operations shared by the CLI runtime, the approval store and the
+sign-in store ([[../introspector/spec]]).
+
+```rust
+pub const STATE_DIR_NAME: &str = "mcp-execution";
+pub enum BaseDirKind { State, Config }
+#[non_exhaustive] pub enum StateDirError { Unknown, NotAbsolute { kind, path }, Create { path, source }, Inspect { path, source }, Restrict { path, source }, NotDirectory { path }, Task(JoinError) }
+pub fn state_root() -> Result<PathBuf, StateDirError>;            // <base>/mcp-execution, creates nothing
+pub fn absolute_base(base: PathBuf, kind: BaseDirKind) -> Result<PathBuf, StateDirError>;
+pub async fn ensure_private_dir(path: &Path) -> Result<(), StateDirError>;
+pub fn ensure_private_dir_blocking(path: &Path) -> Result<(), StateDirError>;
+pub fn create_private_file(path: &Path) -> Result<File, StateDirError>;
+pub fn open_private_lock_file(path: &Path) -> io::Result<File>;
+pub fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<()>;
+pub fn remove_replacement_leftovers(path: &Path) -> io::Result<()>;
+pub fn sync_dir(path: &Path) -> io::Result<()>;
+```
+
+The state base is `dirs::state_dir()` on Linux, `dirs::data_local_dir()` on macOS, and on Windows an absolute
+`%LOCALAPPDATA%`, else `dirs::data_local_dir()`.
+
+| Item | Preconditions | Postconditions | Undefined behaviour |
+|---|---|---|---|
+| `state_root` | none | An absolute path, or an error: none for the platform, or relative (`HOME` or an XDG variable) | none |
+| `ensure_private_dir`, `_blocking` | none; the async form needs a tokio runtime | The directory exists, `0700` on Unix; a symlink or a non-directory is refused | none |
+| `create_private_file` | the parent exists | A truncated file, `0600` on Unix; a symlink at `path` is refused | a symlinked parent is followed |
+| `open_private_lock_file` | the parent exists | The file exists; it is not truncated. A symlink or another kind of file is refused and a FIFO never blocks. The caller locks it, chooses the wait and never deletes it | deleting it while in use |
+| `replace_private_file` | the parent exists | `path` holds `bytes`, `0600` on Unix, synced before the rename; on an error `path` is unchanged and no temporary file of this call stays | none; the directory is not synced |
+| `remove_replacement_leftovers` | no replacement of `path` is running | No temporary file of a killed `replace_private_file` of `path` stays; no other file is touched | a concurrent replacement of `path` loses its file and fails |
+| `sync_dir` | `path` is a directory | On Unix its entries are durable; elsewhere it does nothing | none |
 
 ### `path` module (`src/path.rs`)
 
@@ -1307,14 +1341,30 @@ The one statement of the `rmcp` log cap policy, free of `tracing` types, so `mcp
 The cap is a second filter combined with the base filter by logical AND, so it only lowers verbosity.
 `cap_filter_directives(base_filter)` returns `trace`, then `directive()`, then
 `rmcp::transport::streamable_http_client=error` (both variants cap the HTTP client transport at `error`, #760), then
-every comma-separated directive of `base_filter` that starts with `rmcp::` and has no span or field part,
+`rmcp::transport::common::reqwest::streamable_http_client=off` and `rmcp::service=error` (#909), then every comma-separated directive of `base_filter` that starts with `rmcp::` and has no span or field part,
 comma-joined. Those repeated directives keep their targets exempt from the cap; for the HTTP client transport only a
-directive naming it, or a module below it, does so, not one for a parent such as `rmcp::transport`; an `rmcp::` directive with a span or field part is not repeated, so the cap applies
+directive naming it, or a module below it, does so, not one for a parent such as `rmcp::transport`, and the same holds
+for its `reqwest` module and for `rmcp::service`; an `rmcp::` directive with a span or field part is not repeated, so the cap applies
 to it. The `#[doc(hidden)]` macro `rmcp_log_cap_targets!(cap, &env_filter)` (#815), expanded by both binaries, parses
 the result into a `Targets` filter, replaces the `trace` default with the base filter's max level hint, and lowers
 every level of the parsed cap to that hint, so the cap does not raise the combined subscriber's max level hint at any
 base level (#713). It is a macro so that this crate has no `tracing-subscriber` dependency (a dev-dependency only, for
 its doc test).
+
+The `reqwest` module is switched off because it logs the content type of a response as the peer wrote it, unbounded,
+before any code of this project sees it (#909). The unexpected type is still in the returned error, which
+`mcp-introspector` bounds. Switching the module off also hides three `WARN` events that end in no error of this project
+or lose detail: an HTTP error whose JSON body is not a JSON-RPC error, an unreadable JSON reply to a notification, which
+is treated as accepted, and an unexpected content type on a `POST` that awaits no response.
+
+`rmcp::service` is capped at `error` because it logs the server's whole handshake answer at `info` ("Service started as
+client", with its name and instructions) and the method of an unknown server request at `warn` ("response error"), none
+of them bounded (#909). Its `ERROR` lines carry only a task failure or a transport send or close error, which hold
+server text no longer than the transport let through, so they stay. The cap, which covers `rmcp::service::client` and
+`::server`, also hides its other `INFO` and `WARN` events: the end of a session, cancellations, a drain or close that
+timed out, and messages the peer sent out of order. One of them, `response error`, was the only line of
+`mcp-execution-server` for a failed `tools/call`, so under the default filter such a failure is not logged; a bounded
+line of the server's own is #927 ([[../server/spec]]).
 
 ### Bounded read and counted nouns (workspace-internal, #730, #731)
 
@@ -1340,7 +1390,7 @@ and the `run --save` script and dry-run policy reads ([[../cli/spec]]).
 `UNCATEGORIZED` (`"uncategorized"`) is the group of a tool without a category and `compare_categories(a, b)` orders
 category names alphabetically with it last, so `index.ts` ([[../codegen/spec]]) and `SKILL.md`
 ([[../skill/spec]]) group the same tools alike. `lower_hex(bytes)` is the lowercase hex text of a digest, used by the
-`provenance` digests and the CLI journal. All three are `#[doc(hidden)]` and outside the semver promise.
+`provenance` digests, the CLI journal and the record keys of the sign-in store. All three are `#[doc(hidden)]` and outside the semver promise.
 
 ### Untrusted-text vectors (#624)
 
@@ -1353,12 +1403,12 @@ a capture of the function. The `untrusted_text` section of `mcp-codegen`'s `shar
 
 | Consumer | What it depends on from `mcp-core` |
 |---|---|
-| `mcp-introspector` | `counted` (workspace-internal), `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `SignInReason`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
+| `mcp-introspector` | `counted`, `state_dir::*`, `lower_hex`, `REDACTED_PLACEHOLDER`, `read_bounded`, `BoundedBytes`, `open_regular_file` (the last six for the sign-in store, #897; `counted` to `read_bounded` workspace-internal), `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `SignInReason`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
 | `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` and `counted` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::{ToolDigestEntry, DefinitionFingerprint}` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
 | `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::open_confined_write` directly (issue #504) |
 | `mcp-skill` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path}` |
 | `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `confinement::{ConfinementError, ConfinementTarget, resolve_confined_path, write_confined_file}` |
-| `mcp-cli` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, DefinitionFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
+| `mcp-cli` | `state_dir::*`, `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, DefinitionFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719) |
 
 ## 4. Defense in Depth
 
@@ -1501,7 +1551,7 @@ digest, so it is Ask First and lands only with a schema bump.
 
 `cli::RmcpLogCap` (with `directive` and `cap_filter_directives`), `rmcp_log_cap_targets!`,
 `cli::LogFormatChoice`, `cli::REJECTED_LOG_FORMAT_ENV_WARNING`, `LogFormat::from_flag_and_env`, `is_reserved_device_name`, `read_bounded`,
-`BoundedBytes` and `counted` (all `#[doc(hidden)]`), excluded from the semver promise.
+`BoundedBytes`, `counted` and module `state_dir` (all `#[doc(hidden)]`), excluded from the semver promise.
 
 ### Removed before 1.0.0 (#687)
 

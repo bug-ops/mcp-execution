@@ -268,7 +268,8 @@ mcp-execution-cli run ~/scripts/open-issues.mts --save open-issues --overwrite
 # Signatures only, no bodies
 mcp-execution-cli scripts list --server github
 
-# Compare saved scripts with the server's current tools; exit 5 on problems, changes nothing
+# Compare saved scripts with the metadata recorded at generation (no connection; `drift` compares
+# that with the live server); exit 5 on problems, changes nothing
 mcp-execution-cli scripts check --server github
 ```
 
@@ -476,7 +477,7 @@ Options:
 |---------|---------|
 | `call <server flags> -- TOOL [JSON]` | Call one tool and print the result within the output budget |
 | `run <SCRIPT\|-> [flags] [-- ARGS]` | Run a script with bounded output (`--timeout`, `--max-output`, `--max-stderr`, `--typecheck`, `--dry-run`, `--policy`, `--restrict`, `--save`, `--overwrite`) |
-| `scripts list\|check --server ID` | List saved scripts by signature; check them against the live tools (exit 5 on problems) |
+| `scripts list\|check --server ID` | List saved scripts by signature; check them against the metadata recorded at generation (exit 5 on problems) |
 | `stats SERVER_ID` | Bytes and estimated tokens per level of a generated server |
 | `drift <server flags>` | Compare the live tool list with the recorded one (exit 5 on drift; `--name`, `--servers-dir` as for `generate`) |
 | `introspect`, `skill`, `server`, `setup`, `completions` | Inspect a server, write a skill, list configured servers, check the environment, shell completions |

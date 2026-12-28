@@ -1,10 +1,6 @@
 //! Shared fixtures of the inert-text acceptance tests (FR-043.9): server-supplied payloads and an
 //! independent statement of what a host loading a skill treats as more than text.
 
-#![allow(
-    dead_code,
-    reason = "shared by several test crates; each uses a subset"
-)]
 #![expect(
     clippy::unwrap_used,
     reason = "test, bench and example code may panic on failure"

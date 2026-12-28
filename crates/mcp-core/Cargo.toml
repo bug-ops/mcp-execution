@@ -17,6 +17,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [dependencies]
+# Names the platform state directory (`state_dir`).
+dirs = { workspace = true }
 jiff = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

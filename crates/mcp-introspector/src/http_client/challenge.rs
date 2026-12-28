@@ -5,6 +5,8 @@
 
 use std::fmt::Write as _;
 
+use mcp_execution_core::untrusted::MAX_UNTRUSTED_FIELD_LEN;
+
 /// What a `Bearer` challenge says about the refusal.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct BearerChallenge {
@@ -78,13 +80,14 @@ impl BearerChallenge {
     }
 
     /// The challenge as a header value that holds nothing the server wrote but the kept
-    /// scope, followed by `note`.
+    /// scope, cut to the length of a field, followed by `note`.
     pub(super) fn reduced(&self, note: &str) -> String {
         let mut header = "Bearer".to_owned();
         if self.insufficient_scope {
             header.push_str(r#" error="insufficient_scope","#);
         }
         if let Some(scope) = self.kept_scope() {
+            let scope = &scope[..scope.floor_char_boundary(MAX_UNTRUSTED_FIELD_LEN)];
             // Writing to a `String` cannot fail.
             let _written = write!(header, r#" scope="{scope}","#);
         }

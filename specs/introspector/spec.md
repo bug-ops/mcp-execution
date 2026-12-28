@@ -98,6 +98,9 @@ concurrently-discovered servers' log output be correlated.
    `RunningService<RoleClient, ()>` client, and now both delegate to it.
    Steps 3–5 below are that shared pipeline — timeout durations, error
    types/messages, and success output are unchanged from before the dedup.
+   An HTTP client is closed after the listing, on success and on error, and
+   awaited for at most `CLOSE_GRACE` (2 s), as `Session::close` does (#907,
+   [[#Closing an HTTP connection]]).
 3. `client.serve(transport)` bounded by `config.connect_timeout()` →
    `Error::Timeout { operation: "connect to {id}", .. }` on expiry. The
    handshake is a legacy `initialize` request declaring rmcp's
@@ -249,6 +252,12 @@ results of a `Session` as well.
     `error="insufficient_scope"` and a `scope` that repeats nothing and may be
     shown, because a server often names the request path in its metadata URL
     (#787).
+  - The values of `WWW-Authenticate`, `Content-Type` and the required scope in
+    an error are cut to 500 characters (`MAX_UNTRUSTED_FIELD_LEN`), so these
+    values cannot flood a log (#909). The lines `rmcp` logs itself are limited by
+    the log cap of the binaries, not here ([[../core/spec]]). A longer `Bearer` challenge is rebuilt like
+    a withheld one, its kept `scope` cut to 500 characters, so the kind of
+    refusal still reads back.
   - Limits: only whole parts are found, so with `/x-${TOKEN}/mcp` or a cookie
     header of several values a server repeating only the token is not detected;
     parts under 6 bytes are not looked for; a server that transforms what
@@ -272,9 +281,7 @@ refusal, so the crate reads the challenge itself (`http_client/challenge.rs`,
 | anything else | unchanged (`ConnectionFailed`) |
 
 - The scheme and parameter names are matched without case, and a `Bearer`
-  challenge is found after another one in the same header value. `rmcp` hands on
-  the first `WWW-Authenticate` line only, so a `Bearer` challenge on a later line
-  is not seen.
+  challenge is found after another one in the same header value.
 - With an `Authorization` header from the user, or userinfo in the URL, the
   rejection stays the ordinary error. Any other header does not count.
 - A `scope` may be shown when it was written without a backslash and holds
@@ -283,7 +290,82 @@ refusal, so the crate reads the challenge itself (`http_client/challenge.rs`,
   reports a refusal of the second only as a closed channel, so
   `CheckedHttpClient` notes the refusal where the reply arrives. A request on an
   open connection is read from the error `rmcp` returns for it.
-- The refused message is not sent again, and no further request is made.
+- `rmcp` hands on the first `WWW-Authenticate` line only, and only when it is
+  ASCII (#904). When that line may hide a refusal (a 401 without a `Bearer`
+  challenge, a 403 without a `Bearer` `insufficient_scope` one, or a value that
+  is no ASCII text) and the message is `initialize`,
+  `notifications/initialized` or `tools/list`, the message is sent once more
+  with the same client, and every line of the answer is read on its own, as
+  bytes. The first line that names a refusal for the status of that answer
+  replaces the error. No other message is sent twice, `tools/call` above all,
+  and nothing is when the user sends a credential.
+- The resend and the deletion of a session it opened end within the smallest
+  of 2 s, a quarter of the connect timeout and a quarter of the discover
+  timeout; only the head of the answer is read. Otherwise the original error
+  stays. A 2xx with `Mcp-Session-Id` to a message without a session has that
+  session deleted. A refusal that arrives within that bound of the outer
+  timeout can still end as `Timeout`.
+- A refusal that only `tools/call` meets, with `Bearer` on a later or non-ASCII
+  line, stays a `ConnectionFailed`.
+- Apart from that resend the refused message is not sent again, and no further
+  request is made.
+
+### Sign-in storage (#897)
+
+The module `sign_in_store` keeps the sign-in data of remote servers. It has no user-visible effect: no command calls it
+yet, the adapters of the operating system stores are #898, and discovery and calls do not read it
+([[../decisions/ADR-897-sign-in-storage]]). Everything is `#[doc(hidden)]`.
+
+```rust
+pub struct RecordKey;            // new(&Url): SHA-256 of the URL without fragment, and its origin; infallible
+pub enum Slot { A, B }
+pub struct PartIndex;            // FIRST, COUNT = 32, new(u8) -> Option<Self>, get()
+pub struct SecretBytes;          // MAX_LEN = 65_503, new(Vec<u8>), expose(); redacted Debug, no Clone or PartialEq
+pub trait SecretStore: Send + Sync { fn get(..); fn set(..); fn delete(..); } // blocking, by (key, slot, part)
+pub struct SecretStoreError;     // new(cause)
+pub struct MemorySecretStore;    // feature `test-fixtures`
+pub struct SignInStore<S>;       // new(dir, secrets), save, load, remove; with_lock_wait with `test-fixtures`
+#[non_exhaustive] pub enum SignInStoreError { Busy, TooLarge { len, max }, Secret(SecretStoreError), ReadBackMismatch, UnsupportedIndex { version }, Index(io::Error) }
+```
+
+A `SecretStore` implementation must give back exactly the bytes of the last successful `set`, give `None` for an absent
+part, succeed when it deletes an absent one, and put no secret into its errors. A part is at most 2048 bytes.
+
+Files, in the directory the caller names: `<dir>/<hex>.json` (the index: `version` 1, `state`, `origin`) and
+`<dir>/<hex>.lock` (never deleted), both `0600` on Unix, `<dir>` `0700`. `<hex>` is the 64 hex digits of the key. The
+origin is scheme, host and port; the index never holds userinfo, path or query. `RecordKey`'s `Debug` shows the origin
+and the digest only.
+
+| Operation | Preconditions | Postconditions | Undefined behaviour |
+|---|---|---|---|
+| `save` | none | `load` returns the same bytes. A payload above `MAX_LEN` gives `TooLarge` and nothing is called or written. An error leaves the previous secret loadable, or nothing when there was none. A failed directory sync or a failed delete of the old slot is a warning without key, origin or URL, and the save succeeds | see below |
+| `load` | none | `None` without an entry, for `incomplete`, `unreadable`, or a file that is not an index; without an entry nothing is created and the store is not asked. Bytes whose digest does not match are never returned. A store error gives `Secret` and changes no entry | see below |
+| `remove` | none | No part and no entry, the lock file stays; repeating it succeeds. It asks the store also without an entry. A store error gives `Secret` and keeps the entry | see below |
+
+All three block, so async callers use `spawn_blocking`. A lock held elsewhere gives `Busy` after 15 s; `load` takes the
+lock only when the parts do not match the entry, after reading them twice, and only then marks the entry `unreadable`.
+An index of another version gives `UnsupportedIndex` and is left untouched. Undefined: a file system without working
+advisory locks, and files edited by another program.
+
+A save writes `incomplete` when there is no entry, clears the target slot (from `signed_in`: the other slot; else both,
+into `A`), writes part 0 first, reads every part back, replaces the index, syncs the directory and clears the old slot.
+After a process crash at any step `load` gives the old payload, the new one or `None`. After a power loss the same holds
+on Unix, as far as the secret store is durable; on Windows the entry may become `unreadable`.
+A killed write of the index may leave a `<hex>.json.*.tmp` file without a secret; the next `save` or `remove` of the
+key deletes it.
+
+### Closing an HTTP connection
+
+- `discover_server` closes its client before it returns, and `Session::close`
+  does the same (#907).
+- A session is deleted on a best effort: `CheckedHttpClient::delete_session`
+  gives the server 1 s, always returns `Ok`, and logs a failure or timeout at
+  `debug` without the session id or URL. So `rmcp` has no failure to report,
+  and a server expires the session on its own.
+- Since the result is always `Ok`, `rmcp` logs `delete session success` with
+  the unbounded `session_id` at `INFO`, also after a failed deletion. The
+  binaries' log cap ([[../core/spec]]) hides it; a library consumer needs the
+  directive `rmcp::transport::streamable_http_client=error` in its own filter.
 
 ### Replies that do not decode
 
@@ -582,8 +664,8 @@ protocol-version decision record.
 
 The `test-fixtures` feature (server-side `rmcp` features for fixture servers) is not a public feature
 (`NFR-COM-033`). `RecoveringCodec` and `DecodedFrame` are `#[doc(hidden)]`, shared with `mcp-server` only (#814), and
-so are `ProcessTree` and `kill_spawned_processes`, shared with `mcp-cli` and `mcp-server` (#853); all are outside the
-semver promise.
+so are `ProcessTree` and `kill_spawned_processes`, shared with `mcp-cli` and `mcp-server` (#853), and the items of
+[[#Sign-in storage (#897)]]; all are outside the semver promise.
 
 ### Foreign types (`NFR-COM-044`)
 

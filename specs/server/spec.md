@@ -760,7 +760,8 @@ or not `RUST_LOG` is set.
 
 **AND filter (#702).** An event is emitted only if the base filter enables it **and** the cap does. The cap is a
 `Targets` filter parsed from `cap_filter_directives(&base.to_string())`: `rmcp` at `info` and its HTTP client
-transport at `error` ([[../core/spec]]), plus the base filter's
+transport at `error`, with its `reqwest` module `rmcp::transport::common::reqwest::streamable_http_client` off and `rmcp::service` at `error` (#909,
+[[../core/spec]]), plus the base filter's
 `rmcp::` target directives (without span or field parts) as exemptions. `cap_filter_directives` returns a `trace`
 default; `rmcp_log_cap_targets!` (#815) replaces it with the base filter's max level hint and clamps every cap directive
 to that hint, so the combined hint follows the base filter at every level (`error` gives ERROR, `warn` gives WARN) (#713).
@@ -773,18 +774,17 @@ Consequences:
 | `rmcp=debug` | up to `info` |
 | `rmcp=error` | errors only |
 | `rmcp::transport=debug` | `rmcp::transport` up to `debug`, nothing else under `rmcp` |
+| `rmcp::service=info` | `rmcp::service` up to `info`, which includes the whole handshake of the peer |
 
 The last row is the escape hatch: a directive naming an `rmcp::` submodule is a deliberate request and is not capped.
 Directives with a span or field part are not exempt.
 
-The cap is level-based, not a content filter, so it does not cover every untrusted-data-into-log
-site: `rmcp`'s `service.rs` also logs a `Debug`-formatted peer notification at `info`
-(`tracing::info!(?notification, "received notification")`), which the cap does not suppress:
-`info` is exactly the level it allows. That site fires under this binary's *default* filter with no
-`RUST_LOG` set at all. It is mitigated, not eliminated: `?` renders via `Debug`, which escapes control
-characters, so it lacks the newline/ANSI-forging vector the `message`-field `debug!` sites carry, but
-the full notification content still reaches the log verbatim otherwise. Closing that site (if ever
-warranted) would require a content-level sanitization of `rmcp`'s own event, not a level directive.
+The levels of the table hold outside the targets capped above: `rmcp::service` emits only errors unless a directive names
+it (#909). The cap is level-based, not a content filter: an event it lets through is not sanitized.
+
+**A failed `tools/call` is not logged.** The only line for an error reply, such as that of an unknown tool, was `rmcp`'s
+`WARN rmcp::service: response error`, which the cap drops; the client still receives the error.
+`RUST_LOG=info,rmcp::service=warn` shows the line. A bounded log line of the server's own is #927.
 
 `log_filter` is a pure function (not env-mutating), so it is unit-tested directly with a scoped
 subscriber rather than by setting `RUST_LOG` in-process (parallel test threads share one process).
