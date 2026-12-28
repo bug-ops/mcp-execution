@@ -1,5 +1,7 @@
 //! Holdout test of `publish_dir` (#933): a removed source leaves no child to retry with.
 
+// Windows refuses to remove a held directory (os error 32).
+#![cfg(unix)]
 #![expect(
     clippy::expect_used,
     reason = "test, bench and example code may panic on failure"

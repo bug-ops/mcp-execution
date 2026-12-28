@@ -3288,7 +3288,9 @@ mod tests {
         let output = temp.path().join("out");
         write_package(&output, "old");
         let target = DirTarget::at(&output).unwrap();
-        let Staging { dir, .. } = Staging::create(&target, None).unwrap();
+        let Staging {
+            dir, temp: staged, ..
+        } = Staging::create(&target, None).unwrap();
 
         // The publish fails for good, and another export publishes before the restore.
         let result = Publication {
@@ -3303,6 +3305,8 @@ mod tests {
             },
         }
         .run(dir);
+        // Only now that `run` has closed `dir`: Windows cannot remove a held directory.
+        drop(staged);
 
         assert_matches!(result, Err(FilesError::IoError { .. }));
         assert!(output.join("other").is_file());
