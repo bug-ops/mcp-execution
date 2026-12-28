@@ -9,13 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- **`mcp-execution-core`**: `resolve_confined_path` and `ConfinementTarget` are replaced by `resolve_confined_dir`, `-file` and `-segment`, which return `HeldDir`, `FileTarget` or `DirTarget` and take an `EntryName`; issues #912, #914 (#PR)
+- **`mcp-execution-core`**: `resolve_confined_path` and `ConfinementTarget` are replaced by `resolve_confined_dir`, `-file` and `-segment`, which return `HeldDir`, `FileTarget` or `DirTarget` and take an `EntryName`; issues #912, #914 (#940)
 - **`mcp-execution-core`**: the confinement walk refuses `..` and an absolute path in `relative_dirs`, keeps the caller's spelling of existing directories, on macOS returns `Io` for a walk ending in a directory without search permission, and on Unix targets other than Linux, Android and Apple platforms needs read permission on each directory it goes through; issue #777 (#919)
-- **`mcp-execution-skill`, `-server`**: `resolve_skill_output_path` returns `FileTarget`, and `resolve_output_dir` returns `DirTarget` without creating the server directory; issue #912 (#PR)
-- **`mcp-execution-cli`**: `run` fails when the state root is a symlink and tightens it to 0700, and `runtime::dirs::ensure_private_dir` is removed; issue #925 (#PR)
-- **`mcp-execution-skill`, `-server`**: `save_skill` refuses an `output_path` over 16 components or 512 bytes, and `OutputPathError` gains `TooLong`; issue #912 (#PR)
-- **`mcp-execution-server`**: `save_categorized_tools` reports `output_dir` under the configured base path, with symlinks in the base no longer resolved; issue #912 (#PR)
-- **`mcp-execution-files`**: `export_to_filesystem_parallel` writes only the files of one directory in parallel; issue #912 (#PR)
+- **`mcp-execution-skill`, `-server`**: `resolve_skill_output_path` returns `FileTarget`, and `resolve_output_dir` returns `DirTarget` without creating the server directory; issue #912 (#940)
+- **`mcp-execution-cli`**: `run` fails when the state root is a symlink and tightens it to 0700, and `runtime::dirs::ensure_private_dir` is removed; issue #925 (#940)
+- **`mcp-execution-skill`, `-server`**: `save_skill` refuses an `output_path` over 16 components or 512 bytes, and `OutputPathError` gains `TooLong`; issue #912 (#940)
+- **`mcp-execution-server`**: `save_categorized_tools` reports `output_dir` under the configured base path, with symlinks in the base no longer resolved; issue #912 (#940)
+- **`mcp-execution-files`**: `export_to_filesystem_parallel` writes only the files of one directory in parallel; issue #912 (#940)
 - **`mcp-execution-core`, `-introspector`, `-cli`**: a `Bearer` challenge from a server you send no credential is `Error::SignInRequired` or `Error::InsufficientScope` instead of `ConnectionFailed`; issue #896 (#910)
 - **`mcp-execution-server`**: the server executable and release archives are renamed from `mcp-execution` to `mcp-execution-server`; issue #880 (#894)
 - **`mcp-execution-cli`**: server names resolve from Claude Code local, project and user scope before `~/.claude/mcp.json`, and a project server needs `server approve`; issue #786 (#894)
@@ -48,8 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`mcp-execution-files`**: `FileSystem::export_to_target` publishes into a held directory; issue #912 (#PR)
-- **Workspace**: Lean statements for `DefinitionFingerprint` and `resolve_confined_existing`; issue #915 (#PR)
+- **`mcp-execution-files`**: `FileSystem::export_to_target` publishes into a held directory; issue #912 (#940)
+- **Workspace**: Lean statements for `DefinitionFingerprint` and `resolve_confined_existing`; issue #915 (#940)
 - **Workspace**: a Lean model and proofs of path confinement, provenance digests and the environment name check, compared with the code by differential tests; issue #777 (#919)
 - **`mcp-execution-cli`**: `server approve` grants a project server after showing its definition; issue #786 (#894)
 - **`mcp-execution-cli`, `-introspector`**: `introspect` reports the skills a server offers; issue #784 (#894)
@@ -80,10 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`mcp-execution-core`**: a segment spelled in another case no longer refuses in-segment links; issue #918 (#PR)
-- **`mcp-execution-introspector`**: a failed HTTP handshake deletes the session it opened; issue #926 (#PR)
-- **`mcp-execution-server`**: a failed tool call logs one warning with the tool name and error code; issue #927 (#PR)
-- **`mcp-execution-server`**: concurrent `save_categorized_tools` calls of one server no longer fail; issue #913 (#PR)
+- **`mcp-execution-core`**: a segment spelled in another case no longer refuses in-segment links; issue #918 (#940)
+- **`mcp-execution-introspector`**: a failed HTTP handshake deletes the session it opened; issue #926 (#940)
+- **`mcp-execution-server`**: a failed tool call logs one warning with the tool name and error code; issue #927 (#940)
+- **`mcp-execution-server`**: concurrent `save_categorized_tools` calls of one server no longer fail; issue #913 (#940)
 - **`mcp-execution-core`**: on Unix, `resolve_confined_path` no longer creates a directory through a link planted during the walk; issue #777 (#919)
 - **`mcp-execution-core`**: `resolve_confined_path` reports an unreadable target directory instead of treating the target as absent; issue #777 (#919)
 - **`mcp-execution-core`, `-introspector`, `-cli`, `-server`**: text of a remote server in the transport log is bounded, one noisy `rmcp` log target is off and `rmcp::service` logs errors only unless a directive names them, so `mcp-execution-server` no longer logs a failed tool call by default (#927); issue #909 (#929)
@@ -135,10 +135,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **`mcp-execution-core`, `-files`, `-skill`, `-server`, `-cli`**: confined writes and package exports go through the directory the walk checked instead of reopening its path; issue #912 (#PR)
-- **`mcp-execution-core`**: on Windows the walk holds each directory without delete sharing; issue #913 (#PR)
-- **`mcp-execution-cli`**: every writer under the state root checks the whole chain before writing or pruning; issue #925 (#PR)
-- **`mcp-execution-introspector`**: sign-in secret buffers are wiped on drop; issue #924 (#PR)
+- **`mcp-execution-core`, `-files`, `-skill`, `-server`, `-cli`**: confined writes and package exports go through the directory the walk checked instead of reopening its path; issue #912 (#940)
+- **`mcp-execution-core`**: on Windows the walk holds each directory without delete sharing; issue #913 (#940)
+- **`mcp-execution-cli`**: every writer under the state root checks the whole chain before writing or pruning; issue #925 (#940)
+- **`mcp-execution-introspector`**: sign-in secret buffers are wiped on drop; issue #924 (#940)
 - **`mcp-execution-introspector`, `-cli`**: a warning is logged when a remote server is reached over a classical TLS key exchange; issue #864 (#895)
 - **`mcp-execution-cli`, `-server`**: documented that managed MCP policy of the host is not enforced; issue #871 (#895)
 - **Dependencies**: the lockfile holds `quinn-proto` 0.11.19; issue #812 (#859)
@@ -153,7 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- Runnable examples for `SignInStore` methods, and the hand-bumped formal gate pins in `CONTRIBUTING.md`; issues #928, #917 (#PR)
+- Runnable examples for `SignInStore` methods, and the hand-bumped formal gate pins in `CONTRIBUTING.md`; issues #928, #917 (#940)
 
 ## [0.13.0] - 2026-11-30
 
