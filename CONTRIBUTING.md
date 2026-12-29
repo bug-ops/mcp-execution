@@ -396,7 +396,7 @@ Only Cargo patch and minor pull requests are merged automatically, after CI. A p
 
 ### Formal Verification
 
-`formal/` holds a Lean 4 model with proofs of path confinement, the provenance digests and the environment variable name check; [`specs/formal/spec.md`](specs/formal/spec.md) states the requirements. `formal/trace.yaml` maps each requirement to its theorems and to the Rust sources they model. If you change one of those files, update the model too. `crates/mcp-formal-tests` compares the Rust code with the model; its tests are `#[ignore]`d, so the normal test run needs no Lean.
+`formal/` holds a Lean 4 model with proofs of path confinement, the provenance digests and the environment variable name check, plus an executable model of credential masking; [`specs/formal/spec.md`](specs/formal/spec.md) states the requirements. `formal/trace.yaml` maps each requirement to its theorems and to the Rust sources they model. If you change one of those files, update the model too. `crates/mcp-formal-tests` compares the Rust code with the model; its tests are `#[ignore]`d, so the normal test run needs no Lean.
 
 The tools and tasks are managed with [mise](https://mise.jdx.dev) (`.config/mise/`), on Linux x64 and arm64 and on Apple silicon:
 

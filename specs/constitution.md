@@ -193,7 +193,10 @@ and issue-number references dedicated to it.
   `list_generated_servers`'s `base_dir`, the per-server output directory) is confined to a base directory with
   symlink-aware, component-by-component validation — not a single
   `canonicalize`-then-`starts_with` check, because that alone misses a
-  symlink planted at the exact confinement boundary.
+  symlink planted at the exact confinement boundary. The write goes through
+  the directory handle the check opened, not through the path again (#912).
+  Parts of the walk are modelled and proved in Lean 4 ([[formal/spec]]); a
+  change to approved statements needs a new human approval.
 - **Atomic, non-destructive filesystem export**: every write to
   `~/.claude/servers/...` / `~/.claude/skills/...` stages content in a
   sibling temp directory and publishes via rename, so a killed process never

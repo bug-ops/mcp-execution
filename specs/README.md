@@ -192,7 +192,7 @@ resolve_server_config() [cli/common.rs]     introspect_server tool [server/servi
                               ▼
      FilesBuilder::from_generated_code(code, base) (mcp-files)
         .build_and_export(base_dir)   [cli path, shared base_dir, per-group atomic]
-        .build().export_to_filesystem(output_dir)  [server path, per-output-dir Mutex]
+        .build().export_to_target(dir_target)      [server path, per-output-dir Mutex]
                               │
                               ▼
               ~/.claude/servers/{server-id}/  (staged in a sibling temp
@@ -351,8 +351,9 @@ header keeps `v` = 1 for the 1.x line and any format change is a major release. 
 
 The API freeze items (#674 to #680) and the release pipeline (#672, `NFR-MNT-040` to `NFR-MNT-044`) are implemented.
 The pipeline now waits for `CI Success` of the tagged `master` commit and publishes with its own ordering script
-(#728); that graph has not run in GitHub Actions yet. Its first run will be release 0.13.0 (dated 2026-11-30, being
-prepared, not tagged or published; what it exercises is listed in
+(#728). Release 0.13.0 is tagged `v0.13.0` and published (2026-11-30); its release workflow run is not listed
+in GitHub Actions and was not verified. The next release is 0.14.0 (dated 2026-12-29, being prepared, not tagged; what
+it exercises for the first time is listed in
 [[NFR-mcp-execution-2026-07-27#12.6 Release pipeline]]). 1.0.0 is not released with it. The rehearsal (`NFR-MNT-049`) was the `v0.12.0` release on the
 former graph, and it is treated as the trial release (`NFR-MNT-049`). The semver check blocks once the baseline
 release tag is 1.0.0 or later (#686), and the crates.io `release` environment item (#706) is closed. Not yet done

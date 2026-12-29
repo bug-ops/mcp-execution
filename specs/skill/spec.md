@@ -55,7 +55,7 @@ pub use parser::{MAX_FILE_SIZE, MAX_FRONTMATTER_SIZE, MAX_TOOL_FILES,
     ParsedParameter, ParsedToolFile, ScanError, ScanResult, SkillMetadataError,
     extract_skill_metadata, scan_tools_directory};
 pub use stale::{StaleSkill, stale_skill}; // section 8a
-pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md};
+pub use template::{CatalogInsertion, TemplateError, ensure_no_delimiter, render_skill_md, server_entry_example};
 pub use types::{ClaudeDirText, ClaudeDirTextError, GenerateSkillParams, GenerateSkillResult, MAX_SERVER_ID_LENGTH,
     MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH, MAX_USE_CASE_HINT_LENGTH,
     MAX_USE_CASE_HINTS, SaveSkillParams, SaveSkillResult, ServersDirText, ServersDirTextError,
@@ -106,6 +106,7 @@ pub fn build_skill_context_in(/* the same five */, claude_dir: Option<&ClaudeDir
 pub struct ClaudeDirText(String); // the directory CLAUDE_CONFIG_DIR gives, as a skill can name it, section 6
 impl ClaudeDirText {
     pub fn new(dir: &Path) -> Result<Self, ClaudeDirTextError>; // no filesystem access
+    pub fn resolve() -> Result<Option<Self>, ClaudeDirTextError>; // from CLAUDE_CONFIG_DIR; None when it is not set
     pub fn as_str(&self) -> &str;
 }
 pub enum ClaudeDirTextError { NotAbsolute, NotPlainText } // #[non_exhaustive]
@@ -1065,10 +1066,11 @@ versions, follow the YAML tooling rules); the numeric bounds; scripts that refer
 | `build_skill_context_in`, `ClaudeDirText`, `ClaudeDirTextError` | moved Claude configuration directory | §6 (#786); serde and `JsonSchema` as a string |
 | `SkillDescription`, `SkillDescriptionError` | validated description | §2 (#722); serde and `JsonSchema` as a string |
 | `SkillName`, `SkillNameError`, `SkillDirectoryMismatch` | validated names | Server ids are `mcp_execution_core::ServerSlug` in `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `build_skill_context`, `resolve_skill_output_path` and `skill_directory_name`; `ParsedToolFile::server_id` is a `ServerId` (its producer is `ServerMetadata::server_id`) |
-| `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `SaveSkillResult`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample` | tool parameter and result types | Also the schema of the `mcp-execution` server tools (`NFR-COM-066`) |
+| `GenerateSkillParams`, `GenerateSkillResult`, `SaveSkillParams`, `SaveSkillResult`, `SkillCategory`, `SkillMetadata`, `SkillTool`, `ToolExample` | tool parameter and result types | Also the schema of the `mcp-execution-server` tools (`NFR-COM-066`) |
 | `resolve_skill_output_path`, `skill_directory_name`, `OutputPathError` | confinement | |
 | `ParsedParameter`, `ParsedToolFile`, `ScanError`, `ScanResult`, `SkillMetadataError`, `TemplateError` | parser and template types | |
 | `stale_skill`, `StaleSkill` | stale-skill check | §8a (#851) |
+| `server_entry_example` | example `mcp.json` entry | §12 (#791) |
 | module `scripts` | saved scripts | `RecipeName`, `ToolRef`, `WriteIntent`, `Overwrite`, `ScriptParameter`, `ScriptHeader`, `ScriptError`, `ScriptListing`, `MissingTool`, `CheckReport`, `InvalidScript`, `InvalidScriptReason`, `parse_header`, bounds; the header is a persisted format (`NFR-COM-050`), versioned by `v` = 1, exact match for 1.x (`NFR-COM-054`) |
 | bounds | constants | `MAX_SKILL_NAME_LENGTH`, `MAX_SKILL_DESCRIPTION_LENGTH`, `MAX_USE_CASE_HINT_LENGTH`, `MAX_USE_CASE_HINTS`, `MAX_FILE_SIZE`, `MAX_FRONTMATTER_SIZE`, `MAX_TOOL_FILES`, `MAX_SERVER_ID_LENGTH` |
 

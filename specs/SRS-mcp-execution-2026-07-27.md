@@ -258,6 +258,10 @@ tools.
   3. Given a server that never responds, the connect attempt fails with
      `Error::Timeout` no later than `config.connect_timeout()` (default 30s,
      max 600s).
+  4. Given an HTTP/SSE server that refuses with a `Bearer` challenge a request
+     carrying no credential of the user's, discovery fails with
+     `Error::SignInRequired` (401) or `Error::InsufficientScope` (403
+     `insufficient_scope`), not `ConnectionFailed` (#896).
 - *Dependencies*: none
 
 **FR-002**: The system shall bound the number of tools and the size of each
@@ -339,9 +343,10 @@ re-connecting.
 
 **FR-005**: The system shall render each discovered tool as one
 self-contained TypeScript file (parameter/result types, JSDoc, an executable
-CLI entry point) plus a fixed set of supporting files (`index.ts`, a runtime
-bridge, `package.json`, `tsconfig.json`, `_meta.json`), such that a server
-with N tools produces exactly N + 5 files.
+CLI entry point) plus a fixed set of supporting files (`index.ts`,
+`catalog.ts`, a runtime bridge, a shared command-line module, `package.json`,
+`tsconfig.json`, `_meta.json`), such that a server with N tools produces
+exactly N + 7 files.
 
 - *Rationale*: this is the "progressive loading" pattern itself — the
   project's entire raison d'être (claimed token savings depend on tools
@@ -352,7 +357,7 @@ with N tools produces exactly N + 5 files.
   1. `PackageGenerator::generate`/`generate_with_categories` (each
      taking a `&ServerConfig` in addition to the discovered tools, since
      #468/#497, so the generator can stamp generation provenance — see
-     FR-006) produce exactly `tools.len() + 5` `GeneratedFile` entries for
+     FR-006) produce exactly `tools.len() + 7` `GeneratedFile` entries for
      any valid input.
   2. Two tools sharing an identical raw name, or a tool named after a JS/TS
      reserved word (e.g. `delete`), receive distinct, valid TypeScript
@@ -421,11 +426,12 @@ introspection's own bounds rather than chosen independently.
 - *Source*: [[BRD-mcp-execution-2026-07-27]], FR-008
 - *Priority*: Must
 - *Acceptance criteria*:
-  1. `tools.len() + 5 > MAX_GENERATED_FILES` (= `MAX_TOOL_COUNT` + 5) is
+  1. `tools.len() + 7 > MAX_GENERATED_FILES` (= `MAX_TOOL_COUNT` + 7) is
      rejected before any per-tool rendering begins.
   2. The running byte total is checked incrementally as each file is
-     produced against `MAX_GENERATED_BYTES` (= 2 × `MAX_TOOL_COUNT` ×
-     (`MAX_TOOL_NAME_LEN` + `MAX_TOOL_DESCRIPTION_LEN` + `MAX_SCHEMA_SIZE_BYTES`)),
+     produced against `MAX_GENERATED_BYTES` (= `MAX_TOOL_COUNT` × 2 ×
+     (`MAX_TOOL_NAME_LEN` + `MAX_TOOL_DESCRIPTION_LEN` + `MAX_SCHEMA_SIZE_BYTES`)
+     + 256 KiB for the fixed files),
      not only after the whole output is assembled.
 - *Dependencies*: FR-002, FR-005
 
@@ -461,8 +467,9 @@ partially-written target.
 - *Priority*: Must
 - *Acceptance criteria*:
   1. Export stages every file in a sibling temporary directory (created via
-     `tempfile::Builder`), writing each via temp-file-then-fsync-then-rename,
-     before any file lands at its final location.
+     `tempfile::Builder`) and written through held directory handles (#912);
+     with `atomic`, each file is synced and the drive cache is flushed once for
+     the whole export (#833).
   2. Publication is a single directory rename when the target doesn't yet
      exist; when it does, the existing target is moved aside, the staged
      directory is renamed into place, then the displaced original is
@@ -471,6 +478,12 @@ partially-written target.
      narrow window between those two renames.
   3. A failure at any point before publication leaves the target directory
      untouched; the staging directory's own `Drop` removes the partial tree.
+  4. Concurrent exports of one target, in one process or several, succeed
+     within the publish retry bound (#933). Under
+     `ReplacePolicy::GeneratedPackageOnly` an entry the policy refuses is not
+     deleted, also when it arrived during the publish (#942); where the policy
+     cannot put it back, the error names where it is
+     ([[files/spec#5. Atomic Export (`export_to_filesystem_with_options`)]]).
 - *Dependencies*: FR-005
 
 **FR-011**: The system shall treat a shared output root (e.g.
@@ -526,6 +539,8 @@ to codegen's own derived bounds.
   2. `MAX_EXPORT_FILES`/`MAX_EXPORT_BYTES` equal
      `mcp-execution-codegen::MAX_GENERATED_FILES`/`MAX_GENERATED_BYTES`
      exactly.
+  3. A file more than 64 directories below the target is rejected
+     (`FilesResourceKind::ExportDepth`, #935).
 - *Dependencies*: FR-008
 
 #### 3.2.4 SKILL.md Generation
@@ -585,7 +600,7 @@ warning.
   2. A `.ts` file present but not referenced by the sidecar is excluded from
      the scan's tool list and surfaced as a human-readable string in
      `ScanResult::warnings`, not merely logged.
-  3. `index.ts` is never treated as an "extra" file.
+  3. `index.ts` and `catalog.ts` are never treated as "extra" files.
 - *Dependencies*: FR-006
 
 **FR-017**: The system shall confine any filesystem write whose target path
@@ -608,6 +623,11 @@ traversal, and pre-existing symlinks at any point along the confined path.
      sibling server's own directory).
   3. The final path component is rejected if it exists as a symlink, whether
      dangling or not.
+  4. The walk returns a held directory or file target, and the write goes
+     through it instead of reopening the path (#912). A special file at the
+     target (FIFO, socket, device) is refused (#934), and so is an
+     `output_path` spelled as a directory (#939) or longer than 16 components
+     or 512 bytes.
 - *Dependencies*: none
 
 #### 3.2.5 CLI Server Configuration Management
@@ -942,9 +962,9 @@ server before it is embedded in a document or shown to an LLM.
 **FR-029**: The system shall confine every filesystem write whose target
 path is influenced by caller or server-reported input to a canonicalized
 base directory, checking each path component in order, rejecting a symlink
-found at the confinement boundary outright, and re-resolving the
-confinement check immediately before each write rather than caching a
-previously-resolved path.
+found at the confinement boundary outright, re-resolving the confinement
+check immediately before each write rather than caching a previously-resolved
+path, and writing through the directory the check opened (#912).
 
 - *Rationale*: a single `canonicalize`-then-`starts_with` check misses a
   symlink planted at exactly the confinement boundary; caching a resolved
@@ -962,6 +982,10 @@ previously-resolved path.
   3. Both resolve confinement fresh, immediately before the write they
      guard, never cached across a longer-lived structure (e.g. a
      30-minute MCP session).
+  4. The walk refuses `..` and an absolute path in its relative directories
+     (#777), and returns a `HeldDir`, `FileTarget` or `DirTarget` that the
+     writer uses in place of the path (#912, #914). The requirements on the
+     walk that are stated and proved in Lean 4 are in [[formal/spec]].
 - *Dependencies*: FR-017
 
 #### 3.2.8 Script-First Capabilities
@@ -1241,7 +1265,7 @@ written) and the in-memory-only session table in `mcp-execution-server`
 | FR-002 | Test (unit, boundary values at each constant) | Exceeding any bound yields `ResourceLimitExceeded`; exactly-at-bound is accepted | Passing |
 | FR-003 | Test (unit, per validation rule + defense-in-depth) | Every documented rejection case (metachar, forbidden env, bad URL scheme, bad header, timeout 0/601s) rejected; timeout 600s accepted | Passing |
 | FR-004 | Test (unit) | Cache returns previously-discovered `ServerInfo` without a new connection | Passing |
-| FR-005 | Test (unit + doc-test) | File count = N + 5; identifier collisions resolved | Passing |
+| FR-005 | Test (unit + doc-test) | File count = N + 7; identifier collisions resolved | Passing |
 | FR-006 | Test (unit) | `_meta.json` schema-version-tagged, raw text preserved | Passing |
 | FR-007 | Test (unit, regression) | Empty categorization map byte-identical to uncategorized `generate` | Passing |
 | FR-008 | Test (unit, boundary) | Oversized tool set / byte total rejected before/incrementally during rendering | Passing |

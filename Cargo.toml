@@ -4,7 +4,7 @@ default-members = [ "crates/*" ]
 resolver = "3"
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Andrei G <k05h31@gmail.com>"]
@@ -25,12 +25,12 @@ handlebars = "6.4"
 http = "1"
 jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }
 libc = "0.2"
-mcp-execution-codegen = { path = "crates/mcp-codegen", version = "0.13.0" }
-mcp-execution-core = { path = "crates/mcp-core", version = "0.13.0" }
-mcp-execution-files = { path = "crates/mcp-files", version = "0.13.0" }
-mcp-execution-introspector = { path = "crates/mcp-introspector", version = "0.13.0" }
-mcp-execution-server = { path = "crates/mcp-server", version = "0.13.0" }
-mcp-execution-skill = { path = "crates/mcp-skill", version = "0.13.0" }
+mcp-execution-codegen = { path = "crates/mcp-codegen", version = "0.14.0" }
+mcp-execution-core = { path = "crates/mcp-core", version = "0.14.0" }
+mcp-execution-files = { path = "crates/mcp-files", version = "0.14.0" }
+mcp-execution-introspector = { path = "crates/mcp-introspector", version = "0.14.0" }
+mcp-execution-server = { path = "crates/mcp-server", version = "0.14.0" }
+mcp-execution-skill = { path = "crates/mcp-skill", version = "0.14.0" }
 nix = { version = "0.32", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rayon = "1.12"
