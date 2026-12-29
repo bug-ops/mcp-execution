@@ -90,6 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mcp-execution-files`, `-cli`**: concurrent writers of one file use their own temporary files, and `<name>.tmp` is no longer touched; issue #941 (#953)
 - **`mcp-execution-cli`**: a refused `skill --output` creates no directories; issue #944 (#953)
 - **`mcp-execution-server`**: `save_skill` reports a write to a special file as `invalid_params`; issue #943 (#953)
+- **`mcp-execution-files`**: concurrent exports on Windows get 200 publish attempts instead of 20 before they fail; issue #942 (#953)
 - **CI**: one corrupt coverage profile no longer fails the coverage job; issue #946 (#953)
 - **`mcp-execution-cli`, `-server`**: a FIFO at a write target no longer hangs `skill` and `save_skill`; issue #934 (#945)
 - **`mcp-execution-files`**: concurrent exports of one target from several processes succeed, and the export benchmark runs every group; issues #933, #932 (#945)

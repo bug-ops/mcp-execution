@@ -192,9 +192,12 @@ rename found the target occupied (`DirectoryNotEmpty`, `AlreadyExists`; the
 occupant may be gone again by the time of the next look) or something is at the
 target now; on Windows also for raw errors 5 (access denied) and 32 (sharing
 violation) in a look, move or publish, and when the policy check finds that the
-target kept changing. There are at most 20 attempts, with a
-pause of 1 ms doubling to 32 ms (about 0.5 s together). Any other failure, a
-refusal by the policy included, ends the publish.
+target kept changing. There are at most 200 attempts, with a
+pause of 1 ms doubling to 32 ms (about 6 s together). The bound is that wide
+because a lost attempt is not only another export's publish: on Windows any open
+handle below a directory, another export's policy check or a virus scanner,
+refuses its rename, and 20 attempts ran out there with two exports. Any other
+failure, a refusal by the policy included, ends the publish.
 
 Only a generated package in a non-empty directory (the sidecar rule of
 [[#Replace policy]]) is taken for another export's work and supersedes what was
@@ -335,7 +338,7 @@ Every call has a temporary file of its own, `.mcp-execution-{pid}-{number}.tmp`,
 so of several writers of one file, in one process or in several, the last rename
 wins with its complete content and on Unix none fails because of another (#941).
 Windows refuses the rename for a moment while another writer or a reader holds
-`name` (raw errors 5 and 32): it is retried up to 20 times, about 0.5 s together,
+`name` (raw errors 5 and 32): it is retried up to 200 times, about 6 s together,
 and a name held longer fails that call. The
 name does not contain the target's, so it fits wherever the target's does. It is
 created with `HeldDir::create_new_umask` (`O_EXCL`): an entry of any kind already

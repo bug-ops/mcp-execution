@@ -165,8 +165,10 @@ pub const MAX_EXPORT_BYTES: usize = mcp_execution_codegen::package::generator::M
 /// and a stack frame while the export is written (#935).
 const MAX_EXPORT_DEPTH: usize = 64;
 
-/// How often a publish is tried while other exports of the same target get in its way (#933).
-const PUBLISH_ATTEMPTS: u32 = 20;
+/// How often a publish is tried while other exports of the same target get in its way (#933), about
+/// 6 s of pauses in all. 20 ran out on Windows, where an open handle below a directory also refuses
+/// its rename.
+const PUBLISH_ATTEMPTS: u32 = 200;
 
 /// The refused looks in a row after which [`ReplacePolicy::check`] refuses.
 const REFUSED_LOOKS: u32 = 3;
@@ -549,10 +551,10 @@ impl FileSystem {
     /// still absent. See the [module-level docs](self) for details.
     ///
     /// Concurrent exports of the *same* `base_path`, from one process or several, are not locked
-    /// against each other. A publish that another one gets in the way of is repeated, up to 20
-    /// attempts with about half a second of pauses, and the target is the package of the one
-    /// published last. A handful of concurrent exports all succeed within that bound; with many
-    /// at once (seen rarely with 16 and more, exporting back to back) one can still fail with
+    /// against each other. A publish that another one gets in the way of is repeated, up to 200
+    /// attempts with about 6 s of pauses, and the target is the package of the one
+    /// published last. A handful of concurrent exports all succeed within that bound; one that
+    /// is kept out for longer still fails with
     /// [`FilesError::IoError`], leaving another's complete package. Files that are no generated
     /// package supersede nothing, so such a failure can then be [`FilesError::RollbackFailed`]
     /// and leave siblings of the target behind. A reader can see the target
@@ -3605,6 +3607,24 @@ mod tests {
         assert_matches!(outcome, Err(FilesError::IoError { .. }));
         assert_eq!(attempts, PUBLISH_ATTEMPTS);
         assert!(output.join("old").is_file());
+        assert_eq!(entries(&temp), ["out"]);
+    }
+
+    #[test]
+    fn test_publish_outlasts_a_long_run_of_lost_attempts() {
+        let temp = TempDir::new().unwrap();
+        let mut lost = 0;
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| {
+            if gap == Gap::BeforePublish && lost < 40 {
+                lost += 1;
+                write_package(output, "other");
+            }
+        });
+
+        outcome.unwrap();
+        assert_eq!(lost, 40);
+        assert!(output.join("new.ts").is_file());
         assert_eq!(entries(&temp), ["out"]);
     }
 
