@@ -77,7 +77,11 @@ fn test_save_skill_overwrite_of_a_fifo_is_answered_with_an_error() {
     let arguments = json!({"server_id": "acme", "content": CONTENT, "overwrite": true});
     let response = save_skill(home.path(), &arguments).expect("the call is answered");
 
-    assert!(!response["error"].is_null(), "{response}");
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(
+        response["error"]["message"], "Failed to write file: not a regular file",
+        "{response}"
+    );
 }
 
 #[test]

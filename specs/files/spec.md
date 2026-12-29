@@ -144,7 +144,7 @@ anything below it during the call.
      [[#Confinement check (`with_confine_to`)]].
    - Sweeps stale sibling artifacts from a **previous crashed** export of
      the *same* target (`sweep_stale_artifacts`, age-gated — see
-     [[#Stale-artifact sweep]]).
+     [[#Stale-artifact sweep]]), under `options.replace_policy`.
    - Creates a fresh sibling temp directory via `tempfile::Builder`
      (prefix `.{target-stem}.staging-...`) and opens it from the held parent
      (`HeldDir::open_dir`).
@@ -177,12 +177,14 @@ attempt:
    `options.replace_policy` is checked ([[#Replace policy]]) and the target is
    moved aside to a unique `.{stem}.stale-{pid}-{nanos}-{seq}` sibling with
    `HeldDir::rename` (a directory rename can't replace a non-empty destination
-   on any supported platform). Nothing moved aside is deleted before the publish
-   has ended, so no tree is removed while the target is absent.
+   on any supported platform), where it is checked again (#942). Nothing moved
+   aside is deleted before the publish has ended, so no tree is removed while the
+   target is absent.
 2. The staging directory is published with `HeldDir::publish_dir`, which gives
    the held directory back on failure ([[../core/spec]]), so every attempt
    compares the same directory and an exchanged staging name is never adopted.
-   On success everything moved aside is deleted.
+   After the last attempt everything moved aside is deleted, as far as the
+   policy allows ([[#Replace policy]]).
 
 Another attempt follows when the target vanished between the look and the move,
 or when the publish failed with the staging directory given back and either the
@@ -190,9 +192,12 @@ rename found the target occupied (`DirectoryNotEmpty`, `AlreadyExists`; the
 occupant may be gone again by the time of the next look) or something is at the
 target now; on Windows also for raw errors 5 (access denied) and 32 (sharing
 violation) in a look, move or publish, and when the policy check finds that the
-target kept changing. There are at most 20 attempts, with a
-pause of 1 ms doubling to 32 ms (about 0.5 s together). Any other failure, a
-refusal by the policy included, ends the publish.
+target kept changing. There are at most 200 attempts, with a
+pause of 1 ms doubling to 32 ms (about 6 s together). The bound is that wide
+because a lost attempt is not only another export's publish: on Windows any open
+handle below a directory, another export's policy check or a virus scanner,
+refuses its rename, and 20 attempts ran out there with two exports. Any other
+failure, a refusal by the policy included, ends the publish.
 
 Only a generated package in a non-empty directory (the sidecar rule of
 [[#Replace policy]]) is taken for another export's work and supersedes what was
@@ -203,7 +208,8 @@ moved aside, therefore does this:
 - `previous` is the newest package moved aside, or else the oldest entry that is
   not an empty directory. A later entry that is no package (under `Always`, one
   put there during this publish) was replaced by nothing and stays in its
-  sibling; a later empty directory and everything older is deleted;
+  sibling; a later empty directory and everything older is deleted, as far as
+  the policy allows;
 - target absent or an empty directory: `previous` is renamed back (on Windows
   the empty directory is removed first) and the error that stopped the publish
   is returned. If the rename fails, the target is looked at again and these
@@ -217,7 +223,8 @@ moved aside, therefore does this:
   kept and the error is `FilesError::RollbackFailed`, which names it (#817).
   `rollback` is the failed rename or look, or, when the target is taken and no
   rename was tried, says so. A later export of the same target may sweep that
-  sibling.
+  sibling if its policy allows. If the publish ended because a refused entry was kept
+  ([[#Replace policy]]), the error names that entry instead.
 
 So after an error the previous target is in place, or another export's package
 has superseded it, or the error is `RollbackFailed`. Within the bound,
@@ -241,8 +248,37 @@ malformed sidecar, fails with `FilesError::NotAGeneratedPackage` and nothing at
 `target` changes. A symlinked `target` is judged by what it points at.
 `ReplacePolicy::check` applies the same rule without writing, for early failure
 and previews. The default, `Always`, keeps the replace-anything behavior for
-library callers and `build_and_export`. The check precedes the move and is not
-atomic with it.
+library callers and `build_and_export`.
+
+The check precedes the move and is not atomic with it, so under
+`GeneratedPackageOnly` what was moved aside is judged again under its `.stale-*`
+name before the publish (#942). A link that leads nowhere is refused at this
+point, since one found at the target stays where it is. A refused entry is
+returned to the target (a directory by a rename, a file or a link by a hard
+link, which replaces nothing that arrived meanwhile) and the export fails with
+`NotAGeneratedPackage`. If it cannot be returned, it is renamed to
+`.{stem}.kept-{pid}-{nanos}-{seq}`, which no export deletes or sweeps, and the
+error is `FilesError::RollbackFailed` naming it; `rollback` is the failed rename
+or link. A hard link cannot be made of a Windows junction or directory symlink,
+nor of anything on a file system without hard links: such an entry ends under
+the `.kept-*` name although the target is free. On Windows both renames are
+retried on a transient failure within the publish bound.
+
+Every deletion of an entry moved aside, after the publish and in the sweep,
+judges it again. What the policy refuses by then stays under its `.stale-*`
+name, and the export does not report it: a directory accepted as empty and
+filled since is such an entry. One accepted as empty is removed with a removal
+that is not recursive, so content written after the judgement keeps it. A tree
+that may go is first renamed to `.{stem}.trash-{pid}-{nanos}-{seq}`, so a removal
+cut short leaves a name the sweep finishes rather than a partial package the
+policy refuses.
+
+The judgement and the removal of a package are two steps. What is written into a
+generated package between them, through a handle or under its `.stale-*` name,
+is removed with it. The policy of the export that deletes is the one that
+applies: an export under `Always`, `build_and_export` included, deletes every
+old `.stale-*` entry of the same target name, one that a
+`GeneratedPackageOnly` export refused or had yet to judge included.
 
 Other exports may rename `target` while `check` reads it by path. A refusal
 therefore stands only after 3 refused looks in a row, 5 ms apart, each with the
@@ -255,18 +291,19 @@ directory is a refused look. A genuine refusal takes about 10 ms.
 
 ### Stale-artifact sweep
 
-`sweep_stale_artifacts` removes orphaned `.{stem}.staging-*`/`.{stem}.stale-*`
-siblings left by a **previous process that was killed** before its own
-`Drop`/rollback ran. Scoped to the exact target's name (`target_stem`), so
-it never touches a concurrent sibling export's own in-flight artifacts.
-Gated by `STALE_ARTIFACT_MIN_AGE` = 5 minutes (by mtime): a genuinely
-concurrent sibling's staging/displaced directories are always younger than
-this within a single export call's real-world duration, so the sweep can
-only ever reclaim true crash leftovers, never a live export's artifacts —
-this closes a real data-loss race (issue referenced in tests) where a
-name-only match could delete a concurrent in-flight export's staging *or*
-displaced-backup directory, defeating rollback and permanently losing the
-target.
+`sweep_stale_artifacts` removes the `.{stem}.staging-*`, `.{stem}.stale-*` and
+`.{stem}.trash-*` siblings left by a **previous process that was killed** before
+its own `Drop`/rollback ran. Scoped to the exact target's name (`target_stem`),
+so it never touches a concurrent sibling export's own in-flight artifacts. Gated
+by `STALE_ARTIFACT_MIN_AGE` = 5 minutes (by mtime): a concurrent sibling's
+staging directory and the previous output it displaced are younger than this
+within a single export call, so a live export keeps what it needs to roll back.
+The age says nothing about an entry that arrived at the target just before the
+move and keeps its old mtime (#942): a `.stale-*` entry is therefore deleted only
+if the sweeping export's [[#Replace policy]] would replace it. `.staging-*` and
+`.trash-*` are what exports made or had cleared for deletion, and are removed
+without a judgement. A `.{stem}.kept-*` sibling is never swept: it is its owner's
+to remove.
 
 ### Confinement check (`with_confine_to`)
 
@@ -292,19 +329,24 @@ name) — see [[../cli/spec#generate]].
 
 ### Symlink guard
 
-`write_file_atomic` (the bare top-level files of `build_and_export`: temp file →
-`sync_all` → rename) uses a temp file (`path.tmp`) at a predictable location
-a co-located attacker process could pre-plant as a symlink before this call
-creates it; opening it via a plain `fs::File::create` would make the write
-land on whatever that symlink points to instead of inside the staging
-directory (issue #504). The temp file is instead opened via
-`mcp_execution_core::open_confined_write` (see
-[[../core/spec#`confinement` module (`src/confinement.rs`)]]).
-The opened handle is judged, not the path, so nothing can be swapped in between:
-only a regular file is truncated, and a symlink, FIFO, socket or device at the
-temp path is refused without blocking (#931, #934; the exact errors are in
-[[../core/spec#`confinement` module (`src/confinement.rs`)]]). A pre-existing
-regular file at the temp path is opened and truncated normally.
+`replace_file(dir, name, content)` replaces one file of a held directory: a new
+temporary file, a full sync, a rename. It writes the bare top-level files of
+`build_and_export` (through `write_file_atomic`, which holds the parent with
+`FileTarget::at`) and the CLI's `SKILL.md` ([[../cli/spec]]).
+
+Every call has a temporary file of its own, `.mcp-execution-{pid}-{number}.tmp`,
+so of several writers of one file, in one process or in several, the last rename
+wins with its complete content and on Unix none fails because of another (#941).
+Windows refuses the rename for a moment while another writer or a reader holds
+`name` (raw errors 5 and 32): it is retried up to 200 times, about 6 s together,
+and a name held longer fails that call. The
+name does not contain the target's, so it fits wherever the target's does. It is
+created with `HeldDir::create_new_umask` (`O_EXCL`): an entry of any kind already
+there, a planted symlink included, is never opened or followed (#501, #504), and
+the next number is tried. The umask decides the mode. The temporary file is
+removed when the write or the rename fails; a killed process can leave it
+behind, and nothing sweeps it. Entries at the former name `{name}.tmp` are
+neither used nor touched.
 
 Staged files are not opened this way: they are opened through the held staging
 directory (step 3 above). `touch_dir` sets the modification time with
@@ -316,17 +358,25 @@ directory (step 3 above). `touch_dir` sets the modification time with
 - The stale-artifact sweep, the removal of staging and displaced directories and
   `ReplacePolicy::check` work by path, not through the held parent. If the parent
   directory or an ancestor of it is exchanged for a link during the call, they act
-  on what the path then names: old `.{stem}.staging-*`/`.stale-*` entries there can
+  on what the path then names: old `.{stem}.staging-*`/`.stale-*`/`.trash-*` entries there can
   be swept, the staging directory can be made and removed there, the replaced
   directory is removed by path, and the policy can judge another directory than
   the one displaced. No exported file is written outside the held parent.
+- An entry the policy refuses stays under a `.stale-*` name, unreported, when a
+  process is killed between the move aside and the second check of
+  [[#Replace policy]], or when the entry was accepted as empty and filled later.
+  Under `GeneratedPackageOnly` nothing removes it.
+- A partial package that an earlier version left under `.stale-*`, or that a
+  removal in place left there because the rename to `.trash-*` failed, is no
+  generated package and stays in the same way.
 - Concurrent exports of the **same** target are not locked against each other
   ([[#Publish and its retry]]): one can be overwritten by another, and contention
   that outlasts the retry bound fails an export. `mcp-server` serializes its own
   calls ([[../server/spec#5. Per-Resource Locking]]).
 - A process killed **between** the two renames of a publish leaves
   `target` transiently absent, with the previous export sitting at a
-  `.stale-*` sibling until a later export's sweep reclaims it — accepted as
+  `.stale-*` sibling until a later export's sweep reclaims it, if that export's
+  policy allows — accepted as
   a louder failure mode (a visibly missing directory) than the silent
   broken-import bug this design replaces.
 
@@ -352,7 +402,7 @@ independent batches (other servers) already occupy. `base_path` is first expande
    file previously under `base_path/github` absent from the new batch.
    Sibling groups are unaffected.
 4. Each **bare top-level file** (e.g. `/manifest.json`) is written directly
-   via its own atomic temp-file-then-rename — always additive/overwriting,
+   via `replace_file` ([[#Symlink guard]]) — always additive/overwriting,
    never deleting.
 
 This gives **per-top-level-group atomicity, not whole-batch atomicity**: if
@@ -394,7 +444,7 @@ pair used by exactly one downstream crate for a single error case — a local en
 coupling regardless of the dependency edge below. At the time of #343 this crate also had no
 direct dependency on `mcp-execution-core` (only a transitive one via `mcp-execution-codegen`),
 which was the deciding factor then; #504 has since added a direct dependency for
-`confinement::open_confined_write`, so that specific rationale no longer applies, but the
+`confinement`, so that specific rationale no longer applies, but the
 decision to keep `FilesResourceKind` local stands on the enum-scope argument above and was not
 revisited by #504. Each variant's `Display` reproduces the same wording `check_export_bounds`
 used to build by hand (`"export file count"` / `"export total size"`), so
@@ -519,6 +569,7 @@ fixed file; each follows the rule above in the same pull request
 |------|------|-------|
 | `FilesBuilder`, `FileSystem`, `ExportOptions` | builder and export | `build_and_export`, `export_to_filesystem` |
 | `ReplacePolicy` | export policy | Used with `ExportOptions::with_replace_policy` (#789) |
+| `replace_file` | single-file replace | New public item (#941), for the CLI's `SKILL.md` and `build_and_export`'s bare files ([[#Symlink guard]]); takes `mcp-core`'s `HeldDir` and `EntryName` |
 | `FileEntry`, `FilePath` | types | `FilePath` is a validated newtype |
 | `FilesError`, `FilesResourceKind`, `Result` | errors | `FilesError::HomeDirectory` exists since #657 |
 | `MAX_EXPORT_FILES`, `MAX_EXPORT_BYTES` | bounds | Equal to the code-generation bounds ([[#10. Export Bounds Follow the Code-Generation Bounds (#566, #567, #482)]]) |

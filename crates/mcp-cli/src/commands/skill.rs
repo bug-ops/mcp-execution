@@ -13,16 +13,16 @@ use crate::registry::{Selection, ServerRegistry};
 use anyhow::{Context, Result, bail};
 use mcp_execution_core::cli::{ExitCode, OutputFormat};
 use mcp_execution_core::{
-    EntryName, FileTarget, HeldDir, ServerSlug, counted, resolve_confined_dir,
+    EntryName, FileTarget, HeldDir, ServerSlug, counted, resolve_confined_dir, spells_a_file,
 };
 use mcp_execution_core::{Error as CoreError, HomeDirError};
+use mcp_execution_files::replace_file;
 use mcp_execution_skill::{
     CatalogInsertion, ClaudeDirText, ClaudeDirTextError, GenerateSkillResult, ParsedToolFile,
     ScanResult, ServersDirText, SkillName, TemplateError, build_skill_context_in, render_skill_md,
     scan_tools_directory, server_entry_example, skill_directory_name,
 };
 use serde::Serialize;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
@@ -415,28 +415,22 @@ fn prepare_skill_context(
     Ok((context, output_path))
 }
 
-/// Writes `rendered` to the file `name` of `dir` atomically (write a temp file, then rename).
+/// Writes `rendered` to the file `name` of `dir` atomically, through [`replace_file`].
 ///
-/// Both steps go through the held directory, so exchanging it for a link redirects neither. The
-/// temp file is `{name}.tmp`: a symlink planted at that predictable name is refused (issue #501),
-/// and a leftover of an earlier run is overwritten. The rename replaces whatever entry is at
+/// The write goes through the held directory, so exchanging it for a link redirects nothing, and
+/// each call has a temporary file of its own (issue #941). The rename replaces whatever entry is at
 /// `name` without following it, so a `SKILL.md` symlinked into a dotfiles repository is replaced.
 ///
 /// # Errors
 ///
-/// Returns an error if the temp file cannot be written or the rename fails.
+/// Returns an error if the file cannot be written.
 fn write_skill_md(rendered: &str, dir: &HeldDir, name: &EntryName) -> Result<()> {
-    let path = dir.path().join(name.as_os_str());
-    let tmp_path = path.with_added_extension("tmp");
-    let temp_failed = || format!("failed to write temp file: {}", tmp_path.display());
-
-    let tmp = Path::new(name.as_os_str()).with_added_extension("tmp");
-    let tmp = EntryName::new(tmp.into_os_string()).with_context(temp_failed)?;
-    dir.open_write(&tmp)
-        .and_then(|mut file| file.write_all(rendered.as_bytes()))
-        .with_context(temp_failed)?;
-    dir.rename(&tmp, name)
-        .with_context(|| format!("failed to rename to: {}", path.display()))
+    replace_file(dir, name, rendered.as_bytes()).with_context(|| {
+        format!(
+            "failed to write: {}",
+            dir.path().join(name.as_os_str()).display()
+        )
+    })
 }
 
 /// Walks and holds the default directory of the skill of `server`, `skills_dir/{server}`,
@@ -539,7 +533,8 @@ fn validate_path_security(path: &Path, base: &Path) -> Result<PathBuf> {
 ///
 /// # Errors
 ///
-/// Returns error if path contains traversal components (`..`).
+/// Returns error if path contains traversal components (`..`), or if it is spelled as a
+/// directory. Both are refused here, before anything is created for the path (issue #944).
 fn validate_output_path(path: &Path) -> Result<()> {
     if has_path_traversal(path) {
         return Err(CoreError::SecurityViolation {
@@ -549,6 +544,13 @@ fn validate_output_path(path: &Path) -> Result<()> {
             ),
         }
         .into());
+    }
+    if !spells_a_file(path) {
+        return Err(anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path names a directory, not a file",
+        ))
+        .context(format!("cannot write to: {}", path.display())));
     }
     Ok(())
 }
@@ -1493,15 +1495,13 @@ mod tests {
         );
     }
 
+    /// Issue #941: the file of the old shared temporary name belongs to someone else.
     #[test]
-    fn test_write_skill_md_overwrites_a_leftover_temp_file() {
+    fn test_write_skill_md_leaves_the_file_of_another_writer_alone() {
         let base = TempDir::new().unwrap();
         let output_path = base.path().join("SKILL.md");
-        std::fs::write(
-            output_path.with_added_extension("tmp"),
-            "a longer leftover of an earlier run",
-        )
-        .unwrap();
+        let other = output_path.with_added_extension("tmp");
+        std::fs::write(&other, "half written").unwrap();
 
         write_to(&output_path, "new content").unwrap();
 
@@ -1509,17 +1509,13 @@ mod tests {
             std::fs::read_to_string(&output_path).unwrap(),
             "new content"
         );
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "half written");
     }
 
-    /// Issue #501: `write_skill_md`'s actual vulnerability was a symlink planted at its
-    /// predictable temp path (`SKILL.md.tmp`), not at the final `SKILL.md` path - `rename`
-    /// already replaces whatever entry sits at the final path rather than following it, so a
-    /// symlink planted there was never the bug. Plants the symlink at the `.tmp` path instead and
-    /// asserts the write is rejected without ever touching the symlink's target, and that no
-    /// half-written `SKILL.md` is left behind at the final path.
+    /// Issue #501: a symlink planted at a temporary name is not followed.
     #[test]
     #[cfg(unix)]
-    fn test_write_skill_md_rejects_symlink_planted_at_tmp_path() {
+    fn test_write_skill_md_follows_no_link_planted_beside_the_output() {
         let base = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let outside_file = outside.path().join("real.md");
@@ -1528,11 +1524,27 @@ mod tests {
         let tmp_path = output_path.with_added_extension("tmp");
         std::os::unix::fs::symlink(&outside_file, &tmp_path).unwrap();
 
-        let result = write_to(&output_path, "attacker-controlled");
+        write_to(&output_path, "new content").unwrap();
 
-        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&output_path).unwrap(),
+            "new content"
+        );
         assert!(!outside_file.exists());
-        assert!(!output_path.exists());
+        assert!(tmp_path.is_symlink());
+    }
+
+    /// Issue #944: the spelling is refused before the parent directories are created.
+    #[test]
+    fn test_validate_output_path_rejects_a_directory_spelling() {
+        for spelled in ["a/b/notes/", "a/b/notes/.", "a/b/.", "/", "."] {
+            let error = validate_output_path(Path::new(spelled)).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("names a directory"),
+                "{spelled}: {error:#}"
+            );
+        }
+        validate_output_path(Path::new("a/b/notes.md")).unwrap();
     }
 
     #[tokio::test]

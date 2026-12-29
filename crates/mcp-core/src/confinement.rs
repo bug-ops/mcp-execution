@@ -130,6 +130,13 @@ pub enum ConfinementError {
     /// I/O error resolving the base directory or a path component.
     #[error("failed to resolve confined path")]
     Io(#[from] std::io::Error),
+
+    /// Opening or writing the file of a [`FileTarget`] failed, after its path was resolved.
+    ///
+    /// A refusal for what is at the name keeps its [`RegularFileError`] as the inner error of the
+    /// [`io::Error`] ([`io::Error::get_ref`]), so a caller can tell it from a fault of its own.
+    #[error("failed to write confined file")]
+    Write(#[source] std::io::Error),
 }
 
 impl ConfinementError {
@@ -473,6 +480,30 @@ impl HeldDir {
         self.dir.create_new(name)
     }
 
+    /// Creates the file `name` as [`Self::create_new`] does, but with the mode the umask gives a
+    /// new file, for one that others may read once it is renamed into place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::AlreadyExists`] if the entry exists, and the error of the open
+    /// otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcp_execution_core::FileTarget;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let target = FileTarget::at(&dir.path().join("SKILL.md")).unwrap();
+    ///
+    /// target.dir().create_new_umask(target.name()).unwrap();
+    ///
+    /// assert!(target.dir().create_new_umask(target.name()).is_err());
+    /// ```
+    pub fn create_new_umask(&self, name: &EntryName) -> io::Result<File> {
+        self.dir.create_new_umask(name)
+    }
+
     /// Renames `from` to `to`, both in this directory.
     ///
     /// A source that is no directory replaces a file or a link itself, never the target of the
@@ -639,6 +670,29 @@ fn hold_parent(path: &Path) -> io::Result<(HeldDir, EntryName)> {
     Ok((HeldDir::follow(parent)?, name))
 }
 
+/// Whether `path` is spelled as a file: it has a file name and ends in it, not in a separator or
+/// `/.`, which ask for a directory.
+///
+/// [`FileTarget::at`] refuses any other spelling, but needs the parent to exist. A caller that
+/// creates the parent asks this first, so that a refused path leaves nothing behind.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::spells_a_file;
+/// use std::path::Path;
+///
+/// assert!(spells_a_file(Path::new("skills/demo/SKILL.md")));
+/// assert!(!spells_a_file(Path::new("skills/demo/")));
+/// assert!(!spells_a_file(Path::new("skills/demo/.")));
+/// ```
+#[must_use]
+pub fn spells_a_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| EntryName::new(name).ok())
+        .is_some_and(|name| ends_in_name(path, &name))
+}
+
 /// Whether the spelling of `path` ends in `name`, its file name. `file_name` drops a trailing
 /// separator or `/.`, which asks for a directory.
 fn ends_in_name(path: &Path, name: &EntryName) -> bool {
@@ -772,8 +826,9 @@ impl FileTarget {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfinementError::Io`] if the open or the write failed, also for anything but a
-    /// regular file at the name, which is left unchanged, as is the target of a link.
+    /// Returns [`ConfinementError::Write`] if the open or the write failed, also for anything but
+    /// a regular file at the name, which is left unchanged, as is the target of a link. Returns
+    /// [`ConfinementError::Io`] if the blocking task itself failed.
     ///
     /// # Examples
     ///
@@ -791,7 +846,13 @@ impl FileTarget {
     /// ```
     pub async fn write(self, content: &[u8]) -> Result<(), ConfinementError> {
         let content = content.to_vec();
-        blocking(move || Ok(write_and_flush(self.dir.open_write(&self.name)?, &content)?)).await
+        blocking(move || {
+            self.dir
+                .open_write(&self.name)
+                .and_then(|file| write_and_flush(file, &content))
+                .map_err(ConfinementError::Write)
+        })
+        .await
     }
 }
 

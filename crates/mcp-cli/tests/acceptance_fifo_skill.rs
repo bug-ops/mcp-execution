@@ -1,4 +1,5 @@
-//! Acceptance test of `skill --overwrite` meeting a FIFO where it stages `SKILL.md` (#934).
+//! Acceptance test of `skill --overwrite` with a FIFO at `SKILL.md.tmp`, the name it staged
+//! `SKILL.md` under until #941 gave each writer a temporary file of its own (#934).
 
 #![cfg(all(feature = "test-fixtures", unix))]
 
@@ -9,8 +10,9 @@ use std::process::Command;
 use common::{Sandbox, require_node};
 
 #[test]
-fn skill_overwrite_with_a_fifo_at_the_temporary_name_fails_without_hanging() {
-    if !require_node("skill_overwrite_with_a_fifo_at_the_temporary_name_fails_without_hanging") {
+fn skill_overwrite_with_a_fifo_at_the_old_temporary_name_writes_without_hanging() {
+    if !require_node("skill_overwrite_with_a_fifo_at_the_old_temporary_name_writes_without_hanging")
+    {
         return;
     }
     let sb = Sandbox::new();
@@ -25,12 +27,6 @@ fn skill_overwrite_with_a_fifo_at_the_temporary_name_fails_without_hanging() {
 
     let out = sb.cli(&["skill", "--server", "fixture", "--overwrite"]);
 
-    assert!(
-        out.code.is_some_and(|code| code != 0),
-        "{:?} after {:?}: {}",
-        out.code,
-        out.elapsed,
-        out.stderr
-    );
-    assert!(!directory.join("SKILL.md").exists());
+    assert_eq!(out.code, Some(0), "after {:?}: {}", out.elapsed, out.stderr);
+    assert!(directory.join("SKILL.md").is_file());
 }

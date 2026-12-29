@@ -78,8 +78,7 @@ use crate::types::{
 };
 use mcp_execution_core::metadata::{MetadataReadError, read_server_metadata};
 use mcp_execution_core::{
-    ConfinementError, DirTarget, EntryKind, EntryName, HeldDir, contains_parent_dir,
-    open_confined_write,
+    ConfinementError, DirTarget, EntryKind, EntryName, FileTarget, HeldDir, contains_parent_dir,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -166,8 +165,10 @@ pub const MAX_EXPORT_BYTES: usize = mcp_execution_codegen::package::generator::M
 /// and a stack frame while the export is written (#935).
 const MAX_EXPORT_DEPTH: usize = 64;
 
-/// How often a publish is tried while other exports of the same target get in its way (#933).
-const PUBLISH_ATTEMPTS: u32 = 20;
+/// How often a publish is tried while other exports of the same target get in its way (#933), about
+/// 6 s of pauses in all. 20 ran out on Windows, where an open handle below a directory also refuses
+/// its rename.
+const PUBLISH_ATTEMPTS: u32 = 200;
 
 /// The refused looks in a row after which [`ReplacePolicy::check`] refuses.
 const REFUSED_LOOKS: u32 = 3;
@@ -531,7 +532,11 @@ impl FileSystem {
     /// ```
     pub fn export_to_target(&self, target: &DirTarget, options: &ExportOptions) -> Result<()> {
         self.check_export_bounds()?;
-        let staging = Staging::create(target, options.confine_to.as_deref())?;
+        let staging = Staging::create(
+            target,
+            options.confine_to.as_deref(),
+            options.replace_policy,
+        )?;
         self.write_staged_files(&staging.dir, options, write_in_order)?;
         staging.publish(options.replace_policy)
     }
@@ -546,10 +551,10 @@ impl FileSystem {
     /// still absent. See the [module-level docs](self) for details.
     ///
     /// Concurrent exports of the *same* `base_path`, from one process or several, are not locked
-    /// against each other. A publish that another one gets in the way of is repeated, up to 20
-    /// attempts with about half a second of pauses, and the target is the package of the one
-    /// published last. A handful of concurrent exports all succeed within that bound; with many
-    /// at once (seen rarely with 16 and more, exporting back to back) one can still fail with
+    /// against each other. A publish that another one gets in the way of is repeated, up to 200
+    /// attempts with about 6 s of pauses, and the target is the package of the one
+    /// published last. A handful of concurrent exports all succeed within that bound; one that
+    /// is kept out for longer still fails with
     /// [`FilesError::IoError`], leaving another's complete package. Files that are no generated
     /// package supersede nothing, so such a failure can then be [`FilesError::RollbackFailed`]
     /// and leave siblings of the target behind. A reader can see the target
@@ -570,7 +575,8 @@ impl FileSystem {
     /// - [`ExportOptions::with_replace_policy`] does not allow replacing what
     ///   is at `base_path`
     /// - The previous directory could not be restored after a failed publish
-    ///   ([`FilesError::RollbackFailed`])
+    ///   ([`FilesError::RollbackFailed`]), or an entry the policy refused only after it was moved
+    ///   aside could not be returned
     ///
     /// # Examples
     ///
@@ -654,7 +660,7 @@ impl FileSystem {
 
         let target = open_target(base_path.as_ref())?;
         let options = ExportOptions::default();
-        let staging = Staging::create(&target, None)?;
+        let staging = Staging::create(&target, None, options.replace_policy)?;
         self.write_staged_files(&staging.dir, &options, write_in_parallel)?;
         staging.publish(options.replace_policy)
     }
@@ -807,7 +813,10 @@ impl FileSystem {
     /// platform this crate supports, so an existing `target` is first moved
     /// aside to a unique sibling name, the staged directory is renamed into
     /// `target`, and only then is the displaced directory removed. An existing
-    /// `target` is checked against `policy` immediately before it is moved.
+    /// `target` is checked against `policy` immediately before it is moved, and what was moved is
+    /// checked again: a directory that arrived in between and is refused goes back to `target` or,
+    /// when that is taken by then, is kept under a `.kept-*` sibling that no sweep removes, and the
+    /// error is [`FilesError::RollbackFailed`], which names it (#942).
     ///
     /// Nothing locks out other exports of the same `target`. A step that one of them got in the
     /// way of is tried again, up to [`PUBLISH_ATTEMPTS`] times, with the same held directory.
@@ -857,7 +866,7 @@ impl FileSystem {
     /// no window in which it is stale even momentarily.
     fn displace_existing_target(target: &DirTarget) -> io::Result<EntryName> {
         let path = target.path();
-        let displaced = EntryName::new(Self::unique_sibling_name(&path).as_os_str())
+        let displaced = EntryName::new(Self::unique_sibling_name(&path, Aside::Stale).as_os_str())
             .map_err(io::Error::other)?;
 
         Self::touch_dir(&path);
@@ -912,9 +921,8 @@ impl FileSystem {
         format!(".{}.staging-", Self::target_stem(target))
     }
 
-    /// Generates a unique sibling file name used to temporarily displace
-    /// `target` during the atomic swap.
-    fn unique_sibling_name(target: &Path) -> PathBuf {
+    /// Generates a unique sibling file name for what was moved away from `target`.
+    fn unique_sibling_name(target: &Path, aside: Aside) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
         let stem = Self::target_stem(target);
@@ -923,15 +931,19 @@ impl FileSystem {
             .map_or(0, |d| d.as_nanos());
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
 
+        let label = match aside {
+            Aside::Stale => "stale",
+            Aside::Kept => "kept",
+            Aside::Trash => "trash",
+        };
         PathBuf::from(format!(
-            ".{stem}.stale-{}-{nanos}-{seq}",
+            ".{stem}.{label}-{}-{nanos}-{seq}",
             std::process::id()
         ))
     }
 
-    /// Removes orphaned staging/displaced directories left next to `target`
-    /// by a previous export of the *same* `target` that was killed before it
-    /// could clean up after itself (`TempDir::drop` and the rollback in
+    /// Removes what a previous export of the *same* `target` left next to it when it was killed
+    /// before it could clean up after itself (`TempDir::drop` and the rollback in
     /// [`Self::swap_into_place`] both require the process to still be
     /// running). Scoped to `target`'s own name (see [`Self::target_stem`]) so
     /// it never touches a sibling export's in-flight artifacts.
@@ -943,29 +955,41 @@ impl FileSystem {
     /// Only removes entries at least [`STALE_ARTIFACT_MIN_AGE`] old (by
     /// mtime) — see that constant's doc for why this age gate is what makes
     /// the sweep safe to run against a concurrently in-flight sibling
-    /// export.
-    fn sweep_stale_artifacts(parent: &Path, target: &Path) {
-        Self::sweep_stale_artifacts_older_than(parent, target, STALE_ARTIFACT_MIN_AGE);
+    /// export. The age alone proves nothing about an entry moved aside: it may be one another
+    /// export has yet to judge, with the old mtime it arrived with. A `.stale-*` entry is
+    /// therefore deleted only as far as `policy` allows (see [`Self::delete_aside`]).
+    fn sweep_stale_artifacts(parent: &Path, target: &Path, policy: ReplacePolicy) {
+        Self::sweep_stale_artifacts_older_than(parent, target, policy, STALE_ARTIFACT_MIN_AGE);
     }
 
     /// Inner implementation of [`Self::sweep_stale_artifacts`], parameterized
     /// over the age threshold so tests can exercise the sweep logic without
     /// backdating real file mtimes (pass [`Duration::ZERO`] to sweep
     /// unconditionally).
-    fn sweep_stale_artifacts_older_than(parent: &Path, target: &Path, min_age: Duration) {
+    fn sweep_stale_artifacts_older_than(
+        parent: &Path,
+        target: &Path,
+        policy: ReplacePolicy,
+        min_age: Duration,
+    ) {
         let stem = Self::target_stem(target);
         let staging_prefix = Self::staging_prefix(target);
         let stale_prefix = format!(".{stem}.stale-");
+        let trash_prefix = format!(".{stem}.trash-");
 
         let Ok(entries) = fs::read_dir(parent) else {
             return;
         };
 
         for entry in entries.flatten() {
-            let is_orphan = entry.file_name().to_str().is_some_and(|name| {
-                name.starts_with(&staging_prefix) || name.starts_with(&stale_prefix)
-            });
-            if !is_orphan {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let moved_aside = name.starts_with(&stale_prefix);
+            // Made by an export, or judged by one before it got the name.
+            let disposable = name.starts_with(&staging_prefix) || name.starts_with(&trash_prefix);
+            if !moved_aside && !disposable {
                 continue;
             }
 
@@ -984,9 +1008,52 @@ impl FileSystem {
                         .is_ok_and(|age| age >= min_age)
                 });
 
-            if old_enough {
+            if !old_enough {
+                continue;
+            }
+            if moved_aside {
+                Self::delete_aside(&entry.path(), target, policy);
+            } else {
                 Self::remove_artifact_best_effort(&entry.path());
             }
+        }
+    }
+
+    /// Deletes what was moved away from `target` to `path`, as far as `policy` lets it be
+    /// replaced. It is judged here, however it was judged before: a refused entry stays (#942).
+    fn delete_aside(path: &Path, target: &Path, policy: ReplacePolicy) {
+        match policy {
+            ReplacePolicy::Always => Self::remove_tree(path, target),
+            ReplacePolicy::GeneratedPackageOnly => {
+                if let Ok(occupant) = judge_aside(path) {
+                    Self::remove_judged(path, target, occupant);
+                }
+            }
+        }
+    }
+
+    /// Removes the entry at `path` that was judged to be `occupant`.
+    fn remove_judged(path: &Path, target: &Path, occupant: Occupant) {
+        match occupant {
+            // Not recursive, it may have been filled since. A linked directory loses only the link.
+            Occupant::EmptyDir => {
+                if fs::remove_dir(path).is_err() && path.is_symlink() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            Occupant::Package => Self::remove_tree(path, target),
+            Occupant::Absent => {}
+        }
+    }
+
+    /// Removes a tree that may be deleted. It is renamed first: removed in part it no longer looks
+    /// like a package, and only the name then tells a later sweep to finish the removal.
+    fn remove_tree(path: &Path, target: &Path) {
+        let trash = path.with_file_name(Self::unique_sibling_name(target, Aside::Trash));
+        if fs::rename(path, &trash).is_ok() {
+            Self::remove_artifact_best_effort(&trash);
+        } else {
+            Self::remove_artifact_best_effort(path);
         }
     }
 
@@ -997,8 +1064,7 @@ impl FileSystem {
     /// top-level file to make way for a same-named subdirectory.
     /// `fs::remove_dir_all` always fails with `NotADirectory` on a plain
     /// file, so this falls back to [`fs::remove_file`] when that happens.
-    /// Used by both [`Self::swap_into_place`]'s immediate cleanup and
-    /// [`Self::sweep_stale_artifacts_older_than`]'s periodic sweep, so
+    /// Used by [`Self::remove_tree`] and by the sweep for what exports made themselves, so
     /// neither permanently leaks a displaced file the way both did before —
     /// every future sweep would otherwise re-attempt (and silently fail) the
     /// same `remove_dir_all` on it forever. Errors from either removal are
@@ -1051,6 +1117,18 @@ impl Default for FileSystem {
 }
 
 const RUNTIME_BRIDGE_PATH: &str = "_runtime/mcp-bridge.ts";
+
+/// The sibling name an entry moved away from a target gets.
+#[derive(Debug, Clone, Copy)]
+enum Aside {
+    /// Moved away from the target: deleted after a publish, or by the sweep of a later export,
+    /// if the replace policy of that export allows it.
+    Stale,
+    /// Refused by the replace policy and not returned to the target: nothing deletes it.
+    Kept,
+    /// Cleared for deletion and being removed.
+    Trash,
+}
 
 /// Which existing entry at the export target an export may replace.
 ///
@@ -1149,6 +1227,18 @@ enum Look {
 /// A publish asks it under every policy what it may drop.
 fn judge(target: &Path) -> Result<Occupant> {
     judge_looks(target, || look(target))
+}
+
+/// [`judge`] for an entry moved away from a target. A link that leads nowhere is refused, since
+/// one found at the target stays ([`target_is_occupied`]).
+fn judge_aside(path: &Path) -> Result<Occupant> {
+    let occupant = judge(path)?;
+    if occupant == Occupant::Absent && path.is_symlink() {
+        return Err(FilesError::NotAGeneratedPackage {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(occupant)
 }
 
 /// The verdict of repeated looks: the first accepted one, or a refusal that stood.
@@ -1272,9 +1362,25 @@ fn publish_pause(attempt: u32) -> Duration {
     Duration::from_millis(1 << attempt.saturating_sub(1).min(5))
 }
 
+/// Repeats `step` while it fails for a reason that passes by itself (see [`is_contended`]), up to
+/// [`PUBLISH_ATTEMPTS`] times.
+fn retry_contended<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for attempt in 1..PUBLISH_ATTEMPTS {
+        match step() {
+            Err(error) if is_contended(&error) => thread::sleep(publish_pause(attempt)),
+            result => return result,
+        }
+    }
+    step()
+}
+
 /// A point between two renames of a publish, where the unit tests act as another export would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gap {
+    /// The policy accepts what is at the target, and it has not been moved yet.
+    BeforeMove,
+    /// What was moved aside is refused and about to be renamed back.
+    BeforeHandBack,
     /// The target is free or was moved aside, and the staged directory is not at it yet.
     BeforePublish,
     /// The publish rename failed, and the target has not been looked at since.
@@ -1321,6 +1427,13 @@ enum Halt {
 }
 
 impl Halt {
+    fn from_judgement(error: FilesError) -> Self {
+        match error {
+            FilesError::IoError { source, .. } => Self::from_io(source),
+            error => Self::Failed(Stop::Policy(error)),
+        }
+    }
+
     fn from_io(error: io::Error) -> Self {
         if is_contended(&error) {
             Self::Contended(Stop::Io(error))
@@ -1343,8 +1456,9 @@ struct Publication<'a, F> {
     target: &'a DirTarget,
     staged_name: &'a EntryName,
     policy: ReplacePolicy,
-    /// The directories moved aside, oldest first. All are deleted once our own publish succeeded;
-    /// after a failed one, [`Publication::take_previous`] says which must not be.
+    /// The directories moved aside and accepted by `policy` under their new name, oldest first.
+    /// All are deleted once our own publish succeeded; after a failed one,
+    /// [`Publication::take_previous`] says which must not be.
     moved_aside: Vec<EntryName>,
     observe: F,
 }
@@ -1412,13 +1526,14 @@ impl<F: FnMut(Gap)> Publication<'_, F> {
         }
         match self.policy {
             ReplacePolicy::Always => {}
-            ReplacePolicy::GeneratedPackageOnly => match judge(&self.target.path()) {
-                Ok(Occupant::Absent) => return Ok(()),
-                Ok(Occupant::EmptyDir | Occupant::Package) => {}
-                Err(FilesError::IoError { source, .. }) => return Err(Halt::from_io(source)),
-                Err(error) => return Err(Halt::Failed(Stop::Policy(error))),
-            },
+            ReplacePolicy::GeneratedPackageOnly => {
+                let occupant = judge(&self.target.path()).map_err(Halt::from_judgement)?;
+                if occupant == Occupant::Absent {
+                    return Ok(());
+                }
+            }
         }
+        (self.observe)(Gap::BeforeMove);
         let displaced = FileSystem::displace_existing_target(self.target).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 Halt::Contended(Stop::Io(error))
@@ -1426,8 +1541,77 @@ impl<F: FnMut(Gap)> Publication<'_, F> {
                 Halt::from_io(error)
             }
         })?;
+        // The target can have been exchanged since it was judged, and what moved gets deleted.
+        if let Err(refusal) = self.check_moved(&displaced) {
+            return Err(self.hand_back(displaced, refusal));
+        }
         self.moved_aside.push(displaced);
         Ok(())
+    }
+
+    /// Judges what was moved aside as the target was judged.
+    fn check_moved(&self, moved: &EntryName) -> Result<()> {
+        match self.policy {
+            ReplacePolicy::Always => Ok(()),
+            ReplacePolicy::GeneratedPackageOnly => {
+                judge_aside(&self.target.dir().path().join(moved.as_os_str())).map(drop)
+            }
+        }
+    }
+
+    /// Returns what was moved aside, but the policy refuses, to the target. When that is taken by
+    /// then, it is kept under a name no sweep removes, and the error names it.
+    fn hand_back(&mut self, refused: EntryName, refusal: FilesError) -> Halt {
+        let path = self.target.path();
+        // The refusal names where the entry was judged; the caller knows the target.
+        let refusal = match refusal {
+            FilesError::NotAGeneratedPackage { .. } => FilesError::NotAGeneratedPackage {
+                path: path.display().to_string(),
+            },
+            other => other,
+        };
+        (self.observe)(Gap::BeforeHandBack);
+        let Err(rollback) = retry_contended(|| self.move_back(&refused)) else {
+            return Halt::from_judgement(refusal);
+        };
+        let kept = self.keep(refused);
+        Halt::Failed(Stop::Policy(FilesError::RollbackFailed {
+            path: path.display().to_string(),
+            displaced: self
+                .target
+                .dir()
+                .path()
+                .join(kept.as_os_str())
+                .display()
+                .to_string(),
+            source: Stop::Policy(refusal).into_source(),
+            rollback,
+        }))
+    }
+
+    /// Renames `refused` back to the target. A file or a link is hard-linked there instead, since
+    /// a rename would replace one that arrived meanwhile.
+    fn move_back(&self, refused: &EntryName) -> io::Result<()> {
+        let dir = self.target.dir();
+        if dir.entry(refused)? == Some(EntryKind::Dir) {
+            return dir.rename(refused, self.target.name());
+        }
+        dir.hard_link(refused, self.target.name())?;
+        // The content is back; if this fails the second name stays, since the policy refuses it.
+        let _ = dir.remove_file(refused);
+        Ok(())
+    }
+
+    /// Takes `refused` off its `.stale-*` name, which an `Always` export sweeps, and returns the name
+    /// it has then.
+    fn keep(&self, refused: EntryName) -> EntryName {
+        let name = FileSystem::unique_sibling_name(&self.target.path(), Aside::Kept);
+        match EntryName::new(name.as_os_str()) {
+            Ok(kept) if retry_contended(|| self.target.dir().rename(&refused, &kept)).is_ok() => {
+                kept
+            }
+            _ => refused,
+        }
     }
 
     /// Takes the directory to put back out of `moved_aside`: the newest package; without one,
@@ -1521,6 +1705,10 @@ impl<F: FnMut(Gap)> Publication<'_, F> {
             thread::sleep(publish_pause(attempt));
         }
 
+        // A refused entry that is kept elsewhere is the one only its owner can bring back.
+        if let Stop::Policy(kept @ FilesError::RollbackFailed { .. }) = stop {
+            return kept;
+        }
         FilesError::RollbackFailed {
             path: path.display().to_string(),
             displaced: self
@@ -1548,8 +1736,10 @@ impl<F: FnMut(Gap)> Publication<'_, F> {
     }
 
     fn discard(&self, displaced: &EntryName) {
-        FileSystem::remove_artifact_best_effort(
+        FileSystem::delete_aside(
             &self.target.dir().path().join(displaced.as_os_str()),
+            &self.target.path(),
+            self.policy,
         );
     }
 }
@@ -1708,7 +1898,11 @@ impl<'a> Staging<'a> {
     /// Returns an error if `confine_to` is set and either it or the parent of the target fails to
     /// canonicalize or the parent is outside `confine_to`, or if the staging directory cannot be
     /// created in the held parent.
-    fn create(target: &'a DirTarget, confine_to: Option<&Path>) -> Result<Self> {
+    fn create(
+        target: &'a DirTarget,
+        confine_to: Option<&Path>,
+        policy: ReplacePolicy,
+    ) -> Result<Self> {
         let parent = target.dir().path();
         let path = target.path();
 
@@ -1727,7 +1921,7 @@ impl<'a> Staging<'a> {
         // Scoped to this `target`'s own name so it never touches a sibling
         // export's in-flight staging directory (e.g. two `generate` runs for
         // different servers publishing into the same `~/.claude/servers/`).
-        FileSystem::sweep_stale_artifacts(parent, &path);
+        FileSystem::sweep_stale_artifacts(parent, &path, policy);
 
         // A sibling on the same filesystem, so that publishing is one rename. The prefix is
         // scoped to the target's own name for the same reason as the sweep above.
@@ -1847,22 +2041,71 @@ fn flush_staged_export(
     file.sync_all().map_err(|source| io_error(staging, source))
 }
 
-/// Writes file content to a live path: temp file, `fsync`, rename into place.
+/// Replaces the file `name` of `dir` with `content`: a new temporary file, a full sync, a rename.
 ///
-/// `pub(crate)` for the bare top-level files of
+/// Each call writes a temporary file of its own, so of several writers of one file the last rename
+/// wins with its complete content (#941). Nothing that is already on disk is opened: the temporary
+/// file is created exclusively, and the rename replaces a link at `name` without following it
+/// (#501, #504). The umask decides the mode of the file. On failure the temporary file is removed;
+/// a killed process can leave a `.mcp-execution-*.tmp` file behind.
+///
+/// # Errors
+///
+/// Returns the first failure to create, write, sync or rename; the file `name` is then unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use mcp_execution_core::FileTarget;
+/// use mcp_execution_files::replace_file;
+///
+/// let dir = tempfile::tempdir()?;
+/// let target = FileTarget::at(&dir.path().join("SKILL.md"))?;
+///
+/// replace_file(target.dir(), target.name(), b"# Skill")?;
+///
+/// assert_eq!(std::fs::read(target.path())?, b"# Skill");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn replace_file(dir: &HeldDir, name: &EntryName, content: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let (temporary, mut file) = loop {
+        let temporary = temporary_name(NEXT.fetch_add(1, Ordering::Relaxed))?;
+        match dir.create_new_umask(&temporary) {
+            Ok(file) => break (temporary, file),
+            // Left by a killed process of the same id, or planted.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    // Windows refuses the rename for a moment while another writer or a reader holds `name`.
+    let replaced = written.and_then(|()| retry_contended(|| dir.rename(&temporary, name)));
+    if replaced.is_err() {
+        // The first failure is the one to report.
+        let _ = dir.remove_file(&temporary);
+    }
+    replaced
+}
+
+/// The temporary file of number `number`. Its length does not depend on the name it replaces, so
+/// that every name the file system allows can be written.
+fn temporary_name(number: u64) -> io::Result<EntryName> {
+    EntryName::new(format!(
+        ".mcp-execution-{}-{number}.tmp",
+        std::process::id()
+    ))
+    .map_err(io::Error::other)
+}
+
+/// [`replace_file`] by path, for the bare top-level files of
 /// [`crate::builder::FilesBuilder::build_and_export`], which are not staged.
-///
-/// The temp file is opened via [`open_confined_write`], which refuses to follow
-/// a symlink planted at that path ahead of time (issue #504).
 pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
-    let temp_path = path.with_added_extension("tmp");
-    let temp_error = |source| io_error(&temp_path, source);
-
-    let mut file = open_confined_write(&temp_path).map_err(temp_error)?;
-    file.write_all(content.as_bytes()).map_err(temp_error)?;
-    file.sync_all().map_err(temp_error)?;
-
-    fs::rename(&temp_path, path).map_err(|source| io_error(path, source))
+    FileTarget::at(path)
+        .and_then(|target| replace_file(target.dir(), target.name(), content.as_bytes()))
+        .map_err(|source| io_error(path, source))
 }
 
 #[cfg(test)]
@@ -2213,7 +2456,7 @@ mod tests {
     fn staged_over_existing(target: &DirTarget) -> Staging<'_> {
         fs::create_dir_all(target.path()).unwrap();
         fs::write(target.path().join("old.ts"), "old").unwrap();
-        let staging = Staging::create(target, None).unwrap();
+        let staging = Staging::create(target, None, ReplacePolicy::Always).unwrap();
         single_file("/new.ts", "new")
             .write_staged_files(&staging.dir, &ExportOptions::new(), write_in_order)
             .unwrap();
@@ -2263,7 +2506,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let target = DirTarget::at(&temp.path().join("out")).unwrap();
-        let staging = Staging::create(&target, None).unwrap();
+        let staging = Staging::create(&target, None, ReplacePolicy::Always).unwrap();
         let moved = temp.path().join("moved");
         fs::rename(staging.temp.path(), &moved).unwrap();
         std::os::unix::fs::symlink(outside.path(), staging.temp.path()).unwrap();
@@ -2319,7 +2562,12 @@ mod tests {
 
         // Bypass the production age gate (`Duration::ZERO`) to exercise the
         // name-matching logic in isolation, without backdating real mtimes.
-        FileSystem::sweep_stale_artifacts_older_than(temp.path(), &target, Duration::ZERO);
+        FileSystem::sweep_stale_artifacts_older_than(
+            temp.path(),
+            &target,
+            ReplacePolicy::Always,
+            Duration::ZERO,
+        );
 
         assert!(!orphan_staging.exists());
         assert!(!orphan_stale.exists());
@@ -2437,7 +2685,7 @@ mod tests {
         let staging_path = staging.path().to_path_buf();
 
         // Real production threshold: a just-created dir must never be swept.
-        FileSystem::sweep_stale_artifacts(tmp.path(), &target);
+        FileSystem::sweep_stale_artifacts(tmp.path(), &target, ReplacePolicy::Always);
 
         assert!(staging_path.exists(), "a fresh sibling must not be swept");
     }
@@ -2453,7 +2701,12 @@ mod tests {
             .unwrap();
         let staging_path = staging.keep(); // disown so the assert below is meaningful
 
-        FileSystem::sweep_stale_artifacts_older_than(tmp.path(), &target, Duration::ZERO);
+        FileSystem::sweep_stale_artifacts_older_than(
+            tmp.path(),
+            &target,
+            ReplacePolicy::Always,
+            Duration::ZERO,
+        );
 
         assert!(
             !staging_path.exists(),
@@ -2476,7 +2729,12 @@ mod tests {
             .join(format!(".{}.stale-fake", FileSystem::target_stem(&target)));
         fs::write(&stale_file, "displaced file content").unwrap();
 
-        FileSystem::sweep_stale_artifacts_older_than(tmp.path(), &target, Duration::ZERO);
+        FileSystem::sweep_stale_artifacts_older_than(
+            tmp.path(),
+            &target,
+            ReplacePolicy::Always,
+            Duration::ZERO,
+        );
 
         assert!(
             !stale_file.exists(),
@@ -2611,7 +2869,7 @@ mod tests {
         let target = DirTarget::at(&temp.path().join("out")).unwrap();
         fs::create_dir(target.path()).unwrap();
         fs::write(target.path().join("thesis.txt"), "important").unwrap();
-        let staging = Staging::create(&target, None).unwrap();
+        let staging = Staging::create(&target, None, ReplacePolicy::Always).unwrap();
         let staging_path = staging.temp.path().to_path_buf();
 
         let result = staging.publish(ReplacePolicy::GeneratedPackageOnly);
@@ -2843,24 +3101,95 @@ mod tests {
         assert!(result.unwrap_err().is_resource_limit_exceeded());
     }
 
-    /// A symlink pre-planted at the predictable `path.tmp` staging path must not be followed by
-    /// `write_file_atomic`'s temp-file write (issue #504) — the write must fail rather than land
-    /// on whatever the symlink points at.
+    /// #504: the temporary file is created exclusively, so nothing planted at its name is
+    /// followed.
     #[test]
     #[cfg(unix)]
-    fn test_write_file_atomic_rejects_a_symlink_planted_at_the_tmp_path() {
+    fn test_write_file_atomic_follows_no_link_planted_at_a_temporary_name() {
         let base = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let outside_file = outside.path().join("real.ts");
-
         let target_path = base.path().join("tool.ts");
-        let tmp_path = target_path.with_added_extension("tmp");
-        std::os::unix::fs::symlink(&outside_file, &tmp_path).unwrap();
+        let planted: Vec<_> = (0..64)
+            .map(|number| {
+                base.path()
+                    .join(temporary_name(number).unwrap().as_os_str())
+            })
+            .chain([base.path().join("tool.ts.tmp")])
+            .collect();
+        for link in &planted {
+            std::os::unix::fs::symlink(&outside_file, link).unwrap();
+        }
 
-        let result = write_file_atomic(&target_path, "attacker-controlled");
+        write_file_atomic(&target_path, "content").unwrap();
 
-        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&target_path).unwrap(), "content");
         assert!(!outside_file.exists());
+        assert!(planted.iter().all(|link| link.is_symlink()));
+    }
+
+    /// #941: the file of the old shared name belongs to someone else.
+    #[test]
+    fn test_write_file_atomic_leaves_the_file_of_another_writer_alone() {
+        let base = TempDir::new().unwrap();
+        let other = base.path().join("tool.ts.tmp");
+        fs::write(&other, "half written").unwrap();
+
+        write_file_atomic(&base.path().join("tool.ts"), "content").unwrap();
+
+        assert_eq!(fs::read_to_string(&other).unwrap(), "half written");
+    }
+
+    /// #941: writers of one file do not disturb each other.
+    #[test]
+    #[cfg(unix)]
+    fn test_concurrent_writers_each_publish_their_complete_content() {
+        let base = TempDir::new().unwrap();
+        let target = base.path().join("tool.ts");
+        let contents = ["a".repeat(100_000), "b".repeat(200_000)];
+        write_file_atomic(&target, &contents[0]).unwrap();
+
+        std::thread::scope(|scope| {
+            for content in &contents {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        write_file_atomic(&target, content).unwrap();
+                        assert!(contents.contains(&fs::read_to_string(&target).unwrap()));
+                    }
+                });
+            }
+        });
+
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn test_write_file_atomic_removes_its_temporary_file_when_the_rename_fails() {
+        let base = TempDir::new().unwrap();
+        let target = base.path().join("tool.ts");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "").unwrap();
+
+        assert!(write_file_atomic(&target, "content").is_err());
+
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+    }
+
+    /// A temporary name derived from the target's would exceed the limit of the file system.
+    #[test]
+    #[cfg(unix)]
+    fn test_write_file_atomic_writes_the_longest_name_with_the_mode_of_the_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = TempDir::new().unwrap();
+        let target = base.path().join("n".repeat(255));
+        let plain = base.path().join("plain");
+        fs::write(&plain, "").unwrap();
+
+        write_file_atomic(&target, "content").unwrap();
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&target), mode(&plain));
     }
 
     fn write_one(directory: &Path, content: &str) -> Result<()> {
@@ -3124,7 +3453,7 @@ mod tests {
             dir,
             temp: staged,
             ..
-        } = Staging::create(&target, None).unwrap();
+        } = Staging::create(&target, None, ReplacePolicy::Always).unwrap();
         let mut attempts = 0;
 
         let outcome = Publication {
@@ -3169,7 +3498,7 @@ mod tests {
             dir,
             temp: staged,
             ..
-        } = Staging::create(&target, None).unwrap();
+        } = Staging::create(&target, None, ReplacePolicy::Always).unwrap();
         single_file("/new.ts", "new")
             .write_staged_files(&dir, &ExportOptions::new(), write_in_order)
             .unwrap();
@@ -3272,12 +3601,30 @@ mod tests {
                 write_package(output, "other");
             }
             Gap::PublishFailed => fs::remove_dir_all(output).unwrap(),
-            Gap::BeforeRestore | Gap::RestoreFailed | Gap::OccupantSeen => {}
+            _ => {}
         });
 
         assert_matches!(outcome, Err(FilesError::IoError { .. }));
         assert_eq!(attempts, PUBLISH_ATTEMPTS);
         assert!(output.join("old").is_file());
+        assert_eq!(entries(&temp), ["out"]);
+    }
+
+    #[test]
+    fn test_publish_outlasts_a_long_run_of_lost_attempts() {
+        let temp = TempDir::new().unwrap();
+        let mut lost = 0;
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| {
+            if gap == Gap::BeforePublish && lost < 40 {
+                lost += 1;
+                write_package(output, "other");
+            }
+        });
+
+        outcome.unwrap();
+        assert_eq!(lost, 40);
+        assert!(output.join("new.ts").is_file());
         assert_eq!(entries(&temp), ["out"]);
     }
 
@@ -3290,7 +3637,7 @@ mod tests {
         let target = DirTarget::at(&output).unwrap();
         let Staging {
             dir, temp: staged, ..
-        } = Staging::create(&target, None).unwrap();
+        } = Staging::create(&target, None, ReplacePolicy::Always).unwrap();
 
         // The publish fails for good, and another export publishes before the restore.
         let result = Publication {
@@ -3391,6 +3738,289 @@ mod tests {
         assert_eq!(attempts, 2);
         assert!(!output.join("foreign.ts").exists());
         assert!(output.join("other").is_file());
+    }
+
+    /// #942: a directory the policy refuses arrives between the check and the move.
+    #[test]
+    fn test_publish_returns_a_hand_written_directory_that_arrived_before_the_move() {
+        let temp = TempDir::new().unwrap();
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| {
+            if gap == Gap::BeforeMove {
+                fs::remove_dir_all(output).unwrap();
+                write_hand_written(output);
+            }
+        });
+
+        assert_matches!(
+            outcome,
+            Err(FilesError::NotAGeneratedPackage { path }) if Path::new(&path) == output
+        );
+        assert!(output.join("thesis.txt").is_file());
+        assert_eq!(entries(&temp), ["out"]);
+    }
+
+    /// #942: the refused directory cannot go back, so it is kept where no sweep deletes it.
+    #[test]
+    fn test_publish_keeps_a_refused_directory_when_the_target_is_taken_again() {
+        let temp = TempDir::new().unwrap();
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| match gap {
+            Gap::BeforeMove => {
+                fs::remove_dir_all(output).unwrap();
+                write_hand_written(output);
+            }
+            Gap::BeforeHandBack => write_package(output, "other"),
+            _ => {}
+        });
+
+        let Err(FilesError::RollbackFailed { displaced, .. }) = outcome else {
+            panic!("expected RollbackFailed, got {outcome:?}");
+        };
+        FileSystem::sweep_stale_artifacts_older_than(
+            temp.path(),
+            &output,
+            ReplacePolicy::Always,
+            Duration::ZERO,
+        );
+        assert!(Path::new(&displaced).join("thesis.txt").is_file());
+        assert!(output.join("other").is_file());
+        assert_eq!(entries(&temp).len(), 2);
+    }
+
+    /// #942: a link that leads nowhere stays, also when it arrives after the check.
+    #[cfg(unix)]
+    #[test]
+    fn test_publish_returns_a_dangling_link_that_arrived_before_the_move() {
+        let temp = TempDir::new().unwrap();
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| {
+            if gap == Gap::BeforeMove {
+                fs::remove_dir_all(output).unwrap();
+                std::os::unix::fs::symlink("missing", output).unwrap();
+            }
+        });
+
+        assert_matches!(outcome, Err(FilesError::NotAGeneratedPackage { .. }));
+        assert_eq!(fs::read_link(output).unwrap(), Path::new("missing"));
+        assert_eq!(entries(&temp), ["out"]);
+    }
+
+    /// #942: the same for a file, which a rename back would put over a newer one.
+    #[test]
+    fn test_publish_returns_a_refused_file_without_replacing_a_newer_one() {
+        for newer in [None, Some("newer")] {
+            let temp = TempDir::new().unwrap();
+
+            let (outcome, output) = publish_observed(&temp, |gap, output, _| match gap {
+                Gap::BeforeMove => {
+                    fs::remove_dir_all(output).unwrap();
+                    fs::write(output, "older").unwrap();
+                }
+                Gap::BeforeHandBack => {
+                    if let Some(newer) = newer {
+                        fs::write(output, newer).unwrap();
+                    }
+                }
+                _ => {}
+            });
+
+            assert_eq!(
+                fs::read_to_string(&output).unwrap(),
+                newer.unwrap_or("older")
+            );
+            match outcome {
+                Err(FilesError::NotAGeneratedPackage { .. }) if newer.is_none() => {
+                    assert_eq!(entries(&temp), ["out"]);
+                }
+                Err(FilesError::RollbackFailed { displaced, .. }) if newer.is_some() => {
+                    assert_eq!(fs::read_to_string(displaced).unwrap(), "older");
+                }
+                other => panic!("unexpected outcome for {newer:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// The kept entry stays named also when an earlier attempt moved a package aside that cannot
+    /// go back either.
+    #[test]
+    fn test_publish_names_the_refused_directory_rather_than_a_displaced_package() {
+        let temp = TempDir::new().unwrap();
+        let mut moves = 0;
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| match gap {
+            Gap::BeforePublish => write_package(output, "other"),
+            Gap::BeforeMove => {
+                moves += 1;
+                if moves == 2 {
+                    fs::remove_dir_all(output).unwrap();
+                    write_hand_written(output);
+                }
+            }
+            Gap::BeforeHandBack => write_hand_written(output),
+            _ => {}
+        });
+
+        let Err(FilesError::RollbackFailed { displaced, .. }) = outcome else {
+            panic!("expected RollbackFailed, got {outcome:?}");
+        };
+        assert!(displaced.contains(".kept-"), "{displaced}");
+        assert!(Path::new(&displaced).join("thesis.txt").is_file());
+        assert!(output.join("thesis.txt").is_file());
+    }
+
+    /// Sets the mtime of `path` past the age at which a sweep takes it.
+    #[cfg(unix)]
+    fn age(path: &Path) {
+        let past = SystemTime::now() - 2 * STALE_ARTIFACT_MIN_AGE;
+        fs::File::open(path).unwrap().set_modified(past).unwrap();
+    }
+
+    /// #942: what another export has yet to judge can carry an old mtime, so age is not enough.
+    #[cfg(unix)]
+    #[test]
+    fn test_export_sweeps_an_old_package_but_no_old_hand_written_directory() {
+        let temp = TempDir::new().unwrap();
+        let [hand_written, package, partly_removed] =
+            [".out.stale-1-1-1", ".out.stale-1-1-2", ".out.trash-1-1-3"]
+                .map(|name| temp.path().join(name));
+        write_hand_written(&hand_written);
+        write_package(&package, "old");
+        write_hand_written(&partly_removed);
+        let dangling = temp.path().join(".out.stale-1-1-4");
+        std::os::unix::fs::symlink("missing", &dangling).unwrap();
+        for path in [&hand_written, &package, &partly_removed] {
+            age(path);
+        }
+
+        // The age of the link cannot be set without following it.
+        FileSystem::sweep_stale_artifacts_older_than(
+            temp.path(),
+            &temp.path().join("out"),
+            ReplacePolicy::GeneratedPackageOnly,
+            Duration::ZERO,
+        );
+        package_export(&temp.path().join("out")).unwrap();
+
+        assert!(hand_written.join("thesis.txt").is_file());
+        assert!(dangling.is_symlink());
+        assert!(!package.exists());
+        assert!(!partly_removed.exists());
+        assert_eq!(entries(&temp).len(), 3);
+    }
+
+    /// #942: a writer that holds an empty directory fills it after the export accepted it.
+    #[test]
+    fn test_publish_deletes_no_directory_filled_after_it_was_judged_empty() {
+        let temp = TempDir::new().unwrap();
+
+        let (outcome, output) = publish_observed(&temp, |gap, output, _| match gap {
+            Gap::BeforeMove => {
+                fs::remove_dir_all(output).unwrap();
+                fs::create_dir(output).unwrap();
+            }
+            Gap::BeforePublish => {
+                let moved = entries(&temp)
+                    .into_iter()
+                    .find(|name| name.to_string_lossy().contains(".stale-"))
+                    .unwrap();
+                fs::write(temp.path().join(moved).join("thesis.txt"), "important").unwrap();
+            }
+            _ => {}
+        });
+
+        outcome.unwrap();
+        assert!(output.join("new.ts").is_file());
+        let kept = entries(&temp)
+            .into_iter()
+            .filter(|name| temp.path().join(name).join("thesis.txt").is_file())
+            .count();
+        assert_eq!(kept, 1);
+    }
+
+    /// The fill can also come between the judgement and the removal.
+    #[test]
+    fn test_removing_what_was_judged_empty_is_not_recursive() {
+        let temp = TempDir::new().unwrap();
+        let moved = temp.path().join(".out.stale-1-1-1");
+        write_hand_written(&moved);
+
+        FileSystem::remove_judged(&moved, &temp.path().join("out"), Occupant::EmptyDir);
+
+        assert!(moved.join("thesis.txt").is_file());
+    }
+
+    /// Root removes the tree whole, and then nothing is left to tell the names apart.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_removal_cut_short_leaves_only_a_trash_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let moved = temp.path().join(".out.stale-1-1-1");
+        write_package(&moved, "old");
+        write_hand_written(&moved.join("locked"));
+        let lock = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock(&moved.join("locked"), 0o555);
+
+        FileSystem::delete_aside(&moved, &temp.path().join("out"), ReplacePolicy::Always);
+
+        let left = entries(&temp);
+        for name in &left {
+            lock(&temp.path().join(name).join("locked"), 0o755);
+        }
+        assert!(
+            left.iter()
+                .all(|name| name.to_string_lossy().starts_with(".out.trash-")),
+            "{left:?}"
+        );
+    }
+
+    #[test]
+    fn test_retry_contended_repeats_only_what_passes_by_itself() {
+        let mut calls = 0;
+        retry_contended(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(io::ErrorKind::ResourceBusy.into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let refused: io::Result<()> = retry_contended(|| {
+            calls += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_publish_removes_a_replaced_link_to_an_empty_directory_and_not_what_it_names() {
+        let temp = TempDir::new().unwrap();
+        let empty = temp.path().join("empty");
+        let target = temp.path().join("out");
+        fs::create_dir(&empty).unwrap();
+        std::os::unix::fs::symlink(&empty, &target).unwrap();
+
+        package_export(&target).unwrap();
+
+        assert!(target.join("index.ts").is_file());
+        assert!(empty.is_dir());
+        assert_eq!(entries(&temp).len(), 2);
+    }
+
+    /// A directory the replace policy refuses.
+    fn write_hand_written(path: &Path) {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("thesis.txt"), "important").unwrap();
     }
 
     fn package_export(target: &Path) -> Result<()> {

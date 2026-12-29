@@ -934,6 +934,7 @@ pub enum ConfinementError {
     WrongTargetKind { path: String },
     CreateDir { path: String, source: std::io::Error },
     Io(#[from] std::io::Error),
+    Write(#[source] std::io::Error),
 }
 impl EntryName {
     pub fn new(name: impl Into<OsString>) -> Result<Self, InvalidEntryName>;
@@ -950,6 +951,7 @@ impl HeldDir {                // every method but path() blocks
     pub fn obtain_dir(&self, name: &EntryName) -> Result<HeldDir, ConfinementError>;
     pub fn open_write(&self, name: &EntryName) -> io::Result<File>;
     pub fn create_new(&self, name: &EntryName) -> io::Result<File>;
+    pub fn create_new_umask(&self, name: &EntryName) -> io::Result<File>; // #941
     pub fn rename(&self, from: &EntryName, to: &EntryName) -> io::Result<()>;
     pub fn publish_dir(&self, child: HeldDir, from: &EntryName, to: &EntryName) -> Result<(), PublishError>;
     pub fn hard_link(&self, from: &EntryName, to: &EntryName) -> io::Result<()>;
@@ -959,6 +961,7 @@ impl HeldDir {                // every method but path() blocks
 impl FileTarget { pub async fn write(self, content: &[u8]) -> Result<(), ConfinementError>; }
 pub async fn write_confined_file(path: &Path, content: &[u8]) -> Result<(), ConfinementError>;
 pub fn open_confined_write(path: &Path) -> std::io::Result<std::fs::File>;
+pub fn spells_a_file(path: &Path) -> bool; // #944
 pub fn open_regular_file(path: &Path) -> Result<std::fs::File, RegularFileError>;
 #[non_exhaustive]
 pub enum RegularFileError { NotFound, Link, NotRegularFile, Io(#[source] std::io::Error) }
@@ -980,12 +983,13 @@ export cannot be given a file target.
 | `resolve_confined_segment` | none | Creates the base when missing, never the segment, and holds the base only. A linked segment is `SegmentIsSymlink`, another non-directory `NotADirectory`, a bad segment `InvalidSegment` | the entry can change afterwards |
 | `HeldDir::entry` | none | Does not follow the name and never holds the child, not even briefly | |
 | `open_dir`, `obtain_dir` | none | The only calls that hold a child. A link or a gap is `Escape`, a non-directory `NotADirectory`; `obtain_dir` creates a missing one first | |
-| `open_write`, `create_new`, `remove_file`, `hard_link` | none | Act in the held directory, also after it was renamed or a link took its old path (Unix). The last name is never followed. `open_write` creates or truncates a regular file and refuses anything else without blocking (see "Write opens" below); `create_new` fails on any existing entry and gives `0600` on Unix | `open_write` writes through an existing hard link |
+| `open_write`, `create_new`, `create_new_umask`, `remove_file`, `hard_link` | none | Act in the held directory, also after it was renamed or a link took its old path (Unix). The last name is never followed. `open_write` creates or truncates a regular file and refuses anything else without blocking (see "Write opens" below); `create_new` fails on any existing entry and gives `0600` on Unix; `create_new_umask` fails the same way and lets the umask decide the mode, for a file others may read once renamed into place | `open_write` writes through an existing hard link |
 | `rename` | none | Both names are in this directory. A non-directory source replaces a file or a link itself, never its target. A directory source needs a free name or, on Unix, an empty directory; onto a link it fails | |
 | `publish_dir` | `child` was opened from `self` under `from`; no other handle on or below it | Consumes `child`. Renames nothing and fails unless `from` still names it (same device and inode on Unix; on Windows the handle is closed first and the entry must be a real directory), then as `rename`. On error nothing was renamed, and `PublishError::child` gives the directory back for a retry unless `from` was found to no longer name it (#933): the same handle on Unix, on Windows one opened again by name, waiting about 50 ms for an access or sharing violation to pass (`None` if it still fails) | an exchange between that check and the rename publishes the exchanged entry, though no file was written outside; on Windows also an exchange while the handle is closed |
 | `path()` | none | For messages, results, reads and best-effort cleanup | writing through it gives up the guarantee |
 | `FileTarget::at`, `DirTarget::at` | the caller trusts the parent path | Follow links in the parent, hold it and take the last component as the name; an empty parent is `.`, a path without a file name is `InvalidInput`. A spelling ending in a separator or `/.` is `InvalidInput` for `FileTarget::at`; `DirTarget::at` accepts it for a directory or a missing entry and returns `NotADirectory` for a file or a link. `path()` returns the given spelling | no confinement |
-| `FileTarget::write` | none | Open and write run in one blocking task, so a dropped future leaves no empty file. A link at the name is `Io` and its target is unchanged | |
+| `spells_a_file` | none | `true` exactly when the path has a file name and its spelling ends in it, so not in a separator or `/.`: the spellings `FileTarget::at` accepts. A caller that creates the parent asks this first, so that a refused path leaves nothing behind (#944) | says nothing about what is on disk |
+| `FileTarget::write` | none | Open and write run in one blocking task, so a dropped future leaves no empty file. Every failure of the open or the write is `Write` (#943); a link at the name is one, and its target is unchanged | |
 
 **The walk (issue #777).** Stated in Lean as CONF-001 to CONF-005 of [[../formal/spec]].
 
@@ -1080,19 +1084,21 @@ the name. Anything else is refused without blocking and keeps its content.
 - A refusal made by these checks is an `io::Error` whose inner error is the `RegularFileError` (`get_ref`):
   `ErrorKind::AlreadyExists` for `Link`, `ErrorKind::InvalidInput` for `NotRegularFile`.
 - `create_new` is unchanged.
+- `FileTarget::write` returns a failed open or write as `ConfinementError::Write` ("failed to write confined file",
+  #943), so it does not read as a failure of the walk (`Io`). The `io::Error` above is its source.
 
 **`write_confined_file` and `open_confined_write`** open a path for callers that did no walk. They guard the last
 component only: a symlinked parent directory is followed and a hard link is written through. `write_confined_file` runs
 open and write in one `spawn_blocking`, so a dropped future leaves no 0-byte file; `open_confined_write` is
-synchronous. A caller that holds a `HeldDir` or a `FileTarget` uses those instead. The only workspace callers of
-`open_confined_write` outside this module are `state_dir::create_private_file` and `mcp-execution-files`'
-`build_and_export` path.
+synchronous. A caller that holds a `HeldDir` or a `FileTarget` uses those instead. The only workspace caller of
+`open_confined_write` outside this module is `state_dir::create_private_file`.
 
 `ConfinementError` is a closed set every caller maps with a **total, 1:1** `From` impl into its
 own error enum (`mcp-server::OutputDirError`, `mcp-skill::OutputPathError`). `WrongTargetKind` is
 `OutputPathError::NotAFile`. `SegmentIsSymlink` maps to `ServerDirIsSymlink`/`ServerIdIsSymlink`.
 `InvalidSegment` maps to `OutputDirError::InvalidServerId`; in `mcp-skill`, whose caller already
-holds a `ServerSlug`, it has no variant and is reported as `Io` (#691). The other variants map by
+holds a `ServerSlug`, it has no variant and is reported as `Io` (#691). `Write` comes from
+`FileTarget::write` only, never from a walk, so neither impl names it. The other variants map by
 name. The absolute-path, `..` and file-name pre-checks (`relative_subpath`/`relative_target`) stay
 in each crate, since an absent path means "use the segment directory as-is" for `mcp-server` but
 "use the default `SKILL.md`" for `mcp-skill`.
@@ -1385,7 +1391,7 @@ a capture of the function. The `untrusted_text` section of `mcp-codegen`'s `shar
 |---|---|
 | `mcp-introspector` | `counted`, `state_dir::*`, `lower_hex`, `REDACTED_PLACEHOLDER`, `read_bounded`, `BoundedBytes`, `open_regular_file` (the last six for the sign-in store, #897; `counted` to `read_bounded` workspace-internal), `ServerConfig`, `ServerId`, `ToolName`, `Transport`, `validate_server_config`, `Error`/`Result`, `SignInReason`, `annotations::{AnnotationTitle, Hint, ToolAnnotations}` |
 | `mcp-codegen` | `Error`/`Result`, `is_reserved_device_name` and `counted` (workspace-internal), `metadata::*` (writes `_meta.json`, v3), `annotations::*`, `provenance::{ToolDigestEntry, DefinitionFingerprint}` (with `annotations`), `untrusted::{MAX_UNTRUSTED_FIELD_LEN, MAX_VARIATION_SELECTOR_RUN, MAX_TOTAL_VARIATION_SELECTORS}` and `untrusted::BARE_IDENTIFIER_PATTERN` (rendered into the bridge), `helper_protocol::*` (rendered into the bridge via `BridgeContext`), `provenance::ToolEntryDigest` |
-| `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::{DirTarget, HeldDir, EntryName}` (#912) and `open_confined_write` (issue #504) |
+| `mcp-files` | `Error`/`Result` indirectly via `mcp-codegen`; `confinement::{DirTarget, FileTarget, HeldDir, EntryName}` (#912, #941) |
 | `mcp-skill` | `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `sanitize_path_for_error`, `contains_parent_dir`, `is_reserved_device_name` (workspace-internal), `ServerSlug`, `ServerId`, `ServerIdSlugError`, `MAX_SERVER_ID_LENGTH`, `untrusted::*`, `metadata::*` (including `read_server_metadata_async`), `confinement::{ConfinementError, EntryName, HeldDir, FileTarget, resolve_confined_dir, resolve_confined_file}` |
 | `mcp-server` | `ServerConfig`, `ServerId`, `ServerSlug`, `ServerIdSlugError`, `sanitize_path_for_error`, `contains_parent_dir`, `untrusted::*`, `metadata::{CATALOG_FILE_NAME, INDEX_FILE_NAME, METADATA_FILE_NAME, ServerMetadata}`, `cli::{LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `confinement::{ConfinementError, DirTarget, FileTarget, resolve_confined_segment, resolve_confined_existing}` |
 | `mcp-cli` | `state_dir::*`, `read_bounded`, `BoundedBytes`, `counted` (workspace-internal), `cli::{OutputFormat, ExitCode, LogFormat, LogFormatChoice, REJECTED_LOG_FORMAT_ENV_WARNING, RmcpLogCap}`, `rmcp_log_cap_targets!`, `helper_protocol::*` (including `ResultSource`), `metadata::{read_server_metadata, read_server_metadata_async, MetadataReadError}`, `ServerConfig`/`ServerConfigBuilder`, `ServerSlug`, `ServerIdSlugError`, `provenance::{ConfigFingerprint, DefinitionFingerprint, ToolDigest, ToolDigestEntry, ToolEntryDigest}`, `RedactedItems`/`RedactedUrl`, `Error` (for exit-code classification), `open_regular_file` (`catalog`, #719), `confinement::{EntryName, FileTarget, HeldDir, resolve_confined_dir}` (`skill`, #912) |
@@ -1519,7 +1525,7 @@ digest, so it is Ask First and lands only with a schema bump.
 | `ServerConfig`, `ServerConfigBuilder`, `Transport`, `KeyExchangePolicy` | configuration | Validation runs at construction |
 | `validate_server_config`, `validate_url_scheme`, the `MAX_ARG_*`, `MAX_ENV_*`, `MAX_HEADER_*`, `MAX_URL_LEN` bounds | validation | The bound values are documented limits (`NFR-COM-040`) |
 | `HomeDir`, `HomeDirError`, `ClaudeDir`, `ServersDir`, `SkillsDir`, `expand_home` | directories | One resolution of home, Claude Code, servers and skills directories |
-| `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `EntryName`, `InvalidEntryName`, `HeldDir`, `PublishError`, `FileTarget`, `DirTarget`, `EntryKind`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_dir`, `resolve_confined_file`, `resolve_confined_segment`, `resolve_confined_existing`, `write_confined_file` | path confinement | Shared by the other crates. `resolve_confined_path` and `ConfinementTarget` are removed (breaking, #912) |
+| `contains_parent_dir`, `first_disallowed_identifier_char`, `sanitize_path_for_error`, `validate_path_segment`, `ConfinementError`, `EntryName`, `InvalidEntryName`, `HeldDir`, `PublishError`, `FileTarget`, `DirTarget`, `EntryKind`, `RegularFileError`, `open_confined_write`, `open_regular_file`, `resolve_confined_dir`, `resolve_confined_file`, `resolve_confined_segment`, `resolve_confined_existing`, `spells_a_file`, `write_confined_file` | path confinement | Shared by the other crates. `resolve_confined_path` and `ConfinementTarget` are removed (breaking, #912) |
 | `REDACTED_PLACEHOLDER`, `RedactedItems`, `RedactedMapValues`, `RedactedUrl`, `redact_urls_in_text` | redaction | Hand-written `Debug` discipline of the workspace |
 | module `annotations` | tool annotations | `Hint`, `AnnotationTitle`, `ToolAnnotations` (`not_stated()`, no `Default`) |
 | module `cli` | CLI contract types | `OutputFormat`, `LogFormat`, `ExitCode` (values frozen by `NFR-COM-061`), `ServerConnectionString`, `LOG_FORMAT_ENV_VAR` |

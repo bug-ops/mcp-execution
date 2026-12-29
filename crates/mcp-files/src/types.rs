@@ -132,17 +132,18 @@ pub enum FilesError {
         source: std::io::Error,
     },
 
-    /// The publish step failed and the directory it had moved aside was not put back: the export
-    /// target is missing, or something that is no generated package has taken it, and the
-    /// previous content sits at `displaced`.
+    /// The publish step failed and what it had moved aside was not put back: the export target is
+    /// missing, or something that is no generated package has taken it, and what was moved sits at
+    /// `displaced`. That is the previous output, or an entry the replace policy refused only once
+    /// it was moved aside (#942).
     #[error(
-        "I/O error at {path}; the previous directory could not be restored ({rollback}) and \
-         remains at {displaced}: save it before the next export, which may delete it"
+        "I/O error at {path}; what was moved aside could not be put back ({rollback}) and \
+         remains at {displaced}: move it to a place of your own"
     )]
     RollbackFailed {
         /// The export target, now missing or holding something else.
         path: String,
-        /// The sibling that holds the previous content.
+        /// The sibling that holds what was moved aside.
         displaced: String,
         /// The error that stopped the publish step.
         source: std::io::Error,

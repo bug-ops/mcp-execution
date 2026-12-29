@@ -82,7 +82,7 @@ pub mod types;
 
 // Re-export main types
 pub use builder::FilesBuilder;
-pub use filesystem::{ExportOptions, FileSystem, ReplacePolicy};
+pub use filesystem::{ExportOptions, FileSystem, ReplacePolicy, replace_file};
 pub use types::{FileEntry, FilePath, FilesError, FilesResourceKind, Result};
 
 /// Compiles the README examples as doctests.

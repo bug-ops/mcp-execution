@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **`mcp-execution-core`**: a failed `FileTarget::write` is `ConfinementError::Write` instead of `Io`; issue #943 (#953)
 - **`mcp-execution-core`**: writes refuse FIFOs, sockets and other special files, and on Windows also deduplicated files and cloud placeholders; `HeldDir::publish_dir` returns `PublishError`, and `ensure_private_dir_below` refuses a relative root; issues #934, #931, #938 (#945)
 - **`mcp-execution-files`**: exports deeper than 64 directories are refused with `FilesResourceKind::ExportDepth`, and the `RollbackFailed` message changed; issues #935, #933 (#945)
 - **`mcp-execution-introspector`**: `SignInStore::new` takes the state root instead of the store directory; issue #938 (#945)
@@ -52,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`mcp-execution-core`, `-files`**: `HeldDir::create_new_umask`, `spells_a_file` and `replace_file`; issues #941, #944 (#953)
 - **`mcp-execution-files`**: `FileSystem::export_to_target` publishes into a held directory; issue #912 (#940)
 - **Workspace**: Lean statements for `DefinitionFingerprint` and `resolve_confined_existing`; issue #915 (#940)
 - **Workspace**: a Lean model and proofs of path confinement, provenance digests and the environment name check, compared with the code by differential tests; issue #777 (#919)
@@ -84,6 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`mcp-execution-files`**: an export no longer deletes an entry the replace policy refuses when it arrives during the publish or through a concurrent export, and the `RollbackFailed` message changed; issue #942 (#953)
+- **`mcp-execution-files`, `-cli`**: concurrent writers of one file use their own temporary files, and `<name>.tmp` is no longer touched; issue #941 (#953)
+- **`mcp-execution-cli`**: a refused `skill --output` creates no directories; issue #944 (#953)
+- **`mcp-execution-server`**: `save_skill` reports a write to a special file as `invalid_params`; issue #943 (#953)
+- **`mcp-execution-files`**: concurrent exports on Windows get 200 publish attempts instead of 20 before they fail; issue #942 (#953)
+- **CI**: one corrupt coverage profile no longer fails the coverage job; issue #946 (#953)
 - **`mcp-execution-cli`, `-server`**: a FIFO at a write target no longer hangs `skill` and `save_skill`; issue #934 (#945)
 - **`mcp-execution-files`**: concurrent exports of one target from several processes succeed, and the export benchmark runs every group; issues #933, #932 (#945)
 - **`mcp-execution-core`**: a segment spelled in another case no longer refuses in-segment links; issue #918 (#940)

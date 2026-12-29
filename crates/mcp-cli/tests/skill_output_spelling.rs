@@ -47,3 +47,24 @@ fn skill_output_spelled_as_a_directory_writes_no_file() {
     assert!(out.stderr.contains("names a directory"), "{}", out.stderr);
     assert!(!reports.exists());
 }
+
+/// #944: a refused `--output` creates nothing, not even the parent directories.
+#[test]
+fn skill_output_spelled_as_a_directory_creates_no_parent() {
+    if !require_node("skill_output_spelled_as_a_directory_creates_no_parent") {
+        return;
+    }
+    let sb = Sandbox::new();
+    sb.generate();
+    let parent = sb.root.join("a");
+
+    for suffix in ["/", "/."] {
+        let output = format!("{}/b/notes{suffix}", parent.display());
+
+        let out = sb.cli(&["skill", "--server", "fixture", "--output", &output]);
+
+        assert_ne!(out.code, Some(0), "{}", out.stdout);
+        assert!(out.stderr.contains("names a directory"), "{}", out.stderr);
+        assert!(!parent.exists(), "{output}");
+    }
+}
