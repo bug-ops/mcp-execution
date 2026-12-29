@@ -48,6 +48,11 @@ mod unix {
         access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
     }
 
+    /// Read and write for everybody, which the umask narrows.
+    fn umask_mode() -> Mode {
+        Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH
+    }
+
     fn open_dir(parent: impl AsFd, path: &Path) -> io::Result<OwnedFd> {
         let flags = open_flags();
         Ok(retry_on_intr(|| {
@@ -111,12 +116,15 @@ mod unix {
 
         /// Creates or truncates the regular file `name`; the umask decides the mode of a new one.
         pub(in super::super) fn open_write(&self, name: &EntryName) -> io::Result<File> {
-            let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
-            regular_for_write(self.open_file(name, OFlags::TRUNC | OFlags::NONBLOCK, mode))
+            regular_for_write(self.open_file(name, OFlags::TRUNC | OFlags::NONBLOCK, umask_mode()))
         }
 
         pub(in super::super) fn create_new(&self, name: &EntryName) -> io::Result<File> {
             self.open_file(name, OFlags::EXCL, Mode::RUSR | Mode::WUSR)
+        }
+
+        pub(in super::super) fn create_new_umask(&self, name: &EntryName) -> io::Result<File> {
+            self.open_file(name, OFlags::EXCL, umask_mode())
         }
 
         pub(in super::super) fn rename(&self, from: &EntryName, to: &EntryName) -> io::Result<()> {
@@ -301,6 +309,11 @@ mod windows {
                 .write(true)
                 .create_new(true)
                 .open(self.join(name))
+        }
+
+        /// Windows has no umask: a new file inherits the access list of its directory either way.
+        pub(in super::super) fn create_new_umask(&self, name: &EntryName) -> io::Result<File> {
+            self.create_new(name)
         }
 
         pub(in super::super) fn rename(&self, from: &EntryName, to: &EntryName) -> io::Result<()> {

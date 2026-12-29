@@ -645,8 +645,9 @@ behind — the same side effect `save_skill`'s own default-path resolution has.
 A custom `--output` path's parent directory is created only *after* the
 `--overwrite` gate; the path then becomes a `FileTarget::at`, which holds that
 parent. The command reports the path as the user spelled it. An `--output`
-ending in a path separator or `/.` is refused, so it never stands for a file of
-that name.
+ending in a path separator or `/.` is refused by `validate_output_path`
+(`mcp_execution_core::spells_a_file`), before anything is created (#944), so it
+never stands for a file of that name and leaves no parent directory behind.
 
 **`--catalog at-load` and the `catalog` command (#615).** `--catalog at-load`
 renders `CatalogInsertion::AtLoad` ([[../skill/spec]] §6), whose load-time line
@@ -675,11 +676,12 @@ runs `catalog --server=<id>`; it needs `mcp-execution-cli` on the host's `PATH`.
   of the bytes read, before strict UTF-8 decoding, and entries are kept whole.
 
 `write_skill_md(rendered, &HeldDir, &EntryName)` writes `SKILL.md` atomically
-through the held directory (#912): the temp file `SKILL.md.tmp` (the name of the
-output plus `.tmp`) is opened with `HeldDir::open_write`, which refuses a symlink
-pre-planted there (#501/#509) and, without blocking, anything else that is no
-regular file, such as a FIFO (#934), and keeps the file mode the umask gives,
-and `HeldDir::rename` puts it in place. The rename replaces whatever entry sits
+through the held directory (#912) with `mcp_execution_files::replace_file`
+([[../files/spec#Symlink guard]]): each run has a temporary file of its own,
+created exclusively, so concurrent runs do not mix their content (#941), nothing
+planted on disk is opened (#501/#509), a FIFO never blocks the command (#934),
+and the umask decides the mode. An entry at `SKILL.md.tmp`, the temporary name
+before #941, is ignored. The rename replaces whatever entry sits
 at the final name and never follows it, so a symlinked `SKILL.md` (e.g. a
 dotfiles setup) is replaced, on both the default and a custom `--output` path.
 The default path is therefore resolved with `resolve_confined_dir`, not

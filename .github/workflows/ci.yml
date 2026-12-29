@@ -360,8 +360,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
 
       - name: Generate coverage (nextest)
+        # An instrumented child killed while exiting leaves a truncated raw profile: skip it, fail only if none is readable.
         run: |
-          cargo llvm-cov --all-features --workspace --lcov \
+          cargo llvm-cov --all-features --workspace --lcov --failure-mode all \
             --output-path lcov.info nextest
 
       - name: Upload to codecov

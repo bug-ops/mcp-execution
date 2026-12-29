@@ -21,8 +21,9 @@ use mcp_execution_core::untrusted::{
     wrap_untrusted_block,
 };
 use mcp_execution_core::{
-    HomeDirError, ServerConfig, ServerId, ServerSlug, ServersDir, SkillsDir, counted,
-    redact_urls_in_text, resolve_confined_existing, sanitize_path_for_error,
+    ConfinementError, HomeDirError, RegularFileError, ServerConfig, ServerId, ServerSlug,
+    ServersDir, SkillsDir, counted, redact_urls_in_text, resolve_confined_existing,
+    sanitize_path_for_error,
 };
 use mcp_execution_files::{ExportOptions, FilesBuilder, FilesError, ReplacePolicy};
 use mcp_execution_introspector::{Introspector, ToolInfo};
@@ -1090,12 +1091,10 @@ impl GeneratorService {
         }
 
         // Written through the held directory; refuses a link that appeared since (issue #496).
-        target.write(params.content.as_bytes()).await.map_err(|e| {
-            McpError::internal_error(
-                format!("Failed to write file: {}", describe_with_causes(&e)),
-                None,
-            )
-        })?;
+        target
+            .write(params.content.as_bytes())
+            .await
+            .map_err(|e| write_file_error(&e))?;
 
         let result = SaveSkillResult::new(output_path.display().to_string(), overwritten, metadata);
 
@@ -1292,6 +1291,29 @@ fn home_dir_error(error: &HomeDirError) -> McpError {
             format!("cannot resolve the default directory: {error}"),
             None,
         ),
+    }
+}
+
+/// The `save_skill` error for a failed [`FileTarget::write`](mcp_execution_core::FileTarget::write).
+///
+/// A target that is not a regular file is `invalid_params`, as a directory there already is; any
+/// other failure is the server's.
+fn write_file_error(error: &ConfinementError) -> McpError {
+    let (refused, cause): (bool, &(dyn std::error::Error + 'static)) = match error {
+        ConfinementError::Write(source) => (
+            source
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<RegularFileError>())
+                .is_some(),
+            source,
+        ),
+        _ => (false, error),
+    };
+    let message = format!("Failed to write file: {}", describe_with_causes(cause));
+    if refused {
+        McpError::invalid_params(message, None)
+    } else {
+        McpError::internal_error(message, None)
     }
 }
 
@@ -1954,6 +1976,16 @@ mod tests {
     use rmcp::model::ErrorCode;
     use std::assert_matches;
     use uuid::Uuid;
+
+    #[test]
+    fn write_file_error_without_a_refusal_is_an_internal_error_about_the_write() {
+        let source = std::io::Error::other("disk full");
+
+        let error = write_file_error(&ConfinementError::Write(source));
+
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+        assert_eq!(error.message, "Failed to write file: disk full");
+    }
 
     #[test]
     fn home_dir_error_is_an_internal_error_naming_the_cause() {

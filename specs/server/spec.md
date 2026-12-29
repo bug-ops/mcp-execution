@@ -513,9 +513,12 @@ linear-time on pathological input.
 The write itself goes through `FileTarget::write` (#496, #912): `resolve_skill_output_path` returns the held directory
 and the name, the existence check for `overwrite` is `HeldDir::entry` (which does not follow a link), and the file is
 opened in that directory without following a link at its name. Only a regular file is written (#934, #931): a link
-or anything else at the name is refused without blocking, its content unchanged. A FIFO, socket or device already
-there is `invalid_params` (file already exists) without `overwrite`, and `internal_error` with it; one put there
-after the check is `internal_error`. Exchanging
+or anything else at the name is refused without blocking, its content unchanged. A failed write reads
+`Failed to write file: <cause>` (#943). A refusal that carries a `RegularFileError` ([[../core/spec]]) is
+`invalid_params`: a FIFO, socket or device at the name, with `overwrite` or put there after the check, and on Windows a
+link put there after the check. Without `overwrite`, an entry already there is `invalid_params` (file already exists).
+Every other failed write is `internal_error`, which on Unix includes a link or a directory put there after the check.
+Exchanging
 `~/.claude/skills/{server_id}/` for a link after the check does not redirect the write. A hard link at the name is
 written through; see [[../core/spec#`confinement` module (`src/confinement.rs`)]] for the full guarantee and its
 residuals. The reported path is taken before the write consumes the target.

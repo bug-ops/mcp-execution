@@ -103,7 +103,7 @@ pub use path::is_reserved_device_name;
 pub use confinement::{
     ConfinementError, DirTarget, EntryKind, EntryName, FileTarget, HeldDir, InvalidEntryName,
     PublishError, RegularFileError, open_confined_write, open_regular_file, resolve_confined_dir,
-    resolve_confined_existing, resolve_confined_file, resolve_confined_segment,
+    resolve_confined_existing, resolve_confined_file, resolve_confined_segment, spells_a_file,
     write_confined_file,
 };
 

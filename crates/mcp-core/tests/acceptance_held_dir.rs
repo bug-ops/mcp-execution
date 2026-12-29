@@ -252,7 +252,7 @@ async fn test_file_target_write_refuses_a_link_planted_after_the_walk() {
 
     let outcome = target.write(b"data").await;
 
-    assert_matches!(outcome, Err(ConfinementError::Io(_)));
+    assert_matches!(outcome, Err(ConfinementError::Write(_)));
     fixture.assert_outside_untouched();
 }
 

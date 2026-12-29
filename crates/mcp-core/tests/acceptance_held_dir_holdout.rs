@@ -125,7 +125,7 @@ async fn write_after_the_walked_directory_was_removed_fails_without_writing_else
 
     let outcome = target.write(b"data").await;
 
-    assert_matches!(outcome, Err(ConfinementError::Io(_)));
+    assert_matches!(outcome, Err(ConfinementError::Write(_)));
     assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
 }
 

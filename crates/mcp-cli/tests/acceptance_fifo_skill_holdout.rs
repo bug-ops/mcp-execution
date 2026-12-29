@@ -1,4 +1,5 @@
-//! Holdout test of #934: a FIFO with a reader at the staging name receives nothing.
+//! Holdout test of #934: a FIFO with a reader at `SKILL.md.tmp`, the staging name until #941,
+//! receives nothing.
 
 #![cfg(all(feature = "test-fixtures", unix))]
 
@@ -30,7 +31,7 @@ fn skill_overwrite_writes_nothing_into_a_fifo_that_has_a_reader() {
 
     let out = sb.cli(&["skill", "--server", "fixture", "--overwrite"]);
 
-    assert!(out.code.is_some_and(|code| code != 0), "{}", out.stderr);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
     let mut received = Vec::new();
     // A FIFO with no writer ends; one with unread data returns it first.
     let _ = reader.read_to_end(&mut received);
