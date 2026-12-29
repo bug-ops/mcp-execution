@@ -111,7 +111,7 @@ pub const MAX_EXPORT_BYTES: usize; // = mcp_execution_codegen::package::generato
 forward-slash, so VFS paths stay Unix-style even on Windows) and adds each
 as a VFS file. `base_path` is typically `/mcp-tools/servers/<server-id>` or,
 for `mcp-server`'s `save_categorized_tools`, the VFS root `/` (with the real
-disk target supplied later to `export_to_filesystem`).
+disk target supplied later to `export_to_target`).
 
 ## 4. `FilePath` Validation Rules
 
@@ -468,8 +468,8 @@ is outside the base" (#311).
   already allows."
 - **Used by** `mcp-server::save_categorized_tools` (via
   `FilesBuilder::from_generated_code(code, "/").build()` then
-  `vfs.export_to_filesystem(&output_dir)` inside `spawn_blocking`, guarded
-  by a per-`output_dir` lock — see [[../server/spec#save_categorized_tools]]).
+  `vfs.export_to_target(..)` on a held `DirTarget` with `ReplacePolicy::GeneratedPackageOnly`, inside `spawn_blocking`,
+  guarded by a per-`output_dir` lock — see [[../server/spec#save_categorized_tools]]).
 - **Used by** `mcp-cli generate` (via
   `FilesBuilder::from_generated_code(code, "/").build()` then
   `vfs.export_to_filesystem_with_options(output_path, ..)` with `with_confine_to(base_dir)` and

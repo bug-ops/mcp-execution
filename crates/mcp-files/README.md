@@ -114,7 +114,8 @@ The export holds the target's parent directory while it stages and publishes, so
 way that is exchanged for a link does not redirect a written file. `FileSystem::export_to_target`
 takes a `DirTarget` whose parent was already walked inside a base directory with
 `mcp_execution_core::resolve_confined_segment`; its documentation lists the steps that still go by
-path.
+path. A file more than 64 directories below the target refuses the export
+(`FilesResourceKind::ExportDepth`).
 
 ### Parallel Export
 
@@ -124,7 +125,7 @@ after another. A tree with few files per directory gains little or nothing:
 
 ```toml
 [dependencies]
-mcp-execution-files = { version = "0.13", features = ["parallel"] }
+mcp-execution-files = { version = "0.14", features = ["parallel"] }
 ```
 
 ## Features

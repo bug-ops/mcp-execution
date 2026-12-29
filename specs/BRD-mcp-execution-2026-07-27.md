@@ -468,8 +468,9 @@ shared between this BRD and the SRS for traceability.
   write outside the intended location, even via a planted symlink.
   - *Acceptance criteria*: path confinement is checked component-by-component
     against a canonicalized base, rejects a symlink at the confinement
-    boundary outright, and is re-checked immediately before each write
-    (never cached).
+    boundary outright, is re-checked immediately before each write
+    (never cached), and the write goes through the directory that was checked
+    rather than reopening its path (#912).
   - *Priority*: Must
 
 ### Planned script-first capabilities
@@ -662,7 +663,9 @@ shared between this BRD and the SRS for traceability.
     agree; a rehearsal release succeeds before 1.0.0.
   - *Priority*: Must
   - *Status*: pipeline implemented (#672, #728), rehearsed by `v0.12.0` on the former job graph; the current
-    graph has not run yet (first run: release 0.13.0, not tagged)
+    graph was first due for release 0.13.0, published 2026-11-30; that run is
+    not listed in GitHub Actions and its jobs were not verified
+    ([[NFR-mcp-execution-2026-07-27#12.6 Release pipeline]])
 
 ## Non-Functional Requirements
 

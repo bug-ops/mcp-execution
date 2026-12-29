@@ -1031,7 +1031,8 @@ itself.
 - **Consumes**: `mcp-core` (`ServerConfig`, `cli::{OutputFormat,ExitCode}`,
   redaction helpers, `Error`), `mcp-introspector::Introspector`,
   `mcp-codegen::PackageGenerator`,
-  `mcp-files::FilesBuilder`, `mcp-skill::{scan_tools_directory,
+  `mcp-files::{FilesBuilder, replace_file}`, the confined write items of `mcp-core` (`resolve_confined_dir`,
+  `FileTarget`, `EntryName`, `spells_a_file`, `state_dir`), `mcp-skill::{scan_tools_directory,
   build_skill_context, render_skill_md, CatalogInsertion, to_inert_skill_text,
   MAX_SERVER_ID_LENGTH}`.
 - Shares the exact `ServerFlags`/`ServerSource`/`resolve_server_config` code

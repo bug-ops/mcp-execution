@@ -137,6 +137,8 @@ scope) or in `~/.claude/mcp.json`, pass its command, arguments, `cwd` and every 
 }
 ```
 
+Blank categorization fields are rejected, and a non-empty directory that is not a generated package is not replaced. When the server lists no tools, `warnings` names a `SKILL.md` left from an earlier package.
+
 ### `list_generated_servers`
 
 *List generated SDKs.* List all servers with generated SDK files. `generated_at` is an RFC 3339 timestamp; a fraction of a
@@ -148,7 +150,7 @@ second drops its trailing zeros, as in `expires_at` of `introspect_server`.
 
 ### `save_skill`
 
-*Save skill file.* Save generated SKILL.md content to the filesystem. Content a host would act on when it loads the skill is refused: a load-time command (also one that forms once placeholders are substituted), any `---` inside the frontmatter, and frontmatter keys that change what the host may do or substitute (such as `hooks`, `allowed-tools` or `arguments`). Keep the frontmatter to `name` and `description`.
+*Save skill file.* Save generated SKILL.md content to the filesystem. Content a host would act on when it loads the skill is refused: a load-time command (also one that forms once placeholders are substituted), any `---` inside the frontmatter, and frontmatter keys that change what the host may do or substitute (such as `hooks`, `allowed-tools` or `arguments`). Keep the frontmatter to `name` and `description`. A custom `output_path` stays inside the server's skill directory, names a file and has at most 16 components and 512 bytes.
 
 > [!NOTE]
 > Sessions expire automatically after 30 minutes with lazy cleanup.

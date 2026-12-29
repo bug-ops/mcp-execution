@@ -27,6 +27,10 @@ in Lean 4 (issues #777, #915). They span `mcp-execution-core`, `mcp-execution-sk
 - SHA-256 is a parameter of the statements. A statement about digests assumes no collision among
   the preimages hashed in the two computations; there is no axiom.
 - A digest is modelled as the hash bytes; the lowercase-hex encoding is not modelled.
+- CI runs the `formal-build`, `formal-verify` and `formal-diff` jobs of `ci.yml` when a path in
+  `.github/formal-filters.yml` changes and on every push to `master`; `CI Success` needs them.
+  `formal-verify` gives the verdict, on a fresh runner. `formal.yml` repeats them nightly with more
+  differential cases.
 
 ## 2. Requirements
 

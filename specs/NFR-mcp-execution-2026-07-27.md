@@ -20,8 +20,8 @@ related:
 # mcp-execution: Non-Functional Requirements Specification
 
 > [!abstract]
-> Quality attribute requirements for **mcp-execution**, workspace version
-> `0.13.0` at the 2026-11-30 pass (that release is in preparation, not tagged). Based on ISO/IEC 25010:2011. Traceable to
+> Quality attribute requirements for **mcp-execution**. The last release is
+> `0.13.0` (tag `v0.13.0`); `0.14.0` (dated 2026-12-29) is being prepared and is not tagged. Based on ISO/IEC 25010:2011. Traceable to
 > [[BRD-mcp-execution-2026-07-27]]. Every target below is either (a) a
 > literal constant already enforced in the codebase, (b) a measured figure
 > already published in `README.md`, or (c) explicitly marked as **not
@@ -154,7 +154,7 @@ service-level Availability target (no hosted component exists).
 
 | ID | Requirement | Target |
 |----|------------|--------|
-| NFR-REL-020 | Filesystem export crash recovery | A process killed at any point before a staged export is published leaves the previous target directory intact or a recoverable staging/displaced-backup artifact — never a partially-written target. A later export's stale-artifact sweep (age-gated at `STALE_ARTIFACT_MIN_AGE` = 5 minutes) reclaims true crash leftovers without touching a genuinely concurrent sibling export |
+| NFR-REL-020 | Filesystem export crash recovery | A process killed at any point before a staged export is published leaves the previous target directory intact or a recoverable staging/displaced-backup artifact — never a partially-written target. A later export's stale-artifact sweep (age-gated at `STALE_ARTIFACT_MIN_AGE` = 5 minutes) reclaims true crash leftovers without touching a genuinely concurrent sibling export. It deletes a displaced entry only if the replace policy would replace it, and never a `.kept-*` entry (#942). Temporary files of an interrupted single-file write are not swept (#948, open) |
 | NFR-REL-021 | Export atomicity granularity | Per-top-level-group (one server's own subtree), not whole-batch across multiple servers sharing one output root — a documented, accepted scope, not a defect |
 | NFR-REL-022 | Backup / data-loss window | No conventional backup exists (this is generated, reproducible output, not user-authored data); the one accepted residual risk is a process killed **between** the two renames of `swap_into_place`, leaving the target transiently absent until the next export's sweep reclaims the displaced original — accepted as a louder failure (a visibly missing directory) than the silent broken-import bug this design replaces |
 
@@ -409,7 +409,7 @@ file, `mcp-execution-files`, #935).
 | NFR-MNT-010 | Test count | README states "657 tests with 100% pass rate" — a point-in-time claim as of the README's last edit, not independently re-verified while writing this document |
 | NFR-MNT-011 | Coverage measurement vs. enforcement | Coverage is generated and uploaded to Codecov on every CI run (`coverage` job, `cargo llvm-cov nextest`), but **`fail_ci_if_error: false`** is set on the upload step and no numeric coverage threshold gate exists in `.github/workflows/ci.yml` — coverage is tracked, not enforced. No specific percentage target should be asserted as a requirement without adding such a gate. The job runs with `--failure-mode all`: an unreadable raw profile is skipped with a warning and the report is built from the rest, the job fails only when no profile is readable, and a failing test still fails it before any report is made. |
 | NFR-MNT-012 | Doc-tests as executable documentation | `#![warn(missing_docs)]` workspace-wide; every `pub` item requires a doc comment with a runnable `# Examples` section, verified by `cargo test --doc --all-features --workspace` in CI |
-| NFR-MNT-013 | CI/CD pipeline | Build + lint (`fmt --check`, `clippy -D warnings`) + test (`nextest`) + doc-test + coverage + MSRV check + `cargo-deny` security/license/source audit + benchmark build, on every push/PR (`.github/workflows/ci.yml`), plus the path-filtered publish dry run, the `semver` job (blocking from a 1.0.0 baseline, `NFR-MNT-046`) and the latest-runtimes job (section 12.6). A pull request that changes only docs-only paths skips these checks (section 12.6). The release pipeline requirements (tests before publishing, publish dry-run, release notes from the curated changelog, `cargo semver-checks`) extend it in [[#12.6 Release pipeline]] (`NFR-MNT-040` to `NFR-MNT-049`). A push to `master` runs every job without path filtering and `CI Success` rejects a skipped job there, because a release relies on that result (`NFR-MNT-041`) |
+| NFR-MNT-013 | CI/CD pipeline | Build + lint (`fmt --check`, `clippy -D warnings`) + test (`nextest`) + doc-test + coverage + MSRV check + `cargo-deny` security/license/source audit + benchmark build, on every push/PR (`.github/workflows/ci.yml`), plus the path-filtered formal verification jobs ([[formal/spec]], also nightly in `formal.yml`), plus the path-filtered publish dry run, the `semver` job (blocking from a 1.0.0 baseline, `NFR-MNT-046`) and the latest-runtimes job (section 12.6). A pull request that changes only docs-only paths skips these checks (section 12.6). The release pipeline requirements (tests before publishing, publish dry-run, release notes from the curated changelog, `cargo semver-checks`) extend it in [[#12.6 Release pipeline]] (`NFR-MNT-040` to `NFR-MNT-049`). A push to `master` runs every job without path filtering and `CI Success` rejects a skipped job there, because a release relies on that result (`NFR-MNT-041`) |
 | NFR-MNT-014 | Regression traceability | Tests are named and commented to cite the exact issue number they guard against (e.g. `test_build_and_export_rejects_empty_top_level_component`), making the test suite itself a changelog of past correctness/security incidents |
 
 ### 7.3 Analysability
@@ -684,7 +684,9 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 > baseline; `cargo-semver-checks` 0.52.0 and Rust 1.101.0 are pinned and bumped together, #748) and `node-latest` (latest Node.js, Bun,
 > Deno; fails if the runtime tests skip). `test`, `coverage` and `node-latest` take `tsc` from the committed npm
 > lockfile `.github/tools/package-lock.json` (`typescript` 7.0.2, `npm ci --ignore-scripts`, updated by Dependabot with
-> a 7 day cooldown; #737). `CI Success` needs all of them. Warnings are errors through
+> a 7 day cooldown; #737). `formal-build`, `formal-verify` and `formal-diff` run the Lean proofs, the proof gate and the
+> differential tests when the formal paths change, and on every `master` push ([[formal/spec]]). `CI Success` needs all
+> of them. Warnings are errors through
 > `build.warnings = "deny"` in `.cargo/config.toml`.
 > - A push to `master` runs every job regardless of the changed paths, and `CI Success` fails there when a needed
 >   job is `skipped`.
@@ -717,18 +719,20 @@ Traces to: BRD FR-049, SRS FR-049, issue #669 exit criteria; extends `NFR-MNT-01
 >
 > Status: `NFR-MNT-040` to `NFR-MNT-044`, `NFR-MNT-046` and `NFR-MNT-048` are implemented. The tag baseline of
 > `NFR-MNT-046` (#650) has run in GitHub Actions; its step blocks only from a 1.0.0 baseline.
-> The graph and the publishing script of #728 have not run in GitHub Actions yet. `NFR-MNT-049` records the
-> rehearsal.
+> `NFR-MNT-049` records the rehearsal.
 >
-> **Next release: 0.13.0** (dated 2026-11-30; being prepared, not tagged or published; 1.0.0 is not released with
-> it). Its tag is the first real run of:
-> - `wait-ci` and `wait-ci-success.sh` in the release workflow, and so of a release that repeats no CI check;
-> - `publish-crates.sh` with a real upload, including the cooldown override and the index waits;
-> - publication since the crates.io trusted publishers were set to require the `release` environment (#706, closed
->   after the `v0.12.0` run);
-> - a release gated on a `CI Success` that includes `lockfile-age` and the npm-locked `tsc`.
+> **Release 0.13.0** is tagged `v0.13.0` (commit `ca3155d`). Its GitHub Release was published on 2026-11-30 by
+> `github-actions[bot]`, and crates.io has 0.13.0 of the seven crates (checked 2026-12-29). GitHub Actions lists no
+> release workflow run for the tag, so what that run exercised of the graph of #728 is not recorded here.
 >
-> Its CI semver step compares against `v0.12.0`: it does not block (0.x baseline), and the release type is inferred
+> **Next release: 0.14.0** (dated 2026-12-29; being prepared, not tagged; 1.0.0 is not released with it). Parts of
+> the release workflow added after `v0.13.0`, so its tag is their first use:
+> - the `server.json` version check of `preflight` and the `publish-registry` job (#883);
+> - the `attest` job (#809);
+> - the `mcp-execution-server` archive names (#880);
+> - the Linux and Windows release build scripts (#783, #842), which CI already runs.
+>
+> Its CI semver step compares against `v0.13.0`: it does not block (0.x baseline), and the release type is inferred
 > from the version change.
 >
 > **Approval and permissions (#697, #700).** `publish-crates` waits for approval in the `release` environment. Release

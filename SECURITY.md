@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.13.x  | :white_check_mark: |
+| 0.14.x  | :white_check_mark: |
+| 0.13.x  | :x:                |
 | 0.12.x  | :x:                |
 | 0.11.x  | :x:                |
 | 0.10.x  | :x:                |
@@ -17,7 +18,7 @@ Only the latest minor line receives security fixes. This table is updated as par
 
 ## Verifying Release Binaries
 
-Release archives carry a build provenance attestation (releases after 0.13.0); the README shows how to verify it.
+Release archives carry a build provenance attestation (releases 0.14.0 and later); the README shows how to verify it.
 
 The attestation is signed through Sigstore with a classical ECDSA signature, which is not post-quantum secure. It shows where an archive was built as long as that signature scheme holds.
 

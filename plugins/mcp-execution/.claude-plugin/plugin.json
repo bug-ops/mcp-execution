@@ -1,6 +1,6 @@
 {
   "name": "mcp-execution",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Generate a typed TypeScript SDK from an MCP server and script against it. Needs the mcp-execution server, its CLI and a script runtime installed.",
   "author": {
     "name": "bug-ops",

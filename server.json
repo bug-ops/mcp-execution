@@ -9,12 +9,12 @@
     "subfolder": "crates/mcp-server"
   },
   "websiteUrl": "https://github.com/bug-ops/mcp-execution",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "mcp-execution-server",
-      "version": "0.13.0",
+      "version": "0.14.0",
       "transport": {
         "type": "stdio"
       }
